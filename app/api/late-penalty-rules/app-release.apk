@@ -1,0 +1,566 @@
+import { NextRequest, NextResponse } from 'next/server';
+import pool, { RowDataPacket, ResultSetHeader } from '@/lib/db';
+import { verifyAuth, checkPermission } from '../utils/auth';
+import { logActivity } from '@/lib/activity-logger';
+import {
+    ensurePenaltySchema,
+    recalculateCompanyPenaltyTimelines,
+    recordPenaltyRuleHistoryChange,
+    scheduleCompanyPenaltyRecalculation,
+} from '@/lib/late-penalty-service';
+
+export const dynamic = 'force-dynamic';
+
+function normalizeOptionalFromDate(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim().split('T')[0].split(' ')[0];
+    return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? trimmed : null;
+}
+
+function getLocalTodayYMD(): string {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+}
+
+function noStoreJson(body: unknown, init?: { status?: number }) {
+    const res = NextResponse.json(body, init);
+    res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.headers.set('Pragma', 'no-cache');
+    res.headers.set('Expires', '0');
+    return res;
+}
+
+async function fetchJoinedRuleById(ruleId: number | string) {
+    const [rows] = await pool.query<RowDataPacket[]>(
+        `SELECT r.*, c.pr_company_name
+         FROM pr_late_penalty_rules r
+         JOIN pr_company_master c ON r.pr_company_id = c.pr_company_id
+         WHERE r.pr_rule_id = ?`,
+        [Number(ruleId)]
+    );
+    return rows[0] || null;
+}
+
+async function fetchRuleHistory(companyId?: string | number | null) {
+    await ensurePenaltySchema();
+    let histQuery = `
+        SELECT h.pr_history_id,
+               h.pr_company_id,
+               h.pr_rule_id,
+               DATE_FORMAT(h.pr_effective_from, '%Y-%m-%d') AS pr_effective_from,
+               h.pr_max_permissions_count,
+               h.pr_permission_penalty_days,
+               h.pr_late_occurrence_threshold,
+               h.pr_early_exit_occurrence_threshold,
+               h.pr_permission_exceeded_action,
+               h.pr_is_active
+        FROM pr_late_penalty_rule_history h
+    `;
+    const params: any[] = [];
+    if (companyId) {
+        histQuery += ' WHERE h.pr_company_id = ?';
+        params.push(Number(companyId));
+    }
+    histQuery += ' ORDER BY h.pr_effective_from DESC, h.pr_history_id DESC';
+    const [rows] = await pool.query<RowDataPacket[]>(histQuery, params);
+    return rows || [];
+}
+
+async function recordHistoryAndRecalculate(params: {
+    companyId: number;
+    ruleId: number | null;
+    fromDate: string | null;
+    previousRule?: any | null;
+    nextRule: {
+        maxFreeCount: number;
+        penaltyDays: number;
+        lateThreshold: number;
+        earlyExitThreshold: number;
+        permissionExceededAction?: string;
+        isActive: boolean;
+    } | null;
+    userId?: number | null;
+    waitForRecalc: boolean;
+}): Promise<number> {
+    await recordPenaltyRuleHistoryChange({
+        companyId: params.companyId,
+        ruleId: params.ruleId,
+        effectiveFromDate: params.fromDate,
+        previousRule: params.previousRule,
+        nextRule: params.nextRule,
+        userId: params.userId,
+    });
+
+    if (params.waitForRecalc) {
+        const recalcResult = await recalculateCompanyPenaltyTimelines({
+            companyId: params.companyId,
+            fromDate: params.fromDate,
+        });
+        return recalcResult.employeesRecalculated;
+    }
+
+    scheduleCompanyPenaltyRecalculation({
+        companyId: params.companyId,
+        fromDate: params.fromDate,
+    });
+    return 0;
+}
+
+// GET - Fetch late penalty rules
+export async function GET(request: NextRequest) {
+    const { authenticated, user } = verifyAuth(request);
+    if (!authenticated) {
+        return NextResponse.json({ message: 'Unauthorized access' }, { status: 401 });
+    }
+    const hasPermissionFlag = (await checkPermission(user, 'RULES', 'view')) || (await checkPermission(user, 'SETTINGS', 'view'));
+    if (!hasPermissionFlag) {
+        return NextResponse.json({ message: 'Permission denied' }, { status: 403 });
+    }
+
+    try {
+        const { searchParams } = new URL(request.url);
+        const companyId = searchParams.get('companyId');
+
+        let query = `
+      SELECT 
+        r.*,
+        c.pr_company_name
+      FROM pr_late_penalty_rules r
+      JOIN pr_company_master c ON r.pr_company_id = c.pr_company_id
+      WHERE 1=1
+    `;
+        const params: any[] = [];
+
+        if (companyId) {
+            query += ' AND r.pr_company_id = ?';
+            params.push(companyId);
+        }
+
+        query += ' ORDER BY c.pr_company_name';
+
+        const [rows] = await pool.query<RowDataPacket[]>(query, params);
+        const history = await fetchRuleHistory(companyId);
+
+        return noStoreJson({ success: true, data: rows, history });
+    } catch (error: any) {
+        console.error('Error fetching late penalty rules:', error);
+        const res = NextResponse.json(
+            { success: false, message: error.message },
+            { status: 500 }
+        );
+        res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.headers.set('Pragma', 'no-cache');
+        res.headers.set('Expires', '0');
+        return res;
+    }
+}
+
+// POST - Create or update late penalty rules
+export async function POST(request: NextRequest) {
+    const { authenticated, user } = verifyAuth(request);
+    if (!authenticated) {
+        const res = NextResponse.json({ message: 'Unauthorized access' }, { status: 401 });
+        res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.headers.set('Pragma', 'no-cache');
+        res.headers.set('Expires', '0');
+        return res;
+    }
+    const hasPermissionFlag = (await checkPermission(user, 'RULES', 'create')) || (await checkPermission(user, 'RULES', 'edit')) || (await checkPermission(user, 'SETTINGS', 'edit'));
+    if (!hasPermissionFlag) {
+        const res = NextResponse.json({ message: 'Permission denied' }, { status: 403 });
+        res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.headers.set('Pragma', 'no-cache');
+        res.headers.set('Expires', '0');
+        return res;
+    }
+
+    try {
+        const { searchParams } = new URL(request.url);
+        const body = await request.json();
+        const {
+            pr_company_id,
+            pr_max_permissions_count = 0,
+            pr_permission_penalty_days = 0,
+            pr_late_occurrence_threshold = 0,
+            pr_early_exit_occurrence_threshold = 0,
+            pr_permission_exceeded_action = 'LATE_ONLY',
+            pr_is_active = true,
+            recalculateFromDate
+        } = body;
+        const fromDate = normalizeOptionalFromDate(
+            searchParams.get('recalculateFromDate') || recalculateFromDate
+        );
+        const waitForRecalc = searchParams.get('waitForRecalc') === '1';
+
+        if (!pr_company_id) {
+            return NextResponse.json(
+                { success: false, message: 'Company ID is required' },
+                { status: 400 }
+            );
+        }
+
+        // Check if rule exists for this company
+        const [existing] = await pool.query<RowDataPacket[]>(
+            'SELECT pr_rule_id FROM pr_late_penalty_rules WHERE pr_company_id = ?',
+            [Number(pr_company_id)]
+        );
+
+        if (existing.length > 0) {
+            const [oldRows]: any = await pool.query('SELECT * FROM pr_late_penalty_rules WHERE pr_company_id = ?', [Number(pr_company_id)]);
+
+            // Update existing
+            await pool.query(
+                `UPDATE pr_late_penalty_rules SET
+          pr_max_permissions_count = ?,
+          pr_permission_penalty_days = ?,
+          pr_late_grace_period_minutes = ?,
+          pr_early_exit_grace_period_minutes = ?,
+          pr_late_occurrence_threshold = ?,
+          pr_early_exit_occurrence_threshold = ?,
+          pr_permission_exceeded_action = ?,
+          pr_is_active = ?
+         WHERE pr_company_id = ?`,
+                [
+                    Number(pr_max_permissions_count),
+                    Number(pr_permission_penalty_days),
+                    0,
+                    0,
+                    Number(pr_late_occurrence_threshold),
+                    Number(pr_early_exit_occurrence_threshold),
+                    pr_permission_exceeded_action,
+                    pr_is_active ? 1 : 0,
+                    Number(pr_company_id)
+                ]
+            );
+
+            const [newRows]: any = await pool.query('SELECT * FROM pr_late_penalty_rules WHERE pr_company_id = ?', [Number(pr_company_id)]);
+            if (oldRows.length > 0 && newRows.length > 0) {
+                await logActivity(
+                    Number(pr_company_id),
+                    'Late Penalty Rules',
+                    'pr_late_penalty_rules',
+                    existing[0].pr_rule_id,
+                    'UPDATE',
+                    oldRows[0],
+                    newRows[0],
+                    user.userId,
+                    null,
+                    'pr_late_penalty_rules_activity_logs'
+                );
+            }
+
+            const recalculatedEmployees = await recordHistoryAndRecalculate({
+                companyId: Number(pr_company_id),
+                ruleId: Number(existing[0].pr_rule_id),
+                fromDate,
+                previousRule: oldRows[0] || null,
+                nextRule: {
+                    maxFreeCount: Number(pr_max_permissions_count) || 0,
+                    penaltyDays: Number(pr_permission_penalty_days) || 0,
+                    lateThreshold: Number(pr_late_occurrence_threshold) || 0,
+                    earlyExitThreshold: Number(pr_early_exit_occurrence_threshold) || 0,
+                    permissionExceededAction: pr_permission_exceeded_action,
+                    isActive: Boolean(pr_is_active),
+                },
+                userId: user.userId,
+                waitForRecalc,
+            });
+            const savedRule = await fetchJoinedRuleById(existing[0].pr_rule_id);
+            const history = await fetchRuleHistory(Number(pr_company_id));
+
+            return noStoreJson({
+                success: true,
+                message: 'Late penalty rules updated successfully',
+                rule: savedRule,
+                history,
+                recalculatedEmployees,
+                recalculationQueued: !waitForRecalc,
+            });
+        } else {
+            // Insert new
+            const [result] = await pool.query<ResultSetHeader>(
+                `INSERT INTO pr_late_penalty_rules 
+         (pr_company_id, pr_max_permissions_count, pr_permission_penalty_days, pr_late_grace_period_minutes, pr_early_exit_grace_period_minutes, pr_late_occurrence_threshold, pr_early_exit_occurrence_threshold, pr_permission_exceeded_action, pr_is_active)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [
+                    Number(pr_company_id),
+                    Number(pr_max_permissions_count),
+                    Number(pr_permission_penalty_days),
+                    0,
+                    0,
+                    Number(pr_late_occurrence_threshold),
+                    Number(pr_early_exit_occurrence_threshold),
+                    pr_permission_exceeded_action,
+                    pr_is_active ? 1 : 0
+                ]
+            );
+
+            const [newRows] = await pool.query<RowDataPacket[]>(
+                'SELECT * FROM pr_late_penalty_rules WHERE pr_rule_id = ?',
+                [result.insertId]
+            );
+            if (newRows.length > 0) {
+                await logActivity(
+                    Number(pr_company_id),
+                    'Late Penalty Rules',
+                    'pr_late_penalty_rules',
+                    result.insertId,
+                    'INSERT',
+                    null,
+                    newRows[0],
+                    user.userId,
+                    null,
+                    'pr_late_penalty_rules_activity_logs'
+                );
+            }
+
+            const recalculatedEmployees = await recordHistoryAndRecalculate({
+                companyId: Number(pr_company_id),
+                ruleId: result.insertId,
+                fromDate,
+                previousRule: null,
+                nextRule: {
+                    maxFreeCount: Number(pr_max_permissions_count) || 0,
+                    penaltyDays: Number(pr_permission_penalty_days) || 0,
+                    lateThreshold: Number(pr_late_occurrence_threshold) || 0,
+                    earlyExitThreshold: Number(pr_early_exit_occurrence_threshold) || 0,
+                    permissionExceededAction: pr_permission_exceeded_action,
+                    isActive: Boolean(pr_is_active),
+                },
+                userId: user.userId,
+                waitForRecalc,
+            });
+            const savedRule = await fetchJoinedRuleById(result.insertId);
+            const history = await fetchRuleHistory(Number(pr_company_id));
+
+            return noStoreJson({
+                success: true,
+                message: 'Late penalty rules created successfully',
+                data: { pr_rule_id: result.insertId },
+                rule: savedRule,
+                history,
+                recalculatedEmployees,
+                recalculationQueued: !waitForRecalc,
+            });
+        }
+    } catch (error: any) {
+        console.error('Error saving late penalty rules:', error);
+        const res = NextResponse.json(
+            { success: false, message: error.message },
+            { status: 500 }
+        );
+        res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.headers.set('Pragma', 'no-cache');
+        res.headers.set('Expires', '0');
+        return res;
+    }
+}
+
+// PUT - Update late penalty rules
+export async function PUT(request: NextRequest) {
+    const { authenticated, user } = verifyAuth(request);
+    if (!authenticated) {
+        return NextResponse.json({ message: 'Unauthorized access' }, { status: 401 });
+    }
+    const hasPermissionFlag = (await checkPermission(user, 'RULES', 'edit')) || (await checkPermission(user, 'SETTINGS', 'edit'));
+    if (!hasPermissionFlag) {
+        return NextResponse.json({ message: 'Permission denied' }, { status: 403 });
+    }
+
+    try {
+        const body = await request.json();
+        const { searchParams } = new URL(request.url);
+        const ruleId = searchParams.get('id');
+
+        const {
+            pr_max_permissions_count,
+            pr_permission_penalty_days,
+            pr_late_occurrence_threshold,
+            pr_early_exit_occurrence_threshold,
+            pr_permission_exceeded_action = 'LATE_ONLY',
+            pr_is_active,
+            recalculateFromDate
+        } = body;
+        const fromDate = normalizeOptionalFromDate(
+            searchParams.get('recalculateFromDate') || recalculateFromDate
+        );
+        const waitForRecalc = searchParams.get('waitForRecalc') === '1';
+
+        if (!ruleId) {
+            return NextResponse.json(
+                { success: false, message: 'Rule ID is required' },
+                { status: 400 }
+            );
+        }
+
+        const [oldRows]: any = await pool.query('SELECT * FROM pr_late_penalty_rules WHERE pr_rule_id = ?', [ruleId]);
+
+        await pool.query(
+            `UPDATE pr_late_penalty_rules SET
+        pr_max_permissions_count = ?,
+        pr_permission_penalty_days = ?,
+        pr_late_grace_period_minutes = ?,
+        pr_early_exit_grace_period_minutes = ?,
+        pr_late_occurrence_threshold = ?,
+        pr_early_exit_occurrence_threshold = ?,
+        pr_permission_exceeded_action = ?,
+        pr_is_active = ?
+       WHERE pr_rule_id = ?`,
+            [
+                Number(pr_max_permissions_count),
+                Number(pr_permission_penalty_days),
+                0,
+                0,
+                Number(pr_late_occurrence_threshold),
+                Number(pr_early_exit_occurrence_threshold),
+                pr_permission_exceeded_action,
+                pr_is_active ? 1 : 0,
+                ruleId
+            ]
+        );
+
+        let recalculatedEmployees = 0;
+        let history: RowDataPacket[] = [];
+        if (oldRows.length > 0) {
+            const [newRows]: any = await pool.query('SELECT * FROM pr_late_penalty_rules WHERE pr_rule_id = ?', [ruleId]);
+            await logActivity(
+                oldRows[0].pr_company_id,
+                'Late Penalty Rules',
+                'pr_late_penalty_rules',
+                ruleId,
+                'UPDATE',
+                oldRows[0],
+                newRows[0],
+                user.userId,
+                null,
+                'pr_late_penalty_rules_activity_logs'
+            );
+            recalculatedEmployees = await recordHistoryAndRecalculate({
+                companyId: Number(oldRows[0].pr_company_id),
+                ruleId: Number(ruleId),
+                fromDate,
+                previousRule: oldRows[0],
+                nextRule: {
+                    maxFreeCount: Number(pr_max_permissions_count) || 0,
+                    penaltyDays: Number(pr_permission_penalty_days) || 0,
+                    lateThreshold: Number(pr_late_occurrence_threshold) || 0,
+                    earlyExitThreshold: Number(pr_early_exit_occurrence_threshold) || 0,
+                    permissionExceededAction: pr_permission_exceeded_action,
+                    isActive: Boolean(pr_is_active),
+                },
+                userId: user.userId,
+                waitForRecalc,
+            });
+            history = await fetchRuleHistory(Number(oldRows[0].pr_company_id));
+        }
+
+        const savedRule = await fetchJoinedRuleById(ruleId);
+        return noStoreJson({
+            success: true,
+            message: 'Late penalty rules updated successfully',
+            rule: savedRule,
+            history,
+            recalculatedEmployees,
+            recalculationQueued: !waitForRecalc,
+        });
+    } catch (error: any) {
+        console.error('Error updating late penalty rules:', error);
+        const res = NextResponse.json(
+            { success: false, message: error.message },
+            { status: 500 }
+        );
+        res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.headers.set('Pragma', 'no-cache');
+        res.headers.set('Expires', '0');
+        return res;
+    }
+}
+
+// DELETE - Delete late penalty rules
+export async function DELETE(request: NextRequest) {
+    const { authenticated, user } = verifyAuth(request);
+    if (!authenticated) {
+        return NextResponse.json({ message: 'Unauthorized access' }, { status: 401 });
+    }
+    const hasPermissionFlag = (await checkPermission(user, 'RULES', 'delete')) || (await checkPermission(user, 'SETTINGS', 'delete'));
+    if (!hasPermissionFlag) {
+        return NextResponse.json({ message: 'Permission denied' }, { status: 403 });
+    }
+
+    try {
+        const { searchParams } = new URL(request.url);
+        const ruleId = searchParams.get('id');
+
+        if (!ruleId) {
+            return NextResponse.json(
+                { success: false, message: 'Rule ID is required' },
+                { status: 400 }
+            );
+        }
+
+        const [oldRows]: any = await pool.query('SELECT * FROM pr_late_penalty_rules WHERE pr_rule_id = ?', [ruleId]);
+
+        await pool.query('DELETE FROM pr_late_penalty_rules WHERE pr_rule_id = ?', [ruleId]);
+
+        const clearAllHistory = searchParams.get('clearAllHistory') === '1';
+        const requestedFromDate = normalizeOptionalFromDate(searchParams.get('recalculateFromDate'));
+        const fromDate = clearAllHistory ? null : (requestedFromDate || getLocalTodayYMD());
+        const waitForRecalc = searchParams.get('waitForRecalc') === '1';
+        let recalculatedEmployees = 0;
+        let history: RowDataPacket[] = [];
+        if (oldRows.length > 0) {
+            await logActivity(
+                oldRows[0].pr_company_id,
+                'Late Penalty Rules',
+                'pr_late_penalty_rules',
+                ruleId,
+                'DELETE',
+                oldRows[0],
+                null,
+                user.userId,
+                null,
+                'pr_late_penalty_rules_activity_logs'
+            );
+            recalculatedEmployees = await recordHistoryAndRecalculate({
+                companyId: Number(oldRows[0].pr_company_id),
+                ruleId: null,
+                fromDate,
+                previousRule: oldRows[0],
+                nextRule: clearAllHistory
+                    ? null
+                    : {
+                        maxFreeCount: Number(oldRows[0].pr_max_permissions_count ?? 0),
+                        penaltyDays: Number(oldRows[0].pr_permission_penalty_days ?? 0),
+                        lateThreshold: Number(oldRows[0].pr_late_occurrence_threshold ?? 0),
+                        earlyExitThreshold: Number(oldRows[0].pr_early_exit_occurrence_threshold ?? 0),
+                        permissionExceededAction: oldRows[0].pr_permission_exceeded_action || 'LATE_ONLY',
+                        isActive: false,
+                    },
+                userId: user.userId,
+                waitForRecalc,
+            });
+            history = await fetchRuleHistory(Number(oldRows[0].pr_company_id));
+        }
+
+        return noStoreJson({
+            success: true,
+            message: 'Late penalty rule deleted successfully',
+            history,
+            recalculatedEmployees,
+            recalculationQueued: !waitForRecalc,
+        });
+    } catch (error: any) {
+        console.error('Error deleting late penalty rule:', error);
+        const res = NextResponse.json(
+            { success: false, message: error.message },
+            { status: 500 }
+        );
+        res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.headers.set('Pragma', 'no-cache');
+        res.headers.set('Expires', '0');
+        return res;
+    }
+}

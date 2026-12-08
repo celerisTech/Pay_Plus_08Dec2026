@@ -1,0 +1,353 @@
+.license-monitor-alert {
+    position: fixed;
+    top: 56px;
+    right: 24px;
+    max-width: 400px;
+    border-radius: 12px;
+    padding: 20px;
+    box-shadow: 0 10px 40px rgba(0, 0, 0, 0.3);
+    z-index: 9998;
+    animation: slideInRight 0.4s ease;
+    backdrop-filter: blur(10px);
+}
+
+.license-alert-info {
+    background: linear-gradient(135deg, rgba(59, 130, 246, 0.95) 0%, rgba(37, 99, 235, 0.95) 100%);
+    border: 2px solid rgba(96, 165, 250, 0.5);
+}
+
+.license-alert-warning {
+    background: linear-gradient(135deg, rgba(251, 146, 60, 0.95) 0%, rgba(249, 115, 22, 0.95) 100%);
+    border: 2px solid rgba(253, 186, 116, 0.5);
+}
+
+.license-alert-critical {
+    background: linear-gradient(135deg, rgba(239, 68, 68, 0.95) 0%, rgba(220, 38, 38, 0.95) 100%);
+    border: 2px solid rgba(248, 113, 113, 0.5);
+}
+
+.license-alert-expired {
+    background: linear-gradient(135deg, rgba(127, 29, 29, 0.95) 0%, rgba(153, 27, 27, 0.95) 100%);
+    border: 2px solid rgba(185, 28, 28, 0.5);
+    animation: pulse 2s ease-in-out infinite;
+}
+
+.license-alert-content {
+    display: flex;
+    gap: 16px;
+    margin-bottom: 16px;
+}
+
+.license-alert-icon {
+    font-size: 32px;
+    flex-shrink: 0;
+}
+
+.license-alert-text {
+    flex: 1;
+}
+
+.license-alert-text h3 {
+    margin: 0 0 8px;
+    font-size: 18px;
+    font-weight: 700;
+    color: white;
+}
+
+.license-alert-text p {
+    margin: 0 0 6px;
+    font-size: 14px;
+    color: rgba(255, 255, 255, 0.95);
+    line-height: 1.5;
+}
+
+.license-expiry-date {
+    font-size: 13px !important;
+    color: rgba(255, 255, 255, 0.8) !important;
+    font-weight: 600;
+    margin-top: 8px !important;
+}
+
+.license-alert-actions {
+    display: flex;
+    gap: 10px;
+}
+
+.license-alert-actions button {
+    flex: 1;
+    padding: 10px 16px;
+    border: none;
+    border-radius: 8px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.3s ease;
+}
+
+.btn-renew {
+    background: white;
+    color: #1e293b;
+}
+
+.btn-renew:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 6px 16px rgba(255, 255, 255, 0.3);
+}
+
+.btn-dismiss {
+    background: rgba(255, 255, 255, 0.2);
+    color: white;
+    border: 1px solid rgba(255, 255, 255, 0.3);
+}
+
+.btn-dismiss:hover {
+    background: rgba(255, 255, 255, 0.3);
+}
+
+@keyframes slideInRight {
+    from {
+        transform: translateX(100%);
+        opacity: 0;
+    }
+
+    to {
+        transform: translateX(0);
+        opacity: 1;
+    }
+}
+
+@keyframes pulse {
+
+    0%,
+    100% {
+        box-shadow: 0 10px 40px rgba(0, 0, 0, 0.3);
+    }
+
+    50% {
+        box-shadow: 0 10px 40px rgba(239, 68, 68, 0.6);
+    }
+}
+
+/* Mobile responsiveness */
+@media (max-width: 768px) {
+    .license-monitor-alert {
+        top: 54px;
+        right: 12px;
+        left: 12px;
+        max-width: none;
+    }
+}
+
+/* Custom Support Renewal Modal (replaces native Electron alert) */
+.license-support-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 10050;
+    background: rgba(15, 23, 42, 0.55);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    animation: licenseModalFadeIn 0.2s ease-out;
+}
+
+.license-support-modal {
+    width: 100%;
+    max-width: 410px;
+    background: #ffffff;
+    border-radius: 16px;
+    border: 1px solid #e2e8f0;
+    box-shadow: 0 24px 48px rgba(15, 23, 42, 0.24);
+    overflow: hidden;
+    animation: licenseModalScaleIn 0.2s ease-out;
+}
+
+.license-support-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 16px 20px;
+    background: linear-gradient(135deg, #fef2f2 0%, #fff7ed 100%);
+    border-bottom: 1px solid #fee2e2;
+}
+
+.license-support-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+
+.license-support-badge {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    background: #fee2e2;
+    border: 1px solid #fecaca;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.license-support-title-wrap h4 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+    color: #0f172a;
+}
+
+.license-support-title-wrap p {
+    margin: 2px 0 0;
+    font-size: 11px;
+    font-weight: 600;
+    color: #64748b;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+}
+
+.license-support-close {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    border: none;
+    background: transparent;
+    color: #64748b;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+}
+
+.license-support-close:hover {
+    background: rgba(15, 23, 42, 0.08);
+    color: #0f172a;
+}
+
+.license-support-body {
+    padding: 18px 20px 14px;
+}
+
+.license-support-lead {
+    margin: 0 0 14px;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: #334155;
+    line-height: 1.45;
+}
+
+.license-support-cards {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.license-support-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 12px;
+    border-radius: 12px;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.license-support-row:hover {
+    border-color: #cbd5e1;
+    background: #f1f5f9;
+}
+
+.license-support-row-left {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    min-width: 0;
+}
+
+.license-support-icon-box {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.license-support-icon-box.phone {
+    background: #dcfce7;
+    color: #15803d;
+}
+
+.license-support-icon-box.mail {
+    background: #dbeafe;
+    color: #1d4ed8;
+}
+
+.license-support-label {
+    display: block;
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #64748b;
+}
+
+.license-support-value {
+    display: block;
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #0f172a;
+    text-decoration: none;
+    word-break: break-all;
+}
+
+.license-support-value:hover {
+    color: #1d4ed8;
+    text-decoration: underline;
+}
+
+.license-support-footer {
+    padding: 12px 20px 18px;
+    display: flex;
+    justify-content: flex-end;
+}
+
+.license-support-ok {
+    min-width: 96px;
+    padding: 9px 22px;
+    border: none;
+    border-radius: 10px;
+    background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%);
+    color: #ffffff;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: 0 4px 12px rgba(37, 99, 235, 0.28);
+    transition: transform 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+
+.license-support-ok:hover {
+    background: linear-gradient(135deg, #1d4ed8 0%, #1e40af 100%);
+    transform: translateY(-1px);
+    box-shadow: 0 6px 16px rgba(37, 99, 235, 0.36);
+}
+
+@keyframes licenseModalFadeIn {
+    from { opacity: 0; }
+    to { opacity: 1; }
+}
+
+@keyframes licenseModalScaleIn {
+    from {
+        opacity: 0;
+        transform: scale(0.95);
+    }
+    to {
+        opacity: 1;
+        transform: scale(1);
+    }
+}

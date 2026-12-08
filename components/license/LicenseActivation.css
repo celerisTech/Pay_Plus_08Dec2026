@@ -1,0 +1,281 @@
+.license-activation-overlay {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(0, 0, 0, 0.7);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 9999;
+  animation: fadeIn 0.3s ease;
+}
+
+.license-activation-modal {
+  background: linear-gradient(135deg, #1e1e2e 0%, #2a2a3e 100%);
+  border-radius: 16px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+  max-width: 850px;
+  width: 95%;
+  overflow: hidden;
+  animation: slideUp 0.4s ease;
+  display: flex;
+  flex-direction: column;
+  /* Removed max-height to allow content to fit naturally, or use a very large one */
+  max-height: 95vh;
+}
+
+.license-activation-header {
+  padding: 24px 32px 16px;
+  /* Reduced top/bottom padding */
+  text-align: center;
+  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+}
+
+.license-activation-header h2 {
+  margin: 0 0 4px;
+  /* Reduced margin */
+  font-size: 24px;
+  /* Slightly smaller font */
+  color: white;
+  font-weight: 700;
+}
+
+.license-activation-header p {
+  margin: 0;
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 14px;
+}
+
+.license-activation-body {
+  padding: 24px 32px;
+  /* Reduced padding */
+  overflow-y: hidden;
+  /* Prevent scrolling, assume content fits */
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.license-input-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+.license-input-group {
+  margin-bottom: 20px;
+}
+
+
+.license-input-group label {
+  display: block;
+  margin-bottom: 8px;
+  color: #e0e0e0;
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.license-input-group input {
+  width: 100%;
+  padding: 14px 16px;
+  border: 2px solid #3a3a4e;
+  border-radius: 8px;
+  background: #2a2a3e;
+  color: white;
+  font-size: 16px;
+  font-family: 'Courier New', monospace;
+  transition: all 0.3s ease;
+}
+
+.license-input-group input:focus {
+  outline: none;
+  border-color: #667eea;
+  box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.2);
+}
+
+.license-input-group input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.license-alert {
+  padding: 12px 16px;
+  border-radius: 8px;
+  margin-bottom: 20px;
+  font-size: 14px;
+  animation: slideDown 0.3s ease;
+}
+
+.license-alert-error {
+  background: rgba(239, 68, 68, 0.15);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  color: #fca5a5;
+}
+
+.license-alert-success {
+  background: rgba(34, 197, 94, 0.15);
+  border: 1px solid rgba(34, 197, 94, 0.3);
+  color: #86efac;
+}
+
+.license-activation-actions {
+  display: flex;
+  gap: 12px;
+}
+
+.license-activation-actions button {
+  flex: 1;
+  padding: 14px 24px;
+  border: none;
+  border-radius: 8px;
+  font-size: 16px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.3s ease;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.btn-activate {
+  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+  color: white;
+  flex: 2;
+  /* Make activate button larger */
+}
+
+.btn-activate:hover:not(:disabled) {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 20px rgba(102, 126, 234, 0.4);
+}
+
+.btn-activate:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.btn-cancel {
+  background: #3a3a4e;
+  color: #e0e0e0;
+  flex: 1;
+}
+
+.btn-cancel:hover:not(:disabled) {
+  background: #4a4a5e;
+}
+
+.license-input-wrapper {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.btn-verify {
+  padding: 0 20px;
+  height: 52px;
+  /* Match input height roughly */
+  background: #2196f3;
+  color: white;
+  border: none;
+  border-radius: 8px;
+  cursor: pointer;
+  font-weight: 600;
+  transition: all 0.3s ease;
+  white-space: nowrap;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.btn-verify:hover:not(:disabled) {
+  background: #1976d2;
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(33, 150, 243, 0.3);
+}
+
+.btn-verify.verified {
+  background: rgba(34, 197, 94, 0.2);
+  color: #4caf50;
+  border: 1px solid #4caf50;
+  cursor: default;
+}
+
+.btn-verify.verified:hover {
+  transform: none;
+  box-shadow: none;
+}
+
+
+.btn-verify:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+
+.license-activation-footer {
+  padding: 20px 32px;
+  background: rgba(0, 0, 0, 0.2);
+  text-align: center;
+}
+
+.license-activation-footer p {
+  margin: 0;
+  color: rgba(255, 255, 255, 0.6);
+  font-size: 13px;
+}
+
+.spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid rgba(255, 255, 255, 0.3);
+  border-top-color: white;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes slideUp {
+  from {
+    transform: translateY(30px);
+    opacity: 0;
+  }
+
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+@keyframes slideDown {
+  from {
+    transform: translateY(-10px);
+    opacity: 0;
+  }
+
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
