@@ -240,6 +240,15 @@ const STATIC_SEARCH_ITEMS: StaticItem[] = [
         icon: CalendarCheck,
     },
     {
+        id: 'employee-leave-entitlements',
+        title: 'Leave Allocation',
+        category: 'Process - Entry',
+        description: 'Allocate and configure yearly leave days per employee',
+        href: '/employee-leave-entitlements',
+        keywords: ['leave entitlements', 'leave allocation', 'allocate leave', 'total allocated', 'casual leave'],
+        icon: CalendarCheck,
+    },
+    {
         id: 'leave-requests',
         title: 'Leave Approval',
         category: 'Process - Entry',
@@ -331,6 +340,15 @@ const STATIC_SEARCH_ITEMS: StaticItem[] = [
         description: 'View employee overtime hours and payout reports',
         href: '/payroll/ot-amount',
         keywords: ['ot report', 'ot amount', 'overtime report', 'overtime (ot) report', 'overtime payout', 'ot pay', 'extra pay'],
+        icon: CreditCard,
+    },
+    {
+        id: 'payroll-ot-payout',
+        title: 'OT Payout',
+        category: 'Salary Process',
+        description: 'Manage accumulated unpaid OT and full/partial OT settlements',
+        href: '/payroll/ot-payout',
+        keywords: ['ot payout', 'ot settlement', 'unpaid ot', 'accumulated ot', 'overtime payout', 'ot pay'],
         icon: CreditCard,
     },
     {
@@ -619,7 +637,7 @@ export default function SidebarSearchBar({ collapsed, setCollapsed }: SidebarSea
                 type: 'employee',
                 title: name,
                 subtitle,
-                tag: emp.pr_employee_code || `EMP #${emp.pr_employee_id}`,
+                tag: `EMP #${emp.pr_employee_id}`,
                 href: `/employee/${emp.pr_employee_id}`,
                 icon: User,
             });
@@ -1132,7 +1150,7 @@ export default function SidebarSearchBar({ collapsed, setCollapsed }: SidebarSea
                                 <Search className="w-8 h-8 text-slate-300 mx-auto mb-2" />
                                 <div className="text-[13px] font-semibold text-slate-700">No results found for &ldquo;{query}&rdquo;</div>
                                 <div className="text-[11.5px] text-slate-400 mt-1 max-w-[240px] mx-auto">
-                                    Search by employee code, name, department, or module name like Attendance or Payroll
+                                    Search by employee ID, name, department, or module name like Attendance or Payroll
                                 </div>
                             </div>
                         )}

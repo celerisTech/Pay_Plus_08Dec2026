@@ -43,6 +43,12 @@ export default function PermissionMasterView({
     const [message, setMessage] = useState("");
     const [messageType, setMessageType] = useState<"success" | "error">("success");
 
+    useEffect(() => {
+        if (!message) return;
+        const timer = setTimeout(() => setMessage(""), 3000);
+        return () => clearTimeout(timer);
+    }, [message]);
+
     // Modal & Form State
     const [isModalOpen, setIsModalOpen] = useState(false);
     const [isEditing, setIsEditing] = useState(false);
@@ -204,7 +210,11 @@ export default function PermissionMasterView({
     };
 
     const handleFocus = (e: React.FocusEvent<HTMLInputElement>) => {
-        e.target.select();
+        if (e.target.value === "0") {
+            setFormData((prev) => ({ ...prev, [e.target.name]: "" }));
+        } else {
+            e.target.select();
+        }
     };
 
     const handleSubmit = async (e: React.FormEvent) => {
@@ -376,33 +386,8 @@ export default function PermissionMasterView({
                                 </div>
 
                                 <form onSubmit={handleSubmit} onKeyDown={handleFormKeyDown} className="p-6 space-y-4 overflow-y-auto">
+                                    <input type="hidden" name="pr_company_id" value={formData.pr_company_id} />
                                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                        <div>
-                                            <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">
-                                                Company
-                                            </label>
-                                            <div className="w-full px-4 py-2 bg-gray-50 border border-gray-200 rounded-lg text-gray-700 font-medium text-sm">
-                                                {activeCompanyName}
-                                            </div>
-                                            <input type="hidden" name="pr_company_id" value={formData.pr_company_id} />
-                                        </div>
-
-                                        <div>
-                                            <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">
-                                                Permission Code <span className="text-red-500">*</span>
-                                            </label>
-                                            <input
-                                                ref={formCodeRef}
-                                                type="text"
-                                                name="pr_permission_code"
-                                                value={formData.pr_permission_code}
-                                                onChange={handleChange}
-                                                required
-                                                placeholder="e.g. SL"
-                                                className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none bg-white text-sm font-medium uppercase"
-                                            />
-                                        </div>
-
                                         <div className="md:col-span-2">
                                             <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">
                                                 Permission Name <span className="text-red-500">*</span>

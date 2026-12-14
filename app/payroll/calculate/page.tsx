@@ -305,6 +305,68 @@ export default function PayrollCalculatePage() {
   const [accumulatedUnpaidOt, setAccumulatedUnpaidOt] = useState<number>(0);
   const [otPayoutChoice, setOtPayoutChoice] = useState<'full' | 'partial' | 'skip'>('full');
   const [partialOtInput, setPartialOtInput] = useState<string>('');
+  const [otPayoutMode, setOtPayoutMode] = useState<'auto_include' | 'ask_before_salary' | 'standalone_only'>('ask_before_salary');
+  const [showOtPromptModal, setShowOtPromptModal] = useState(false);
+  const [otPromptHandledMonth, setOtPromptHandledMonth] = useState<string>('');
+  const otReturnSkipMonthRef = useRef<string | null>(null);
+  const [prepStatus, setPrepStatus] = useState<PreparationStatusState | null>(null);
+  const isSalaryPrepDateToday = Boolean(
+    prepStatus && !prepStatus.loading && prepStatus.isScheduleEnabled && prepStatus.isDueToday
+  );
+
+  useEffect(() => {
+    if (!selectedCompany) return;
+    const monthKey = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
+    const hasFromParam = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('from') === 'ot-payout';
+    if (hasFromParam && otReturnSkipMonthRef.current === null) {
+      otReturnSkipMonthRef.current = monthKey;
+    }
+    const skipPopupForReturn = hasFromParam && otReturnSkipMonthRef.current === monthKey;
+    let cancelled = false;
+    authenticatedFetch(`/api/payroll/ot-payout/settings?companyId=${selectedCompany}`)
+      .then(r => r.json())
+      .then(d => {
+        if (cancelled || !d?.success || !d.mode) return;
+        setOtPayoutMode(d.mode);
+        if (d.mode === 'auto_include') {
+          setIncludeOT(true);
+          setShowOtPromptModal(false);
+        } else if (d.mode === 'standalone_only') {
+          setIncludeOT(false);
+          setOtPayoutChoice('skip');
+          const savedChoice = typeof window !== 'undefined'
+            ? sessionStorage.getItem(`otPromptHandled_${selectedCompany}_monthly_${monthKey}`)
+            : null;
+          if (!savedChoice && otPromptHandledMonth !== monthKey && !skipPopupForReturn) {
+            setShowOtPromptModal(isSalaryPrepDateToday);
+          } else if (savedChoice || skipPopupForReturn) {
+            setOtPromptHandledMonth(monthKey);
+            setShowOtPromptModal(false);
+          }
+        } else if (d.mode === 'ask_before_salary') {
+          const savedChoice = typeof window !== 'undefined'
+            ? sessionStorage.getItem(`otPromptHandled_${selectedCompany}_monthly_${monthKey}`)
+            : null;
+          if (savedChoice === 'yes') {
+            setIncludeOT(true);
+            setOtPromptHandledMonth(monthKey);
+            setShowOtPromptModal(false);
+          } else if (savedChoice === 'no') {
+            setIncludeOT(false);
+            setOtPayoutChoice('skip');
+            setOtPromptHandledMonth(monthKey);
+            setShowOtPromptModal(false);
+          } else if (otPromptHandledMonth !== monthKey && !skipPopupForReturn) {
+            setShowOtPromptModal(isSalaryPrepDateToday);
+          } else if (skipPopupForReturn) {
+            setOtPromptHandledMonth(monthKey);
+            setShowOtPromptModal(false);
+          }
+        }
+      })
+      .catch(() => { });
+    return () => { cancelled = true; };
+  }, [selectedCompany, selectedYear, selectedMonth, otPromptHandledMonth, setIncludeOT, isSalaryPrepDateToday]);
 
   useEffect(() => {
     const empId = payrollData?.employeeId || (selectedEmployeeIds.length === 1 ? Number(selectedEmployeeIds[0]) : 0);
@@ -322,6 +384,14 @@ export default function PayrollCalculatePage() {
         const data = await res.json();
         if (!cancelled && data.success) {
           setAccumulatedUnpaidOt(Number(data.unpaidBalance || 0));
+          if (data.salaryDecision === 'skip') {
+            setOtPayoutChoice('skip');
+          } else if (data.salaryDecision === 'partial') {
+            setOtPayoutChoice('partial');
+            setPartialOtInput(String(data.salaryDecisionAmount ?? 0));
+          } else if (data.salaryDecision === 'full') {
+            setOtPayoutChoice('full');
+          }
         }
       } catch {
         // ignore
@@ -331,7 +401,6 @@ export default function PayrollCalculatePage() {
       cancelled = true;
     };
   }, [payrollData?.employeeId, selectedEmployeeIds, selectedCompany, selectedYear, selectedMonth]);
-  const [prepStatus, setPrepStatus] = useState<PreparationStatusState | null>(null);
   const isPeriodLocked = Boolean(prepStatus?.isPrepared);
   const lockedEmployeeIdSet = useMemo(() => {
     const set = new Set<number>();
@@ -566,11 +635,11 @@ export default function PayrollCalculatePage() {
           setEmployeeCacheVersion((v) => v + 1);
         }
       })
-      .catch(() => {});
+      .catch(() => { });
   }, [selectedCompany, initialEmpId]);
 
   useEffect(() => {
-    if (selectedDepartment) {
+    if (selectedDepartment && selectedDepartment !== "UNASSIGNED") {
       fetchWithCache(
         `/api/department-subcategory?department_id=${selectedDepartment}`,
       )
@@ -917,6 +986,13 @@ export default function PayrollCalculatePage() {
     }
 
     const employeeId = selectedEmployeeIds[0];
+    const effectiveIncludeOT = includeOT && otPayoutChoice !== 'skip';
+    const rawOtAmt = payrollData.otAmount || 0;
+    const effectiveApprovedOt = !effectiveIncludeOT
+      ? 0
+      : otPayoutChoice === 'partial'
+        ? Math.max(0, Number(partialOtInput || 0))
+        : rawOtAmt;
 
     try {
       setSaving(true);
@@ -929,11 +1005,11 @@ export default function PayrollCalculatePage() {
           month: selectedMonth,
           save: true,
           createdBy: "SYSTEM",
-          includeOT,
+          includeOT: effectiveIncludeOT,
           includeAdvanceGiven,
           includeAdvanceDeduction,
-          approvedOtAmount: includeOT ? payrollData.otAmount : 0,
-          approvedOtHours: includeOT ? (payrollData.otEligibleHours || payrollData.otHours) : 0,
+          approvedOtAmount: effectiveApprovedOt,
+          approvedOtHours: effectiveApprovedOt > 0 ? (payrollData.otEligibleHours || payrollData.otHours) : 0,
         }),
       });
 
@@ -1004,6 +1080,16 @@ export default function PayrollCalculatePage() {
         setPayrollData(processedData);
         // Fetch incentives and deductions in parallel after saving
         await Promise.all([fetchIncentives(), fetchDeductions()]);
+        // Refresh accumulated unpaid OT balance after saving payout
+        if (selectedCompany) {
+          const mStr = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
+          authenticatedFetch(`/api/payroll/ot-payout?companyId=${selectedCompany}&employeeId=${employeeId}&month=${mStr}`)
+            .then(r => r.json())
+            .then(d => {
+              if (d?.success) setAccumulatedUnpaidOt(Number(d.unpaidBalance || 0));
+            })
+            .catch(() => { });
+        }
 
         const slipUrl = `/consolidated_salary_slip?month=${selectedMonth}&year=${selectedYear}&type=MONTHLY`;
         const prepOutcome = await maybePromptPrepareAndLockAfterSave({
@@ -1321,10 +1407,10 @@ export default function PayrollCalculatePage() {
     totalEmployees > 0 &&
     filteredEmployees.length > 0 &&
     selectedEmployeeIds.length >= totalEmployees &&
-    filteredEmployees.every((e) => selectedIdSet.has(e.id.toString()));
+    filteredEmployees.every((e) => selectedIdSet.has((e.pr_employee_id ?? e.id).toString()));
 
   const handleEmployeeClick = (employee: CalculationEmployee) => {
-    const empId = employee.id.toString();
+    const empId = (employee.pr_employee_id ?? employee.id).toString();
     employeeCacheRef.current.set(empId, employee);
     setSelectedEmployeeIds((prev) => {
       if (prev.includes(empId)) {
@@ -1348,7 +1434,7 @@ export default function PayrollCalculatePage() {
       return;
     }
     if (totalEmployees <= filteredEmployees.length && currentPage === 1) {
-      setSelectedEmployeeIds(filteredEmployees.map((emp) => emp.id.toString()));
+      setSelectedEmployeeIds(filteredEmployees.map((emp) => (emp.pr_employee_id ?? emp.id).toString()));
       setPayrollData(null);
       setAttendanceSummary(null);
       return;
@@ -1676,195 +1762,47 @@ export default function PayrollCalculatePage() {
 
         {/* Selection Panel (Select Period & Select Employee) */}
         <div className="flex flex-col xl:flex-row gap-6 items-start w-full mb-6">
-            {/* Left Column - Select Period & Calculate */}
-            <div className="w-full xl:w-1/3 flex flex-col gap-6">
-              {/* Selection Form */}
-              <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-6 mb-6">
-                <h2 className="text-lg font-semibold text-gray-800 mb-4">
-                  Select Period & Calculate
-                </h2>
+          {/* Left Column - Select Period & Calculate */}
+          <div className="w-full xl:w-1/3 flex flex-col gap-6">
+            {/* Selection Form */}
+            <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-6 mb-6">
+              <h2 className="text-lg font-semibold text-gray-800 mb-4">
+                Select Period & Calculate
+              </h2>
 
-                <div className="flex flex-col gap-4">
-                  {/* Selected Employee Display */}
-                  {selectedEmployeeIds.length > 0 && (
-                    <div className="md:col-span-2 p-3 bg-blue-50 border border-blue-200 rounded-lg flex items-center justify-between">
-                      <div className="flex-1">
-                        <div className="text-sm text-gray-600 mb-1">
-                          {selectedEmployeeIds.length === 1
-                            ? "Selected Employee"
-                            : "Selected Employees"}
-                        </div>
-                        <div className="font-semibold text-gray-900">
-                          {selectedEmployeeIds.length === 1 &&
-                            selectedEmployee ? (
-                            <>
-                              {selectedEmployee.pr_employee_id} -{" "}
-                              {formatEmployeeName(selectedEmployee.pr_first_name, selectedEmployee.pr_middle_name, selectedEmployee.pr_last_name)}
-                            </>
-                          ) : (
-                            <span>
-                              {selectedEmployeeIds.length} Employees Selected
-                            </span>
-                          )}
-                        </div>
+              <div className="flex flex-col gap-4">
+                {/* Selected Employee Display */}
+                {selectedEmployeeIds.length > 0 && (
+                  <div className="md:col-span-2 p-3 bg-blue-50 border border-blue-200 rounded-lg flex items-center justify-between">
+                    <div className="flex-1">
+                      <div className="text-sm text-gray-600 mb-1">
+                        {selectedEmployeeIds.length === 1
+                          ? "Selected Employee"
+                          : "Selected Employees"}
                       </div>
-                      <button
-                        onClick={() => {
-                          setSelectedEmployeeIds([]);
-                          setEmployeeSearch("");
-                          setPayrollData(null);
-                          setAttendanceSummary(null);
-                        }}
-                        className="ml-4 p-2 text-gray-500 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
-                        title="Remove selection"
-                      >
-                        <svg
-                          className="w-5 h-5"
-                          fill="none"
-                          stroke="currentColor"
-                          viewBox="0 0 24 24"
-                        >
-                          <path
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            strokeWidth={2}
-                            d="M6 18L18 6M6 6l12 12"
-                          />
-                        </svg>
-                      </button>
+                      <div className="font-semibold text-gray-900">
+                        {selectedEmployeeIds.length === 1 &&
+                          selectedEmployee ? (
+                          <>
+                            {selectedEmployee.pr_employee_id} -{" "}
+                            {formatEmployeeName(selectedEmployee.pr_first_name, selectedEmployee.pr_middle_name, selectedEmployee.pr_last_name)}
+                          </>
+                        ) : (
+                          <span>
+                            {selectedEmployeeIds.length} Employees Selected
+                          </span>
+                        )}
+                      </div>
                     </div>
-                  )}
-
-                  {/* Month & Year Selection */}
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-1">
-                      Month & Year <span className="text-red-500">*</span>
-                    </label>
-                    <MonthYearPicker
-                      year={selectedYear}
-                      month={selectedMonth}
-                      onChange={(nextYear, nextMonth) => {
-                        setSelectedYear(nextYear);
-                        setSelectedMonth(nextMonth);
-                        setPayrollData(null);
-                      }}
-                    />
-                  </div>
-                </div>
-
-                <div className={`mt-6 p-4 bg-gray-50 rounded-lg border border-gray-200 ${isPeriodLocked ? "opacity-60" : ""}`}>
-                  <label className={`flex items-center gap-3 group ${isPeriodLocked ? "cursor-not-allowed" : "cursor-pointer"}`}>
-                    <div className="relative">
-                      <input
-                        type="checkbox"
-                        checked={includeOT}
-                        disabled={isPeriodLocked}
-                        onChange={(e) => {
-                          if (isPeriodLocked) return;
-                          setIncludeOT(e.target.checked);
-                          // Clear results when toggle changes to force recalculate
-                          setPayrollData(null);
-                        }}
-                        className="sr-only peer"
-                      />
-                      <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-blue-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600"></div>
-                    </div>
-                    <span className="text-sm font-medium text-gray-700 group-hover:text-blue-600 transition-colors">
-                      Include Overtime (OT) in Calculation
-                    </span>
-                  </label>
-                  <p className="text-xs text-gray-500 mt-2 ml-14">
-                    {includeOT
-                      ? "Overtime amount will be calculated and added to the gross salary."
-                      : "Overtime will be excluded. The OT amount will show as ₹0.00 in the results."}
-                  </p>
-                </div>
-
-                
-
-                <div className={`mt-3 p-4 bg-gray-50 rounded-lg border border-gray-200 ${isPeriodLocked ? "opacity-60" : ""}`}>
-                  <label className={`flex items-center gap-3 group ${isPeriodLocked ? "cursor-not-allowed" : "cursor-pointer"}`}>
-                    <div className="relative">
-                      <input
-                        type="checkbox"
-                        checked={includeAdvanceGiven}
-                        disabled={isPeriodLocked}
-                        onChange={(e) => {
-                          if (isPeriodLocked) return;
-                          setIncludeAdvanceGiven(e.target.checked);
-                          // Clear results when toggle changes to force recalculate
-                          setPayrollData(null);
-                        }}
-                        className="sr-only peer"
-                      />
-                      <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-green-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-green-600"></div>
-                    </div>
-                    <span className="text-sm font-medium text-gray-700 group-hover:text-green-600 transition-colors">
-                      Include Advance Given (Added to Gross)
-                    </span>
-                  </label>
-                  <p className="text-xs text-gray-500 mt-2 ml-14">
-                    {includeAdvanceGiven
-                      ? "Advance given during this month will be added to the gross salary."
-                      : "Advance given will be excluded from the gross salary calculation."}
-                  </p>
-                </div>
-
-                <div className={`mt-3 p-4 bg-gray-50 rounded-lg border border-gray-200 ${isPeriodLocked ? "opacity-60" : ""}`}>
-                  <label className={`flex items-center gap-3 group ${isPeriodLocked ? "cursor-not-allowed" : "cursor-pointer"}`}>
-                    <div className="relative">
-                      <input
-                        type="checkbox"
-                        checked={includeAdvanceDeduction}
-                        disabled={isPeriodLocked}
-                        onChange={(e) => {
-                          if (isPeriodLocked) return;
-                          setIncludeAdvanceDeduction(e.target.checked);
-                          // Clear results when toggle changes to force recalculate
-                          setPayrollData(null);
-                        }}
-                        className="sr-only peer"
-                      />
-                      <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-red-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-red-600"></div>
-                    </div>
-                    <span className="text-sm font-medium text-gray-700 group-hover:text-red-600 transition-colors">
-                      Include Advance Deduction (Deducted from Net)
-                    </span>
-                  </label>
-                  <p className="text-xs text-gray-500 mt-2 ml-14">
-                    {includeAdvanceDeduction
-                      ? "Advance deductions recorded during this month will be subtracted from net salary."
-                      : "Advance deductions will be excluded from the salary calculation."}
-                  </p>
-                </div>
-
-                <div className="mt-4 flex gap-3">
-                  {!hasPermission("CALCULATE_PAYROLL", "create") ? (
-                    <span className="px-3 py-1 bg-gray-100 text-gray-600 rounded-lg text-sm font-medium border border-gray-200">
-                      READ ONLY
-                    </span>
-                  ) : selectedEmployeeIds.length === 1 ? (
-                    <>
-                      <button
-                        onClick={handleInitiateCalculate}
-                        disabled={calculating || saving || isPeriodLocked}
-                        className="px-6 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:bg-gray-400 disabled:cursor-not-allowed font-medium"
-                      >
-                        {calculating ? "Calculating..." : "Calculate Preview"}
-                      </button>
-                      <button
-                        onClick={handleBulkCalculate}
-                        disabled={calculating || saving || isPeriodLocked}
-                        className="px-6 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:bg-gray-400 disabled:cursor-not-allowed font-medium shadow-sm"
-                      >
-                        {calculating ? "Processing..." : "Calculate & Save"}
-                      </button>
-                    </>
-                  ) : (
                     <button
-                      onClick={handleBulkCalculate}
-                      disabled={selectedEmployeeIds.length === 0 || calculating || isPeriodLocked}
-                      className="px-6 py-2 flex items-center gap-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:bg-gray-400 disabled:cursor-not-allowed font-medium shadow-md"
+                      onClick={() => {
+                        setSelectedEmployeeIds([]);
+                        setEmployeeSearch("");
+                        setPayrollData(null);
+                        setAttendanceSummary(null);
+                      }}
+                      className="ml-4 p-2 text-gray-500 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+                      title="Remove selection"
                     >
                       <svg
                         className="w-5 h-5"
@@ -1876,281 +1814,430 @@ export default function PayrollCalculatePage() {
                           strokeLinecap="round"
                           strokeLinejoin="round"
                           strokeWidth={2}
-                          d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
+                          d="M6 18L18 6M6 6l12 12"
                         />
                       </svg>
-                      {calculating
-                        ? (bulkProgress
-                            ? `Processing (${bulkProgress.completed}/${bulkProgress.total})...`
-                            : "Processing Bulk Calculation...")
-                        : `Bulk Calculate & Save (${selectedEmployeeIds.length})`}
                     </button>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Right Column - Employee Selection & List */}
-            <div className="w-full xl:w-2/3 flex flex-col gap-6">
-              <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-6">
-                <div className="flex items-center justify-between mb-4">
-                  <h2 className="text-lg font-semibold text-gray-800">
-                    Select Employee
-                  </h2>
-                  <span className="text-xs text-gray-500 font-medium">
-                    {totalEmployees > filteredEmployees.length
-                      ? `Showing ${(currentPage - 1) * PAGE_SIZE + 1}-${Math.min(currentPage * PAGE_SIZE, totalEmployees)} of ${totalEmployees} employee(s)`
-                      : `Showing ${totalEmployees} employee(s)`}
-                  </span>
-                </div>
-
-                <div className="mb-4">
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                    <div className="flex-1">
-                      <label className="block text-sm font-medium text-gray-700 mb-1">
-                        Department Filter
-                      </label>
-                      <select
-                        value={selectedDepartment}
-                        onChange={(e) => {
-                          setSelectedDepartment(e.target.value);
-                          setCurrentPage(1);
-                          setSelectedEmployeeIds([]); // Clear selection when filter changes
-                          setPayrollData(null);
-                          setAttendanceSummary(null);
-                        }}
-                        className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
-                      >
-                        <option value="">All Departments</option>
-                        {departments.map((dept) => (
-                          <option
-                            key={dept.pr_department_id}
-                            value={dept.pr_department_id}
-                          >
-                            {dept.pr_department_name}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div className="flex-1">
-                      <label className="block text-sm font-medium text-gray-700 mb-1">
-                        Sub Department Filter
-                      </label>
-                      <select
-                        value={selectedSubdepartment}
-                        onChange={(e) => {
-                          setSelectedSubdepartment(e.target.value);
-                          setCurrentPage(1);
-                          setSelectedEmployeeIds([]); // Clear selection when filter changes
-                          setPayrollData(null);
-                          setAttendanceSummary(null);
-                        }}
-                        disabled={!selectedDepartment}
-                        className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-50"
-                      >
-                        <option value="">All Sub Departments</option>
-                        {subdepartments.map((sub) => (
-                          <option
-                            key={sub.pr_subcategory_id}
-                            value={sub.pr_subcategory_id}
-                          >
-                            {sub.pr_subcategory_name}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div className="flex-1">
-                      <label className="block text-sm font-medium text-gray-700 mb-1">
-                        Designation Filter
-                      </label>
-                      <select
-                        value={selectedDesignation}
-                        onChange={(e) => {
-                          setSelectedDesignation(e.target.value);
-                          setCurrentPage(1);
-                          setSelectedEmployeeIds([]); // Clear selection when filter changes
-                          setPayrollData(null);
-                          setAttendanceSummary(null);
-                        }}
-                        className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
-                      >
-                        <option value="">All Designations</option>
-                        {designations.map((desig) => (
-                          <option
-                            key={desig.pr_designation_id}
-                            value={desig.pr_designation_id}
-                          >
-                            {desig.pr_designation_name}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
                   </div>
-                </div>
+                )}
 
-                {/* Employee List */}
-
-                {/* Search Bar */}
-                <div className="mb-4">
+                {/* Month & Year Selection */}
+                <div>
                   <label className="block text-sm font-medium text-gray-700 mb-1">
-                    Search Employee
+                    Month & Year <span className="text-red-500">*</span>
                   </label>
-                  <input
-                    type="text"
-                    placeholder="Search employee by ID, name, department, sub-department, or designation..."
-                    value={employeeSearch}
-                    onChange={(e) => {
-                      setEmployeeSearch(e.target.value);
-                      setShowSuggestions(true);
+                  <MonthYearPicker
+                    year={selectedYear}
+                    month={selectedMonth}
+                    onChange={(nextYear, nextMonth) => {
+                      setSelectedYear(nextYear);
+                      setSelectedMonth(nextMonth);
+                      setPayrollData(null);
                     }}
-                    onFocus={() => setShowSuggestions(true)}
-                    className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                 </div>
+              </div>
 
-                {/* Employee List Table */}
-                {loading ? (
-                  <div className="text-center py-8 text-gray-500">
-                    Loading employees...
+              <div className={`mt-6 p-4 bg-gray-50 rounded-lg border border-gray-200 ${isPeriodLocked ? "opacity-60" : ""}`}>
+                <label className={`flex items-center gap-3 group ${isPeriodLocked ? "cursor-not-allowed" : "cursor-pointer"}`}>
+                  <div className="relative">
+                    <input
+                      type="checkbox"
+                      checked={includeOT}
+                      disabled={isPeriodLocked}
+                      onChange={(e) => {
+                        if (isPeriodLocked) return;
+                        setIncludeOT(e.target.checked);
+                        // Clear results when toggle changes to force recalculate
+                        setPayrollData(null);
+                      }}
+                      className="sr-only peer"
+                    />
+                    <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-blue-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600"></div>
                   </div>
-                ) : filteredEmployees.length === 0 ? (
-                  <div className="text-center py-8 text-gray-500">
-                    {selectedCompany
-                      ? "No employees found for selected company"
-                      : "No employees found"}
+                  <span className="text-sm font-medium text-gray-700 group-hover:text-blue-600 transition-colors">
+                    Include Overtime (OT) in Calculation
+                  </span>
+                </label>
+                <p className="text-xs text-gray-500 mt-2 ml-14">
+                  {includeOT
+                    ? "Overtime amount will be calculated and added to the gross salary."
+                    : "Overtime will be excluded. The OT amount will show as ₹0.00 in the results."}
+                </p>
+              </div>
+
+
+
+              <div className={`mt-3 p-4 bg-gray-50 rounded-lg border border-gray-200 ${isPeriodLocked ? "opacity-60" : ""}`}>
+                <label className={`flex items-center gap-3 group ${isPeriodLocked ? "cursor-not-allowed" : "cursor-pointer"}`}>
+                  <div className="relative">
+                    <input
+                      type="checkbox"
+                      checked={includeAdvanceGiven}
+                      disabled={isPeriodLocked}
+                      onChange={(e) => {
+                        if (isPeriodLocked) return;
+                        setIncludeAdvanceGiven(e.target.checked);
+                        // Clear results when toggle changes to force recalculate
+                        setPayrollData(null);
+                      }}
+                      className="sr-only peer"
+                    />
+                    <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-green-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-green-600"></div>
                   </div>
+                  <span className="text-sm font-medium text-gray-700 group-hover:text-green-600 transition-colors">
+                    Include Advance Given (Added to Gross)
+                  </span>
+                </label>
+                <p className="text-xs text-gray-500 mt-2 ml-14">
+                  {includeAdvanceGiven
+                    ? "Advance given during this month will be added to the gross salary."
+                    : "Advance given will be excluded from the gross salary calculation."}
+                </p>
+              </div>
+
+              <div className={`mt-3 p-4 bg-gray-50 rounded-lg border border-gray-200 ${isPeriodLocked ? "opacity-60" : ""}`}>
+                <label className={`flex items-center gap-3 group ${isPeriodLocked ? "cursor-not-allowed" : "cursor-pointer"}`}>
+                  <div className="relative">
+                    <input
+                      type="checkbox"
+                      checked={includeAdvanceDeduction}
+                      disabled={isPeriodLocked}
+                      onChange={(e) => {
+                        if (isPeriodLocked) return;
+                        setIncludeAdvanceDeduction(e.target.checked);
+                        // Clear results when toggle changes to force recalculate
+                        setPayrollData(null);
+                      }}
+                      className="sr-only peer"
+                    />
+                    <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-red-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-red-600"></div>
+                  </div>
+                  <span className="text-sm font-medium text-gray-700 group-hover:text-red-600 transition-colors">
+                    Include Advance Deduction (Deducted from Net)
+                  </span>
+                </label>
+                <p className="text-xs text-gray-500 mt-2 ml-14">
+                  {includeAdvanceDeduction
+                    ? "Advance deductions recorded during this month will be subtracted from net salary."
+                    : "Advance deductions will be excluded from the salary calculation."}
+                </p>
+              </div>
+
+              <div className="mt-4 flex gap-3">
+                {!hasPermission("CALCULATE_PAYROLL", "create") ? (
+                  <span className="px-3 py-1 bg-gray-100 text-gray-600 rounded-lg text-sm font-medium border border-gray-200">
+                    READ ONLY
+                  </span>
+                ) : selectedEmployeeIds.length === 1 ? (
+                  <>
+                    <button
+                      onClick={handleInitiateCalculate}
+                      disabled={calculating || saving || isPeriodLocked}
+                      className="px-6 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:bg-gray-400 disabled:cursor-not-allowed font-medium"
+                    >
+                      {calculating ? "Calculating..." : "Calculate Preview"}
+                    </button>
+                    <button
+                      onClick={handleBulkCalculate}
+                      disabled={calculating || saving || isPeriodLocked}
+                      className="px-6 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:bg-gray-400 disabled:cursor-not-allowed font-medium shadow-sm"
+                    >
+                      {calculating ? "Processing..." : "Calculate & Save"}
+                    </button>
+                  </>
                 ) : (
-                  <div className="border border-gray-200 rounded-lg overflow-hidden">
-                    <div className="overflow-x-auto max-h-[500px] overflow-y-auto">
-                      <table className="w-full">
-                        <thead className="bg-gray-50 sticky top-0 z-10">
-                          <tr>
-                            <th className="px-4 py-3 text-left w-12 border-b border-gray-200 border-r">
-                              <input
-                                type="checkbox"
-                                className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500 disabled:opacity-50"
-                                onChange={toggleAllEmployees}
-                                disabled={selectingAll}
-                                checked={allFilteredSelected}
-                                title={selectingAll ? "Selecting all matching employees..." : "Select all matching employees across pages"}
-                              />
-                            </th>
-                            <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border-b border-gray-200 border-r">
-                              Employee ID
-                            </th>
-                            <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border-b border-gray-200 border-r">
-                              Employee Name
-                            </th>
-                            <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border-b border-gray-200 border-r">
-                              Department
-                            </th>
-                            <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border-b border-gray-200 border-r">
-                              Sub Department
-                            </th>
-                            <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border-b border-gray-200">
-                              Designation
-                            </th>
-                          </tr>
-                        </thead>
-                        <tbody className="bg-white divide-y divide-gray-200">
-                          {filteredEmployees.map((emp) => {
-                            const isSelected = selectedIdSet.has(
-                              emp.id.toString(),
-                            );
-                            const isEmpLocked = lockedEmployeeIdSet.has(Number(emp.id));
-                            return (
-                              <tr
-                                key={emp.id}
-                                onClick={() => handleEmployeeClick(emp)}
-                                className={`cursor-pointer transition-all ${isSelected
-                                  ? "bg-blue-50 hover:bg-blue-100"
-                                  : "hover:bg-gray-50"
-                                  }`}
-                              >
-                                <td
-                                  className="px-4 py-3 whitespace-nowrap border-r border-gray-200"
-                                  onClick={(e) => e.stopPropagation()}
-                                >
-                                  <input
-                                    type="checkbox"
-                                    className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500"
-                                    checked={isSelected}
-                                    onChange={() => handleEmployeeClick(emp)}
-                                  />
-                                </td>
-                                <td className="px-4 py-3 whitespace-nowrap border-r border-gray-200">
-                                  <div className="font-medium text-gray-900">
-                                    {emp.pr_employee_id || emp.id}
-                                  </div>
-                                </td>
-                                <td className="px-4 py-3 border-r border-gray-200">
-                                  <div className="flex items-center gap-2 text-sm font-medium text-gray-900">
-                                    <span>
-                                      {formatEmployeeName(emp.pr_first_name, emp.pr_middle_name, emp.pr_last_name)}
-                                    </span>
-                                    {isEmpLocked && (
-                                      <span
-                                        title="Locked in Salary Preparation"
-                                        className="inline-flex items-center gap-1 rounded-full bg-amber-100 border border-amber-300 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-800 shrink-0"
-                                      >
-                                        Locked
-                                      </span>
-                                    )}
-                                  </div>
-                                </td>
-                                <td className="px-4 py-3 border-r border-gray-200">
-                                  <div className="text-sm text-gray-600">
-                                    {emp.pr_department_name || "-"}
-                                  </div>
-                                </td>
-                                <td className="px-4 py-3 border-r border-gray-200">
-                                  <div className="text-sm text-gray-600">
-                                    {emp.pr_subcategory_name || "-"}
-                                  </div>
-                                </td>
-                                <td className="px-4 py-3">
-                                  <div className="text-sm text-gray-600">
-                                    {emp.pr_designation_name || "-"}
-                                  </div>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                    {totalPages > 1 && (
-                      <div className="flex items-center justify-between px-4 py-2.5 bg-gray-50 border-t border-gray-200 text-xs text-gray-600">
-                        <span>
-                          Page {currentPage} of {totalPages} ({totalEmployees} total)
-                        </span>
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={currentPage <= 1 || loading}
-                            onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                            className="px-2.5 py-1 rounded border border-gray-300 bg-white hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed font-medium"
-                          >
-                            Prev
-                          </button>
-                          <button
-                            type="button"
-                            disabled={currentPage >= totalPages || loading}
-                            onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                            className="px-2.5 py-1 rounded border border-gray-300 bg-white hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed font-medium"
-                          >
-                            Next
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
+                  <button
+                    onClick={handleBulkCalculate}
+                    disabled={selectedEmployeeIds.length === 0 || calculating || isPeriodLocked}
+                    className="px-6 py-2 flex items-center gap-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:bg-gray-400 disabled:cursor-not-allowed font-medium shadow-md"
+                  >
+                    <svg
+                      className="w-5 h-5"
+                      fill="none"
+                      stroke="currentColor"
+                      viewBox="0 0 24 24"
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeWidth={2}
+                        d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
+                      />
+                    </svg>
+                    {calculating
+                      ? (bulkProgress
+                        ? `Processing (${bulkProgress.completed}/${bulkProgress.total})...`
+                        : "Processing Bulk Calculation...")
+                      : `Bulk Calculate & Save (${selectedEmployeeIds.length})`}
+                  </button>
                 )}
               </div>
             </div>
           </div>
+
+          {/* Right Column - Employee Selection & List */}
+          <div className="w-full xl:w-2/3 flex flex-col gap-6">
+            <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-6">
+              <div className="flex items-center justify-between mb-4">
+                <h2 className="text-lg font-semibold text-gray-800">
+                  Select Employee
+                </h2>
+                <span className="text-xs text-gray-500 font-medium">
+                  {totalEmployees > filteredEmployees.length
+                    ? `Showing ${(currentPage - 1) * PAGE_SIZE + 1}-${Math.min(currentPage * PAGE_SIZE, totalEmployees)} of ${totalEmployees} employee(s)`
+                    : `Showing ${totalEmployees} employee(s)`}
+                </span>
+              </div>
+
+              <div className="mb-4">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div className="flex-1">
+                    <label className="block text-sm font-medium text-gray-700 mb-1">
+                      Department Filter
+                    </label>
+                    <select
+                      value={selectedDepartment}
+                      onChange={(e) => {
+                        setSelectedDepartment(e.target.value);
+                        setCurrentPage(1);
+                        setSelectedEmployeeIds([]); // Clear selection when filter changes
+                        setPayrollData(null);
+                        setAttendanceSummary(null);
+                      }}
+                      className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    >
+                      <option value="">All Departments</option>
+                      <option value="UNASSIGNED">No Department (Unassigned)</option>
+                      {departments.map((dept) => (
+                        <option
+                          key={dept.pr_department_id}
+                          value={dept.pr_department_id}
+                        >
+                          {dept.pr_department_name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="flex-1">
+                    <label className="block text-sm font-medium text-gray-700 mb-1">
+                      Sub Department Filter
+                    </label>
+                    <select
+                      value={selectedSubdepartment}
+                      onChange={(e) => {
+                        setSelectedSubdepartment(e.target.value);
+                        setCurrentPage(1);
+                        setSelectedEmployeeIds([]); // Clear selection when filter changes
+                        setPayrollData(null);
+                        setAttendanceSummary(null);
+                      }}
+                      disabled={!selectedDepartment || selectedDepartment === "UNASSIGNED"}
+                      className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-50"
+                    >
+                      <option value="">All Sub Departments</option>
+                      {subdepartments.map((sub) => (
+                        <option
+                          key={sub.pr_subcategory_id}
+                          value={sub.pr_subcategory_id}
+                        >
+                          {sub.pr_subcategory_name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="flex-1">
+                    <label className="block text-sm font-medium text-gray-700 mb-1">
+                      Designation Filter
+                    </label>
+                    <select
+                      value={selectedDesignation}
+                      onChange={(e) => {
+                        setSelectedDesignation(e.target.value);
+                        setCurrentPage(1);
+                        setSelectedEmployeeIds([]); // Clear selection when filter changes
+                        setPayrollData(null);
+                        setAttendanceSummary(null);
+                      }}
+                      className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    >
+                      <option value="">All Designations</option>
+                      {designations.map((desig) => (
+                        <option
+                          key={desig.pr_designation_id}
+                          value={desig.pr_designation_id}
+                        >
+                          {desig.pr_designation_name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              {/* Employee List */}
+
+              {/* Search Bar */}
+              <div className="mb-4">
+                <label className="block text-sm font-medium text-gray-700 mb-1">
+                  Search Employee
+                </label>
+                <input
+                  type="text"
+                  placeholder="Search employee by ID, name, department, sub-department, or designation..."
+                  value={employeeSearch}
+                  onChange={(e) => {
+                    setEmployeeSearch(e.target.value);
+                    setShowSuggestions(true);
+                  }}
+                  onFocus={() => setShowSuggestions(true)}
+                  className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+
+              {/* Employee List Table */}
+              {loading ? (
+                <div className="text-center py-8 text-gray-500">
+                  Loading employees...
+                </div>
+              ) : filteredEmployees.length === 0 ? (
+                <div className="text-center py-8 text-gray-500">
+                  {selectedCompany
+                    ? "No employees found for selected company"
+                    : "No employees found"}
+                </div>
+              ) : (
+                <div className="border border-gray-200 rounded-lg overflow-hidden">
+                  <div className="overflow-x-auto max-h-[500px] overflow-y-auto">
+                    <table className="w-full">
+                      <thead className="bg-gray-50 sticky top-0 z-10">
+                        <tr>
+                          <th className="px-4 py-3 text-left w-12 border-b border-gray-200 border-r">
+                            <input
+                              type="checkbox"
+                              className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500 disabled:opacity-50"
+                              onChange={toggleAllEmployees}
+                              disabled={selectingAll}
+                              checked={allFilteredSelected}
+                              title={selectingAll ? "Selecting all matching employees..." : "Select all matching employees across pages"}
+                            />
+                          </th>
+                          <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border-b border-gray-200 border-r">
+                            Employee ID
+                          </th>
+                          <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border-b border-gray-200 border-r">
+                            Employee Name
+                          </th>
+                          <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border-b border-gray-200 border-r">
+                            Department
+                          </th>
+                          <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border-b border-gray-200 border-r">
+                            Sub Department
+                          </th>
+                          <th className="px-4 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border-b border-gray-200">
+                            Designation
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="bg-white divide-y divide-gray-200">
+                        {filteredEmployees.map((emp) => {
+                          const isSelected = selectedIdSet.has(
+                            emp.id.toString(),
+                          );
+                          const isEmpLocked = lockedEmployeeIdSet.has(Number(emp.id));
+                          return (
+                            <tr
+                              key={emp.id}
+                              onClick={() => handleEmployeeClick(emp)}
+                              className={`cursor-pointer transition-all ${isSelected
+                                ? "bg-blue-50 hover:bg-blue-100"
+                                : "hover:bg-gray-50"
+                                }`}
+                            >
+                              <td
+                                className="px-4 py-3 whitespace-nowrap border-r border-gray-200"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <input
+                                  type="checkbox"
+                                  className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500"
+                                  checked={isSelected}
+                                  onChange={() => handleEmployeeClick(emp)}
+                                />
+                              </td>
+                              <td className="px-4 py-3 whitespace-nowrap border-r border-gray-200">
+                                <div className="font-medium text-gray-900">
+                                  {emp.pr_employee_id || emp.id}
+                                </div>
+                              </td>
+                              <td className="px-4 py-3 border-r border-gray-200">
+                                <div className="flex items-center gap-2 text-sm font-medium text-gray-900">
+                                  <span>
+                                    {formatEmployeeName(emp.pr_first_name, emp.pr_middle_name, emp.pr_last_name)}
+                                  </span>
+                                  {isEmpLocked && (
+                                    <span
+                                      title="Locked in Salary Preparation"
+                                      className="inline-flex items-center gap-1 rounded-full bg-amber-100 border border-amber-300 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-800 shrink-0"
+                                    >
+                                      Locked
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="px-4 py-3 border-r border-gray-200">
+                                <div className="text-sm text-gray-600">
+                                  {emp.pr_department_name || "-"}
+                                </div>
+                              </td>
+                              <td className="px-4 py-3 border-r border-gray-200">
+                                <div className="text-sm text-gray-600">
+                                  {emp.pr_subcategory_name || "-"}
+                                </div>
+                              </td>
+                              <td className="px-4 py-3">
+                                <div className="text-sm text-gray-600">
+                                  {emp.pr_designation_name || "-"}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  {totalPages > 1 && (
+                    <div className="flex items-center justify-between px-4 py-2.5 bg-gray-50 border-t border-gray-200 text-xs text-gray-600">
+                      <span>
+                        Page {currentPage} of {totalPages} ({totalEmployees} total)
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={currentPage <= 1 || loading}
+                          onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                          className="px-2.5 py-1 rounded border border-gray-300 bg-white hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed font-medium"
+                        >
+                          Prev
+                        </button>
+                        <button
+                          type="button"
+                          disabled={currentPage >= totalPages || loading}
+                          onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                          className="px-2.5 py-1 rounded border border-gray-300 bg-white hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed font-medium"
+                        >
+                          Next
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
 
         {/* Single Employee 2-Partition Calculation Results */}
         {selectedEmployeeIds.length === 1 && payrollData && attendanceSummary && selectedEmployee ? (
@@ -2265,25 +2352,22 @@ export default function PayrollCalculatePage() {
                   {(() => {
                     const displayOtHours = payrollData?.otEligibleHours ?? payrollData?.otHours ?? attendanceSummary?.otEligibleHours ?? attendanceSummary?.totalOvertimeHours ?? 0;
                     return (
-                      <div className={`p-2.5 rounded-lg border text-center flex flex-col justify-between ${
-                        (displayOtHours > 0)
-                          ? 'bg-blue-50/90 border-blue-100'
-                          : 'bg-gray-50/90 border-gray-100'
+                      <div className={`p-2.5 rounded-lg border text-center flex flex-col justify-between ${(displayOtHours > 0)
+                        ? 'bg-blue-50/90 border-blue-100'
+                        : 'bg-gray-50/90 border-gray-100'
                         }`}>
-                        <p className={`text-xs font-semibold block uppercase tracking-wider ${
-                          (displayOtHours > 0)
-                            ? 'text-blue-700'
-                            : 'text-gray-600'
+                        <p className={`text-xs font-semibold block uppercase tracking-wider ${(displayOtHours > 0)
+                          ? 'text-blue-700'
+                          : 'text-gray-600'
                           }`}>OT Hours</p>
                         <div className="mt-1 flex flex-col items-center justify-center flex-1">
                           {payrollData?.isOtAssigned === false ? (
                             <span className="text-[11px] sm:text-xs text-gray-500 font-medium text-center">OT Not Assigned to this Employee</span>
                           ) : (
-                            <p className={`text-xl sm:text-2xl font-black ${
-                              (displayOtHours > 0)
-                                ? 'text-blue-600'
-                                : 'text-gray-600'
-                            }`}>
+                            <p className={`text-xl sm:text-2xl font-black ${(displayOtHours > 0)
+                              ? 'text-blue-600'
+                              : 'text-gray-600'
+                              }`}>
                               {formatHoursToHM(displayOtHours)}
                             </p>
                           )}
@@ -2305,300 +2389,326 @@ export default function PayrollCalculatePage() {
               const dispLta = payrollData.fixedLta ?? payrollData.lta;
               const dispSpecial = payrollData.fixedSpecialAllowance ?? payrollData.specialAllowance;
               const dispBonus = payrollData.fixedBonus ?? payrollData.bonus;
-              const dispOtAmount = payrollData.otAmount || 0;
-              const dispGross = payrollData.fixedGrossSalary ?? Math.max(0, Math.round((payrollData.grossSalary - dispOtAmount) * 100) / 100);
+              const rawOtAmount = Number(payrollData.otAmount || 0);
+              const effectiveIncludeOT = includeOT && otPayoutChoice !== 'skip';
+              const dispOtAmount = !effectiveIncludeOT
+                ? 0
+                : otPayoutChoice === 'partial'
+                  ? Math.max(0, Number(partialOtInput || 0))
+                  : rawOtAmount;
+              const dispGross = payrollData.fixedGrossSalary ?? Math.max(0, Math.round((payrollData.grossSalary - rawOtAmount) * 100) / 100);
               const dispLop = payrollData.lopDeduction || 0;
               const dispTotalDed = payrollData.displayTotalDeductions ?? Math.round((payrollData.totalDeductions + dispLop) * 100) / 100;
               const afterDedAmount = Math.max(0, Math.round((dispGross - dispTotalDed) * 100) / 100);
 
               return (
                 <>
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
-              {/* Earnings */}
-              <div className="bg-white rounded-xl shadow-xs border border-gray-200 p-4 flex flex-col justify-between">
-                <div>
-                  <div className="flex items-center justify-between mb-3 pb-2 border-b border-gray-100">
-                    <h2 className="text-base font-bold text-gray-800 uppercase tracking-wide flex items-center gap-2">
-                      <span className="w-2.5 h-2.5 rounded-full bg-green-500"></span>
-                      Earnings
-                    </h2>
-                  </div>
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
+                    {/* Earnings */}
+                    <div className="bg-white rounded-xl shadow-xs border border-gray-200 p-4 flex flex-col justify-between">
+                      <div>
+                        <div className="flex items-center justify-between mb-3 pb-2 border-b border-gray-100">
+                          <h2 className="text-base font-bold text-gray-800 uppercase tracking-wide flex items-center gap-2">
+                            <span className="w-2.5 h-2.5 rounded-full bg-green-500"></span>
+                            Earnings
+                          </h2>
+                        </div>
 
-                  <div className="divide-y divide-gray-100 text-sm">
-                    <div className="flex justify-between items-center py-1.5">
-                      <span className="text-gray-700 font-medium">Basic Salary</span>
-                      <span className="text-base font-bold text-gray-900">₹{dispBasic.toFixed(2)}</span>
+                        <div className="divide-y divide-gray-100 text-sm">
+                          <div className="flex justify-between items-center py-1.5">
+                            <span className="text-gray-700 font-medium">Basic Salary</span>
+                            <span className="text-base font-bold text-gray-900">₹{dispBasic.toFixed(2)}</span>
+                          </div>
+                          {payrollData.hasComponentsDivision !== false && (dispHra > 0 || dispConveyance > 0 || dispMedical > 0 || dispDa > 0 || dispLta > 0 || dispSpecial > 0 || dispBonus > 0) && (
+                            <>
+                              {dispHra > 0 && (
+                                <div className="flex justify-between items-center py-1.5">
+                                  <span className="text-gray-700 font-medium">HRA</span>
+                                  <span className="text-base font-bold text-gray-900">₹{dispHra.toFixed(2)}</span>
+                                </div>
+                              )}
+                              {dispConveyance > 0 && (
+                                <div className="flex justify-between items-center py-1.5">
+                                  <span className="text-gray-700 font-medium">Conveyance / Travel</span>
+                                  <span className="text-base font-bold text-gray-900">₹{Number(dispConveyance).toFixed(2)}</span>
+                                </div>
+                              )}
+                              {dispMedical > 0 && (
+                                <div className="flex justify-between items-center py-1.5">
+                                  <span className="text-gray-700 font-medium">Medical Allowance</span>
+                                  <span className="text-base font-bold text-gray-900">₹{Number(dispMedical).toFixed(2)}</span>
+                                </div>
+                              )}
+                              {dispDa > 0 && (
+                                <div className="flex justify-between items-center py-1.5">
+                                  <span className="text-gray-700 font-medium">DA</span>
+                                  <span className="text-base font-bold text-gray-900">₹{dispDa.toFixed(2)}</span>
+                                </div>
+                              )}
+                              {dispLta > 0 && dispLta !== dispMedical && (
+                                <div className="flex justify-between items-center py-1.5">
+                                  <span className="text-gray-700 font-medium">LTA</span>
+                                  <span className="text-base font-bold text-gray-900">₹{dispLta.toFixed(2)}</span>
+                                </div>
+                              )}
+                              {dispSpecial > 0 && (
+                                <div className="flex justify-between items-center py-1.5">
+                                  <span className="text-gray-700 font-medium">Special Allowance</span>
+                                  <span className="text-base font-bold text-gray-900">₹{dispSpecial.toFixed(2)}</span>
+                                </div>
+                              )}
+                              {dispBonus > 0 && (
+                                <div className="flex justify-between items-center py-1.5">
+                                  <span className="text-gray-700 font-medium">Bonus</span>
+                                  <span className="text-base font-bold text-gray-900">₹{dispBonus.toFixed(2)}</span>
+                                </div>
+                              )}
+                            </>
+                          )}
+                          {payrollData.incentiveAmount > 0 && (
+                            <div className="flex justify-between items-center py-1.5">
+                              <span className="text-gray-700 font-medium">Incentive</span>
+                              <span className="text-base font-bold text-purple-600">₹{payrollData.incentiveAmount.toFixed(2)}</span>
+                            </div>
+                          )}
+                          {payrollData.advancePaymentAmount && payrollData.advancePaymentAmount > 0 ? (
+                            <div className="flex justify-between items-center py-1.5">
+                              <span className="text-gray-700 font-medium flex items-center">
+                                Advance Given
+                                <span className="ml-2 text-xs bg-green-100 text-green-700 px-2 py-0.5 rounded font-semibold">Added to Gross</span>
+                              </span>
+                              <span className="text-base font-bold text-green-600">₹{payrollData.advancePaymentAmount.toFixed(2)}</span>
+                            </div>
+                          ) : null}
+                        </div>
+                      </div>
+                      <div className="flex justify-between items-center py-2.5 mt-3 border-t-2 border-emerald-200 bg-emerald-50/70 -mx-4 -mb-4 px-4 rounded-b-xl">
+                        <span className="text-base font-extrabold text-gray-800">Gross Salary</span>
+                        <span className="text-2xl font-black text-emerald-600">₹{dispGross.toFixed(2)}</span>
+                      </div>
                     </div>
-                    {payrollData.hasComponentsDivision !== false && (dispHra > 0 || dispConveyance > 0 || dispMedical > 0 || dispDa > 0 || dispLta > 0 || dispSpecial > 0 || dispBonus > 0) && (
-                      <>
-                        {dispHra > 0 && (
-                          <div className="flex justify-between items-center py-1.5">
-                            <span className="text-gray-700 font-medium">HRA</span>
-                            <span className="text-base font-bold text-gray-900">₹{dispHra.toFixed(2)}</span>
-                          </div>
-                        )}
-                        {dispConveyance > 0 && (
-                          <div className="flex justify-between items-center py-1.5">
-                            <span className="text-gray-700 font-medium">Conveyance / Travel</span>
-                            <span className="text-base font-bold text-gray-900">₹{Number(dispConveyance).toFixed(2)}</span>
-                          </div>
-                        )}
-                        {dispMedical > 0 && (
-                          <div className="flex justify-between items-center py-1.5">
-                            <span className="text-gray-700 font-medium">Medical Allowance</span>
-                            <span className="text-base font-bold text-gray-900">₹{Number(dispMedical).toFixed(2)}</span>
-                          </div>
-                        )}
-                        {dispDa > 0 && (
-                          <div className="flex justify-between items-center py-1.5">
-                            <span className="text-gray-700 font-medium">DA</span>
-                            <span className="text-base font-bold text-gray-900">₹{dispDa.toFixed(2)}</span>
-                          </div>
-                        )}
-                        {dispLta > 0 && dispLta !== dispMedical && (
-                          <div className="flex justify-between items-center py-1.5">
-                            <span className="text-gray-700 font-medium">LTA</span>
-                            <span className="text-base font-bold text-gray-900">₹{dispLta.toFixed(2)}</span>
-                          </div>
-                        )}
-                        {dispSpecial > 0 && (
-                          <div className="flex justify-between items-center py-1.5">
-                            <span className="text-gray-700 font-medium">Special Allowance</span>
-                            <span className="text-base font-bold text-gray-900">₹{dispSpecial.toFixed(2)}</span>
-                          </div>
-                        )}
-                        {dispBonus > 0 && (
-                          <div className="flex justify-between items-center py-1.5">
-                            <span className="text-gray-700 font-medium">Bonus</span>
-                            <span className="text-base font-bold text-gray-900">₹{dispBonus.toFixed(2)}</span>
-                          </div>
-                        )}
-                      </>
-                    )}
-                    {payrollData.incentiveAmount > 0 && (
-                      <div className="flex justify-between items-center py-1.5">
-                        <span className="text-gray-700 font-medium">Incentive</span>
-                        <span className="text-base font-bold text-purple-600">₹{payrollData.incentiveAmount.toFixed(2)}</span>
-                      </div>
-                    )}
-                    {payrollData.advancePaymentAmount && payrollData.advancePaymentAmount > 0 ? (
-                      <div className="flex justify-between items-center py-1.5">
-                        <span className="text-gray-700 font-medium flex items-center">
-                          Advance Given
-                          <span className="ml-2 text-xs bg-green-100 text-green-700 px-2 py-0.5 rounded font-semibold">Added to Gross</span>
-                        </span>
-                        <span className="text-base font-bold text-green-600">₹{payrollData.advancePaymentAmount.toFixed(2)}</span>
-                      </div>
-                    ) : null}
-                  </div>
-                </div>
-                <div className="flex justify-between items-center py-2.5 mt-3 border-t-2 border-emerald-200 bg-emerald-50/70 -mx-4 -mb-4 px-4 rounded-b-xl">
-                  <span className="text-base font-extrabold text-gray-800">Gross Salary</span>
-                  <span className="text-2xl font-black text-emerald-600">₹{dispGross.toFixed(2)}</span>
-                </div>
-              </div>
 
-              {/* Deductions */}
-              <div className="bg-white rounded-xl shadow-xs border border-gray-200 p-4 flex flex-col justify-between">
-                <div>
-                  <div className="flex items-center justify-between mb-3 pb-2 border-b border-gray-100">
-                    <h2 className="text-base font-bold text-gray-800 uppercase tracking-wide flex items-center gap-2">
-                      <span className="w-2.5 h-2.5 rounded-full bg-red-500"></span>
-                      Deductions
-                    </h2>
+                    {/* Deductions */}
+                    <div className="bg-white rounded-xl shadow-xs border border-gray-200 p-4 flex flex-col justify-between">
+                      <div>
+                        <div className="flex items-center justify-between mb-3 pb-2 border-b border-gray-100">
+                          <h2 className="text-base font-bold text-gray-800 uppercase tracking-wide flex items-center gap-2">
+                            <span className="w-2.5 h-2.5 rounded-full bg-red-500"></span>
+                            Deductions
+                          </h2>
+                        </div>
+
+                        <div className="divide-y divide-gray-100 text-sm">
+                          {dispLop > 0 && (
+                            <div className="flex justify-between items-center py-2 px-2.5 -mx-2.5 mb-1 rounded-lg bg-red-50/70 border border-red-100">
+                              <div>
+                                <span className="text-red-700 font-bold block">Loss of Pay (LOP)</span>
+                                <span className="text-xs text-red-600/80 font-medium">
+                                  {Number(payrollData.lopDays || 0).toFixed(2)} days absent / unpaid{payrollData.dailyGrossRate && payrollData.dailyGrossRate > 0 ? ` (@ ₹${payrollData.dailyGrossRate.toFixed(2)}/day)` : ''}
+                                </span>
+                              </div>
+                              <span className="text-base font-extrabold text-red-600">₹{dispLop.toFixed(2)}</span>
+                            </div>
+                          )}
+                          {payrollData.hasComponentsDivision !== false && (
+                            <>
+                              <div className="flex justify-between items-center py-1.5">
+                                <span className="text-gray-700 font-medium">PF (Employee)</span>
+                                <span className="text-base font-bold text-gray-900">₹{payrollData.pfEmployee.toFixed(2)}</span>
+                              </div>
+                              <div className="flex justify-between items-center py-1.5">
+                                <span className="text-gray-700 font-medium">ESI (Employee)</span>
+                                <span className="text-base font-bold text-gray-900">₹{payrollData.esiEmployee.toFixed(2)}</span>
+                              </div>
+                              <div className="flex justify-between items-center py-1.5">
+                                <span className="text-gray-700 font-medium">Professional Tax</span>
+                                <span className="text-base font-bold text-gray-900">₹{payrollData.professionalTax.toFixed(2)}</span>
+                              </div>
+                              <div className="flex justify-between items-center py-1.5">
+                                <span className="text-gray-700 font-medium">Income Tax</span>
+                                <span className="text-base font-bold text-gray-900">₹{payrollData.incomeTax.toFixed(2)}</span>
+                              </div>
+                            </>
+                          )}
+                          {payrollData.advanceDeductionAmount && payrollData.advanceDeductionAmount > 0 ? (
+                            <div className="flex justify-between items-center py-1.5">
+                              <span className="text-gray-700 font-medium flex items-center">
+                                Advance Deduction
+                                <span className="ml-2 text-xs bg-red-100 text-red-700 px-2 py-0.5 rounded font-semibold">Auto</span>
+                              </span>
+                              <span className="text-base font-bold text-red-600">₹{payrollData.advanceDeductionAmount.toFixed(2)}</span>
+                            </div>
+                          ) : null}
+                          {payrollData.messDeductionAmount && payrollData.messDeductionAmount > 0 ? (
+                            <div className="flex justify-between items-center py-1.5">
+                              <span className="text-gray-700 font-medium flex items-center">
+                                Mess Deduction
+                                <span className="ml-2 text-xs bg-orange-100 text-orange-600 px-2 py-0.5 rounded font-semibold">Auto</span>
+                              </span>
+                              <span className="text-base font-bold text-red-600">₹{payrollData.messDeductionAmount.toFixed(2)}</span>
+                            </div>
+                          ) : null}
+                          {payrollData.customDeductionAmount > 0 && (
+                            <div className="flex justify-between items-center py-1.5">
+                              <span className="text-gray-700 font-medium">Custom Deductions</span>
+                              <span className="text-base font-bold text-red-600">₹{payrollData.customDeductionAmount.toFixed(2)}</span>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex justify-between items-center py-2.5 mt-3 border-t-2 border-red-200 bg-red-50/70 -mx-4 -mb-4 px-4 rounded-b-xl">
+                        <span className="text-base font-extrabold text-gray-800">Total Deductions</span>
+                        <span className="text-2xl font-black text-red-600">₹{dispTotalDed.toFixed(2)}</span>
+                      </div>
+                    </div>
                   </div>
 
-                  <div className="divide-y divide-gray-100 text-sm">
-                    {dispLop > 0 && (
-                      <div className="flex justify-between items-center py-2 px-2.5 -mx-2.5 mb-1 rounded-lg bg-red-50/70 border border-red-100">
+                  {/* OVERTIME BAR (Post-Deduction Addition - Excluded from Fixed Gross) */}
+                  {payrollData.isOtAssigned === false ? (
+                    <div className="bg-white rounded-xl shadow-xs border border-gray-200 px-4 py-3 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <span className="w-2.5 h-2.5 rounded-full bg-gray-400 shrink-0" />
                         <div>
-                          <span className="text-red-700 font-bold block">Loss of Pay (LOP)</span>
-                          <span className="text-xs text-red-600/80 font-medium">
-                            {Number(payrollData.lopDays || 0).toFixed(2)} days absent / unpaid{payrollData.dailyGrossRate && payrollData.dailyGrossRate > 0 ? ` (@ ₹${payrollData.dailyGrossRate.toFixed(2)}/day)` : ''}
+                          <span className="text-sm font-bold text-gray-800 uppercase tracking-wide block">Overtime Amount</span>
+                          <span className="text-xs text-gray-500 italic">OT Not Assigned to this Employee (Added after deductions when applicable)</span>
+                        </div>
+                      </div>
+                      <span className="text-xs sm:text-sm text-gray-600 font-semibold bg-gray-100 border border-gray-200 px-3 py-1 rounded-lg shrink-0">
+                        Not Assigned
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="bg-blue-50/70 rounded-xl shadow-xs border border-blue-200 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <span className="w-2.5 h-2.5 rounded-full bg-blue-600 shrink-0" />
+                        <div>
+                          <span className="text-sm font-bold text-gray-900 uppercase tracking-wide flex items-center gap-2 flex-wrap">
+                            Overtime Amount
+                            <span className="text-xs font-semibold bg-blue-100 text-blue-700 px-2 py-0.5 rounded">Added After LOP / Deductions</span>
+                            {otApproved && (
+                              <span className="text-xs bg-green-100 text-green-700 px-2 py-0.5 rounded font-semibold">Approved</span>
+                            )}
+                            {otPayoutChoice === 'partial' && effectiveIncludeOT && (
+                              <span className="text-xs bg-purple-100 text-purple-700 px-2 py-0.5 rounded font-semibold">Partial OT Payout</span>
+                            )}
+                            {otPayoutChoice === 'skip' && (
+                              <span className="text-xs bg-amber-100 text-amber-800 px-2 py-0.5 rounded font-semibold">Skipped (Carried Forward)</span>
+                            )}
+                          </span>
+                          <span className="text-xs text-blue-700 font-medium block mt-0.5">
+                            {payrollData.otRatePerHour && payrollData.otRatePerHour > 0 && payrollData.otEligibleHours && payrollData.otEligibleHours > 0
+                              ? `${formatHoursToHM(payrollData.otEligibleHours)} @ ${payrollData.hasSplitRates && payrollData.appliedRates && payrollData.appliedRates.length > 1 ? `Split Rates ₹${payrollData.appliedRates.join(' / ₹')}` : `₹${payrollData.otRatePerHour.toFixed(2)}/hr`}`
+                              : payrollData.otMessage || 'Calculated overtime pay (excluded from fixed Gross Salary)'}
+                          </span>
+                          {accumulatedUnpaidOt > 0 && (
+                            <span className="text-xs font-semibold text-purple-700 bg-purple-100 px-2 py-0.5 rounded inline-block mt-1">
+                              Accumulated Unpaid OT: ₹{accumulatedUnpaidOt.toFixed(2)}
+                              {dispOtAmount > 0 && ` → Remaining after pay: ₹${Math.max(0, accumulatedUnpaidOt - dispOtAmount).toFixed(2)}`}
+                              {' '}(Manage in OT Payout)
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <span className="text-xl sm:text-2xl font-black text-blue-600 shrink-0">+ ₹{dispOtAmount.toFixed(2)}</span>
+                    </div>
+                  )}
+
+                  {/* PARTITION 3 / LAST: Net Salary (Take Home) */}
+                  <div className="bg-gradient-to-r from-blue-50/90 via-indigo-50/50 to-emerald-50/90 rounded-xl shadow-xs border-2 border-blue-200 p-4 sm:p-5">
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-center">
+                      {/* Left: Net Salary Take Home */}
+                      <div className="space-y-1">
+                        <div className="text-sm font-bold text-gray-700 uppercase tracking-wider">
+                          Net Salary (Take Home)
+                        </div>
+                        <div className="text-3xl sm:text-4xl font-black text-emerald-600">
+                          ₹{(() => {
+                            const otAmt = Number(payrollData.otAmount || 0);
+                            const effectiveOt = !effectiveIncludeOT
+                              ? 0
+                              : otPayoutChoice === 'partial'
+                                ? Math.max(0, Number(partialOtInput || 0))
+                                : otAmt;
+                            const baseGross = Number(payrollData.grossSalary || 0) - otAmt;
+                            const adjustedNet = otPayoutChoice === 'full' && effectiveIncludeOT
+                              ? Number(payrollData.netSalary || 0)
+                              : Math.max(0, baseGross - Number(payrollData.totalDeductions || 0) + effectiveOt);
+                            return adjustedNet.toFixed(2);
+                          })()}
+                        </div>
+                        <div className="text-xs sm:text-sm text-gray-600 font-medium">
+                          Based on {payrollData.presentDays} paid days ({attendanceSummary.presentDays} present{payrollData.presentDays > attendanceSummary.presentDays ? ` + ${(Math.round((payrollData.presentDays - attendanceSummary.presentDays) * 100) / 100)}${(payrollData.presentDays - attendanceSummary.presentDays) > (attendanceSummary.paidLeaveDays || 0) ? ' paid leaves/week-offs' : ' paid leaves'}` : ''}) &mdash; {((payrollData.presentDays / (attendanceSummary.totalDays || daysInSelectedMonth)) * 100).toFixed(1)}% paid
+                        </div>
+                      </div>
+
+                      {/* Center: Employer Contributions */}
+                      <div className="bg-white/90 backdrop-blur rounded-xl border border-blue-100 p-3 text-center sm:text-left shadow-2xs">
+                        <div className="text-xs font-bold text-gray-700 uppercase tracking-wider mb-2">
+                          Employer Contributions
+                        </div>
+                        <div className="grid grid-cols-2 gap-3 text-sm">
+                          <div>
+                            <span className="text-gray-600 block text-xs font-medium">PF (Employer)</span>
+                            <span className="text-base font-bold text-gray-900">₹{payrollData.pfEmployer.toFixed(2)}</span>
+                          </div>
+                          <div>
+                            <span className="text-gray-600 block text-xs font-medium">ESI (Employer)</span>
+                            <span className="text-base font-bold text-gray-900">₹{payrollData.esiEmployer.toFixed(2)}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Right: CTC Monthly */}
+                      <div className="text-left md:text-right">
+                        <div className="text-sm font-bold text-gray-700 uppercase tracking-wider mb-1">
+                          CTC Monthly
+                        </div>
+                        <div className="text-2xl sm:text-3xl font-black text-gray-900">
+                          ₹{payrollData.ctcMonthly.toFixed(2)}
+                        </div>
+                        <div className="text-xs sm:text-sm text-gray-600 mt-1 font-medium">
+                          Per day: ₹{(payrollData.dailyGrossRate && payrollData.dailyGrossRate > 0 ? payrollData.dailyGrossRate : (payrollData.ctcMonthly / daysInSelectedMonth)).toFixed(2)}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Split Amount details if available */}
+                    {payrollData.splitAmount !== undefined && payrollData.splitAmount > 0 && (
+                      <div className="border-t border-blue-200/80 pt-3 mt-3 grid grid-cols-2 gap-4">
+                        <div>
+                          <span className="text-xs sm:text-sm text-gray-600 font-medium">Split Amount (Cash/Other): </span>
+                          <span className="text-base font-bold text-amber-600">₹{payrollData.splitAmount.toFixed(2)}</span>
+                        </div>
+                        <div className="text-right">
+                          <span className="text-xs sm:text-sm text-gray-600 font-medium">Bank Transfer Amount: </span>
+                          <span className="text-base font-bold text-blue-600">
+                            ₹{(payrollData.netSalary - payrollData.splitAmount).toFixed(2)}
                           </span>
                         </div>
-                        <span className="text-base font-extrabold text-red-600">₹{dispLop.toFixed(2)}</span>
                       </div>
                     )}
-                    {payrollData.hasComponentsDivision !== false && (
-                      <>
-                        <div className="flex justify-between items-center py-1.5">
-                          <span className="text-gray-700 font-medium">PF (Employee)</span>
-                          <span className="text-base font-bold text-gray-900">₹{payrollData.pfEmployee.toFixed(2)}</span>
-                        </div>
-                        <div className="flex justify-between items-center py-1.5">
-                          <span className="text-gray-700 font-medium">ESI (Employee)</span>
-                          <span className="text-base font-bold text-gray-900">₹{payrollData.esiEmployee.toFixed(2)}</span>
-                        </div>
-                        <div className="flex justify-between items-center py-1.5">
-                          <span className="text-gray-700 font-medium">Professional Tax</span>
-                          <span className="text-base font-bold text-gray-900">₹{payrollData.professionalTax.toFixed(2)}</span>
-                        </div>
-                        <div className="flex justify-between items-center py-1.5">
-                          <span className="text-gray-700 font-medium">Income Tax</span>
-                          <span className="text-base font-bold text-gray-900">₹{payrollData.incomeTax.toFixed(2)}</span>
-                        </div>
-                      </>
-                    )}
-                    {payrollData.advanceDeductionAmount && payrollData.advanceDeductionAmount > 0 ? (
-                      <div className="flex justify-between items-center py-1.5">
-                        <span className="text-gray-700 font-medium flex items-center">
-                          Advance Deduction
-                          <span className="ml-2 text-xs bg-red-100 text-red-700 px-2 py-0.5 rounded font-semibold">Auto</span>
-                        </span>
-                        <span className="text-base font-bold text-red-600">₹{payrollData.advanceDeductionAmount.toFixed(2)}</span>
-                      </div>
-                    ) : null}
-                    {payrollData.messDeductionAmount && payrollData.messDeductionAmount > 0 ? (
-                      <div className="flex justify-between items-center py-1.5">
-                        <span className="text-gray-700 font-medium flex items-center">
-                          Mess Deduction
-                          <span className="ml-2 text-xs bg-orange-100 text-orange-600 px-2 py-0.5 rounded font-semibold">Auto</span>
-                        </span>
-                        <span className="text-base font-bold text-red-600">₹{payrollData.messDeductionAmount.toFixed(2)}</span>
-                      </div>
-                    ) : null}
-                    {payrollData.customDeductionAmount > 0 && (
-                      <div className="flex justify-between items-center py-1.5">
-                        <span className="text-gray-700 font-medium">Custom Deductions</span>
-                        <span className="text-base font-bold text-red-600">₹{payrollData.customDeductionAmount.toFixed(2)}</span>
-                      </div>
-                    )}
-                  </div>
-                </div>
-                <div className="flex justify-between items-center py-2.5 mt-3 border-t-2 border-red-200 bg-red-50/70 -mx-4 -mb-4 px-4 rounded-b-xl">
-                  <span className="text-base font-extrabold text-gray-800">Total Deductions</span>
-                  <span className="text-2xl font-black text-red-600">₹{dispTotalDed.toFixed(2)}</span>
-                </div>
-              </div>
-            </div>
 
-            {/* OVERTIME BAR (Post-Deduction Addition - Excluded from Fixed Gross) */}
-            {payrollData.isOtAssigned === false ? (
-              <div className="bg-white rounded-xl shadow-xs border border-gray-200 px-4 py-3 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <span className="w-2.5 h-2.5 rounded-full bg-gray-400 shrink-0" />
-                  <div>
-                    <span className="text-sm font-bold text-gray-800 uppercase tracking-wide block">Overtime Amount</span>
-                    <span className="text-xs text-gray-500 italic">OT Not Assigned to this Employee (Added after deductions when applicable)</span>
-                  </div>
-                </div>
-                <span className="text-xs sm:text-sm text-gray-600 font-semibold bg-gray-100 border border-gray-200 px-3 py-1 rounded-lg shrink-0">
-                  Not Assigned
-                </span>
-              </div>
-            ) : (
-              <div className="bg-blue-50/70 rounded-xl shadow-xs border border-blue-200 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <span className="w-2.5 h-2.5 rounded-full bg-blue-600 shrink-0" />
-                  <div>
-                    <span className="text-sm font-bold text-gray-900 uppercase tracking-wide flex items-center gap-2 flex-wrap">
-                      Overtime Amount
-                      <span className="text-xs font-semibold bg-blue-100 text-blue-700 px-2 py-0.5 rounded">Added After LOP / Deductions</span>
-                      {otApproved && (
-                        <span className="text-xs bg-green-100 text-green-700 px-2 py-0.5 rounded font-semibold">Approved</span>
+                    {/* Calculation Formula & Save Button */}
+                    <div className="mt-3.5 pt-3 border-t border-blue-200/80 flex flex-wrap items-center justify-between gap-3">
+                      <NetSalaryFormulaStrip
+                        grossSalary={dispGross}
+                        totalDeductions={dispTotalDed}
+                        otAmount={dispOtAmount}
+                        netSalary={Math.max(0, dispGross - dispTotalDed + dispOtAmount)}
+                      />
+
+                      {hasPermission("CALCULATE_PAYROLL", "create") && (
+                        <button
+                          type="button"
+                          onClick={handleSave}
+                          disabled={saving || isPeriodLocked}
+                          className="px-5 py-2 bg-green-600 hover:bg-green-700 disabled:opacity-50 text-white font-black text-sm rounded-lg shadow transition-colors flex items-center gap-2"
+                        >
+                          {saving ? "Saving..." : "Save Payroll"}
+                        </button>
                       )}
-                    </span>
-                    <span className="text-xs text-blue-700 font-medium block mt-0.5">
-                      {payrollData.otRatePerHour && payrollData.otRatePerHour > 0 && payrollData.otEligibleHours && payrollData.otEligibleHours > 0
-                        ? `${formatHoursToHM(payrollData.otEligibleHours)} @ ${payrollData.hasSplitRates && payrollData.appliedRates && payrollData.appliedRates.length > 1 ? `Split Rates ₹${payrollData.appliedRates.join(' / ₹')}` : `₹${payrollData.otRatePerHour.toFixed(2)}/hr`}`
-                        : payrollData.otMessage || 'Calculated overtime pay (excluded from fixed Gross Salary)'}
-                    </span>
-                    {accumulatedUnpaidOt > 0 && (
-                      <span className="text-xs font-semibold text-purple-700 bg-purple-100 px-2 py-0.5 rounded inline-block mt-1">
-                        Accumulated Unpaid OT: ₹{accumulatedUnpaidOt.toFixed(2)} (Manage in OT Payout)
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <span className="text-xl sm:text-2xl font-black text-blue-600 shrink-0">+ ₹{dispOtAmount.toFixed(2)}</span>
-              </div>
-            )}
-
-            {/* PARTITION 3 / LAST: Net Salary (Take Home) */}
-            <div className="bg-gradient-to-r from-blue-50/90 via-indigo-50/50 to-emerald-50/90 rounded-xl shadow-xs border-2 border-blue-200 p-4 sm:p-5">
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-center">
-                {/* Left: Net Salary Take Home */}
-                <div className="space-y-1">
-                  <div className="text-sm font-bold text-gray-700 uppercase tracking-wider">
-                    Net Salary (Take Home)
-                  </div>
-                  <div className="text-3xl sm:text-4xl font-black text-emerald-600">
-                    ₹{payrollData.netSalary.toFixed(2)}
-                  </div>
-                  <div className="text-xs sm:text-sm text-gray-600 font-medium">
-                    Based on {payrollData.presentDays} paid days ({attendanceSummary.presentDays} present{payrollData.presentDays > attendanceSummary.presentDays ? ` + ${(Math.round((payrollData.presentDays - attendanceSummary.presentDays) * 100) / 100)}${(payrollData.presentDays - attendanceSummary.presentDays) > (attendanceSummary.paidLeaveDays || 0) ? ' paid leaves/week-offs' : ' paid leaves'}` : ''}) &mdash; {((payrollData.presentDays / (attendanceSummary.totalDays || daysInSelectedMonth)) * 100).toFixed(1)}% paid
-                  </div>
-                </div>
-
-                {/* Center: Employer Contributions */}
-                <div className="bg-white/90 backdrop-blur rounded-xl border border-blue-100 p-3 text-center sm:text-left shadow-2xs">
-                  <div className="text-xs font-bold text-gray-700 uppercase tracking-wider mb-2">
-                    Employer Contributions
-                  </div>
-                  <div className="grid grid-cols-2 gap-3 text-sm">
-                    <div>
-                      <span className="text-gray-600 block text-xs font-medium">PF (Employer)</span>
-                      <span className="text-base font-bold text-gray-900">₹{payrollData.pfEmployer.toFixed(2)}</span>
-                    </div>
-                    <div>
-                      <span className="text-gray-600 block text-xs font-medium">ESI (Employer)</span>
-                      <span className="text-base font-bold text-gray-900">₹{payrollData.esiEmployer.toFixed(2)}</span>
                     </div>
                   </div>
-                </div>
-
-                {/* Right: CTC Monthly */}
-                <div className="text-left md:text-right">
-                  <div className="text-sm font-bold text-gray-700 uppercase tracking-wider mb-1">
-                    CTC Monthly
-                  </div>
-                  <div className="text-2xl sm:text-3xl font-black text-gray-900">
-                    ₹{payrollData.ctcMonthly.toFixed(2)}
-                  </div>
-                  <div className="text-xs sm:text-sm text-gray-600 mt-1 font-medium">
-                    Per day: ₹{(payrollData.dailyGrossRate && payrollData.dailyGrossRate > 0 ? payrollData.dailyGrossRate : (payrollData.ctcMonthly / daysInSelectedMonth)).toFixed(2)}
-                  </div>
-                </div>
-              </div>
-
-              {/* Split Amount details if available */}
-              {payrollData.splitAmount !== undefined && payrollData.splitAmount > 0 && (
-                <div className="border-t border-blue-200/80 pt-3 mt-3 grid grid-cols-2 gap-4">
-                  <div>
-                    <span className="text-xs sm:text-sm text-gray-600 font-medium">Split Amount (Cash/Other): </span>
-                    <span className="text-base font-bold text-amber-600">₹{payrollData.splitAmount.toFixed(2)}</span>
-                  </div>
-                  <div className="text-right">
-                    <span className="text-xs sm:text-sm text-gray-600 font-medium">Bank Transfer Amount: </span>
-                    <span className="text-base font-bold text-blue-600">
-                      ₹{(payrollData.netSalary - payrollData.splitAmount).toFixed(2)}
-                    </span>
-                  </div>
-                </div>
-              )}
-
-              {/* Calculation Formula & Save Button */}
-              <div className="mt-3.5 pt-3 border-t border-blue-200/80 flex flex-wrap items-center justify-between gap-3">
-                <NetSalaryFormulaStrip
-                  grossSalary={dispGross}
-                  totalDeductions={dispTotalDed}
-                  otAmount={dispOtAmount}
-                  netSalary={payrollData.netSalary}
-                />
-
-                {hasPermission("CALCULATE_PAYROLL", "create") && (
-                  <button
-                    type="button"
-                    onClick={handleSave}
-                    disabled={saving || isPeriodLocked}
-                    className="px-5 py-2 bg-green-600 hover:bg-green-700 disabled:opacity-50 text-white font-black text-sm rounded-lg shadow transition-colors flex items-center gap-2"
-                  >
-                    {saving ? "Saving..." : "Save Payroll"}
-                  </button>
-                )}
-              </div>
-            </div>
                 </>
               );
             })()}
@@ -3215,6 +3325,129 @@ export default function PayrollCalculatePage() {
               </div>
               <h3 className="text-lg font-bold text-gray-800">Salary calculating...</h3>
               <p className="text-sm text-gray-500 mt-1 text-center">Please wait while payroll and attendance data are being computed</p>
+            </div>
+          </div>
+        )}
+
+        {/* OT Payout Prompt Modal (ask_before_salary mode) */}
+        {showOtPromptModal && (
+          <div className="fixed inset-0 bg-black/50 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl p-6 shadow-2xl max-w-md w-full border border-gray-200 space-y-4">
+              <div className="flex items-start gap-3">
+                <div className="p-2.5 rounded-xl bg-purple-100 text-purple-700">
+                  <Clock className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-gray-900">
+                    {otPayoutMode === 'standalone_only'
+                      ? `OT is Skipped for ${selectedYear}-${String(selectedMonth).padStart(2, '0')}`
+                      : `Include OT Payout for ${selectedYear}-${String(selectedMonth).padStart(2, '0')}?`}
+                  </h3>
+                  <p className="text-xs text-gray-500 mt-1">
+                    {otPayoutMode === 'standalone_only'
+                      ? 'OT is currently set to Skip for this month. Do you want to keep it skipped, or go to OT Payout to manage it?'
+                      : 'Choose whether to manage and pay OT now, or skip and carry forward the earned OT balance to future months.'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2 pt-2">
+                {otPayoutMode === 'standalone_only' ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const monthKey = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
+                        if (typeof window !== 'undefined') {
+                          sessionStorage.setItem(`otPromptHandled_${selectedCompany}_monthly_${monthKey}`, 'no');
+                        }
+                        setOtPromptHandledMonth(monthKey);
+                        setShowOtPromptModal(false);
+                        setIncludeOT(false);
+                        setOtPayoutChoice('skip');
+                        // Auto-sync earned OT to OT Payout ledger in a single server call
+                        authenticatedFetch('/api/payroll/ot-payout', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            action: 'sync_company_month',
+                            companyId: selectedCompany,
+                            month: monthKey,
+                          }),
+                        }).catch(() => { });
+                      }}
+                      className="flex-1 px-4 py-2.5 text-xs font-semibold rounded-xl bg-purple-600 text-white hover:bg-purple-700 transition-colors"
+                    >
+                      Yes, Keep Skipped
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const monthKey = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
+                        if (typeof window !== 'undefined') {
+                          sessionStorage.setItem(`otPromptHandled_${selectedCompany}_monthly_${monthKey}`, 'yes');
+                        }
+                        setOtPromptHandledMonth(monthKey);
+                        setShowOtPromptModal(false);
+                        const rtPath = typeof window !== 'undefined' && window.location.pathname.startsWith('/payroll/salary-calculation')
+                          ? '/payroll/salary-calculation?type=monthly'
+                          : '/payroll/calculate';
+                        router.push(`/payroll/ot-payout?type=monthly&returnTo=${encodeURIComponent(rtPath)}`);
+                      }}
+                      className="flex-1 px-4 py-2.5 text-xs font-semibold rounded-xl bg-gray-100 text-gray-700 hover:bg-gray-200 transition-colors"
+                    >
+                      No, Manage OT Payout
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const monthKey = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
+                        if (typeof window !== 'undefined') {
+                          sessionStorage.setItem(`otPromptHandled_${selectedCompany}_monthly_${monthKey}`, 'yes');
+                        }
+                        setOtPromptHandledMonth(monthKey);
+                        setShowOtPromptModal(false);
+                        setIncludeOT(true);
+                        const rtPath = typeof window !== 'undefined' && window.location.pathname.startsWith('/payroll/salary-calculation')
+                          ? '/payroll/salary-calculation?type=monthly'
+                          : '/payroll/calculate';
+                        router.push(`/payroll/ot-payout?type=monthly&returnTo=${encodeURIComponent(rtPath)}`);
+                      }}
+                      className="flex-1 px-4 py-2.5 text-xs font-semibold rounded-xl bg-purple-600 text-white hover:bg-purple-700 transition-colors"
+                    >
+                      Yes, Manage OT Payout
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const monthKey = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
+                        if (typeof window !== 'undefined') {
+                          sessionStorage.setItem(`otPromptHandled_${selectedCompany}_monthly_${monthKey}`, 'no');
+                        }
+                        setOtPromptHandledMonth(monthKey);
+                        setShowOtPromptModal(false);
+                        setIncludeOT(false);
+                        setOtPayoutChoice('skip');
+                        // Auto-sync earned OT to OT Payout ledger in a single server call
+                        authenticatedFetch('/api/payroll/ot-payout', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            action: 'sync_company_month',
+                            companyId: selectedCompany,
+                            month: monthKey,
+                          }),
+                        }).catch(() => { });
+                      }}
+                      className="flex-1 px-4 py-2.5 text-xs font-semibold rounded-xl bg-gray-100 text-gray-700 hover:bg-gray-200 transition-colors"
+                    >
+                      No, Skip & Carry Forward
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
           </div>
         )}

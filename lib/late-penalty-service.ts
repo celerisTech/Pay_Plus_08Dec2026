@@ -496,10 +496,10 @@ export interface RecalculateTimelineParams {
 }
 
 /**
- * Recalculates continuous Late and Early Exit counters and penalty deductions
- * chronologically for one employee in a company, starting from the employee's
- * full history (to carry cross-month running counts) and persisting updates
- * from `fromDate` (inclusive) through the latest attendance record.
+ * Recalculates Late and Early Exit counters and penalty deductions
+ * chronologically for one employee in a company (resetting counters at
+ * each month boundary) and persists updates from `fromDate` (inclusive)
+ * through the latest attendance record.
  *
  * Uses a transaction when not already supplied with an active transactional connection.
  */
@@ -527,9 +527,15 @@ function computeEmployeeTimelineUpdates(params: {
   const attendanceUpdates: any[][] = [];
   const penaltyLogsToInsert: any[][] = [];
   let state = { lateCounter: 0, earlyExitCounter: 0 };
+  let currentMonth = '';
 
   for (const row of rows || []) {
     const dateStr = String(row.date_str || '');
+    const rowMonth = dateStr.slice(0, 7);
+    if (rowMonth && rowMonth !== currentMonth) {
+      state = { lateCounter: 0, earlyExitCounter: 0 };
+      currentMonth = rowMonth;
+    }
     const ruleForDate = getRuleForDate(dateStr);
     const baseStatus = recoverPrePenaltyStatus(row);
     const detailStr = String(row.pr_attendance_detail || '');
@@ -654,7 +660,7 @@ function computeEmployeeTimelineUpdates(params: {
     }
 
     const empIdForLog = canonicalEmpId || Number(row.pr_employee_id) || 0;
-    if (step.latePenaltyTriggered) {
+    if (step.latePenaltyTriggered && step.appliedPenaltyDays > 0) {
       penaltyLogsToInsert.push([
         companyId,
         empIdForLog,
@@ -667,7 +673,7 @@ function computeEmployeeTimelineUpdates(params: {
         `Late Penalty (${step.lateOccurrenceNumber}/${step.lateCycle})`,
       ]);
     }
-    if (step.earlyExitPenaltyTriggered) {
+    if (step.earlyExitPenaltyTriggered && step.appliedPenaltyDays > 0) {
       penaltyLogsToInsert.push([
         companyId,
         empIdForLog,

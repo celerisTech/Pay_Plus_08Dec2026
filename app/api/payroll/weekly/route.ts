@@ -4,6 +4,8 @@ import { verifyAuth, checkPermission } from '../../utils/auth';
 import { validateCalendarDateRange } from '@/lib/utils/dateValidation';
 import { applyNetPayableRounding } from '@/lib/payroll-calculator';
 import { getEmployeeCompanyId } from '@/lib/db-payroll';
+import pool from '@/lib/db';
+import { syncSalaryPeriodsOTLedger } from '@/lib/db-ot-ledger';
 import {
     assertPeriodNotLockedAndRun,
     lockSavedEmployeesIfPastPeriod,
@@ -65,6 +67,9 @@ export async function POST(request: Request) {
             }, { status: 400 });
         }
 
+        const rawOtAmountForLedger = Number(payrollData.otAmount || 0);
+        const rawOtHoursForLedger = Number(payrollData.otEligibleHours || payrollData.otHours || 0);
+
         // Enforce toggle preferences
         if (!includeOT) {
             const oldOtAmount = payrollData.otAmount || 0;
@@ -74,6 +79,9 @@ export async function POST(request: Request) {
                     Math.max(0, payrollData.grossSalary - payrollData.totalDeductions),
                     payrollData.netPayableRounding
                 );
+                if (payrollData.remainingAmount !== undefined) {
+                    payrollData.remainingAmount = Math.max(0, Math.round((payrollData.netSalary - (payrollData.splitAmount || 0)) * 100) / 100);
+                }
             }
             payrollData.otAmount = 0;
             payrollData.otHours = 0;
@@ -100,6 +108,9 @@ export async function POST(request: Request) {
                     Math.max(0, payrollData.grossSalary - payrollData.totalDeductions),
                     payrollData.netPayableRounding
                 );
+                if (payrollData.remainingAmount !== undefined) {
+                    payrollData.remainingAmount = Math.max(0, Math.round((payrollData.netSalary - (payrollData.splitAmount || 0)) * 100) / 100);
+                }
             }
         }
 
@@ -136,7 +147,37 @@ export async function POST(request: Request) {
         let payrollId = null;
         if (save) {
             try {
+                let prevPaidOt = 0;
+                try {
+                    const [prevRows]: any = await pool.query(
+                        'SELECT pr_ot_amount FROM pr_payroll WHERE pr_employee_id = ? AND pr_payroll_month = ? LIMIT 1',
+                        [payrollData.employeeId, `${fromDate} to ${toDate}`]
+                    );
+                    prevPaidOt = Number(prevRows?.[0]?.pr_ot_amount || 0);
+                } catch {}
+
                 payrollId = await saveWeeklyPayroll(payrollData, fromDate, toDate, createdBy);
+                if (empCompanyId) {
+                    try {
+                        await syncSalaryPeriodsOTLedger([
+                            {
+                                companyId: empCompanyId,
+                                rawEmployeeId: payrollData.employeeId,
+                                payrollType: 'WEEKLY',
+                                fromDate,
+                                toDate,
+                                prevPaidAmount: prevPaidOt,
+                                paidAmount: Number(payrollData.otAmount || 0),
+                                earnedHoursInPeriod: rawOtHoursForLedger,
+                                earnedAmountInPeriod: rawOtAmountForLedger,
+                                knownFullMonthEarned: false,
+                                remarks: `Paid via Weekly Salary (${fromDate} to ${toDate})`,
+                            }
+                        ]);
+                    } catch (ledgerErr) {
+                        console.error('Failed to sync OT payout ledger on weekly payroll save:', ledgerErr);
+                    }
+                }
             } catch (error: any) {
                 return NextResponse.json({
                     success: false,

@@ -185,9 +185,9 @@ export default function MessSettingsPage() {
   }
 
   return (
-    <div className="min-h-screen bg-gray-50/50 text-gray-900 p-4 sm:p-6">
+    <div className="min-h-screen bg-gray-50/50 text-gray-900 py-4 px-2 sm:py-6 sm:px-3">
       <InputFocusFix />
-      <div className="w-full max-w-7xl mx-auto space-y-4">
+      <div className="w-full space-y-4">
         
         {/* Header */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-gray-200">

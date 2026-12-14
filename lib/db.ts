@@ -2009,6 +2009,8 @@ function getLocalYesterdayYMD(): string {
  * migration from legacy DEFAULT '1' schemas while preserving prior Sundays up to yesterday.
  */
 const ensuredRoundingDbs = new Set<string>();
+const ensuredCompanySalaryComponentsDbs = new Set<string>();
+const ensuredSalaryComponentsColsDbs = new Set<string>();
 const ensuredEmployeePanDbs = new Set<string>();
 const ensuredSalaryPrepDbs = new Set<string>();
 const ensuredAttendanceSettingsDbs = new Set<string>();
@@ -2167,6 +2169,69 @@ export async function ensureCompanyRoundingCol(conn: any) {
         ensuredRoundingDbs.add(dbKey);
     } catch (e) {
         console.error('Error ensuring pr_net_payable_rounding in pr_company_master:', e);
+    }
+}
+
+/**
+ * Ensure pr_salary_components_config column exists on pr_company_master.
+ */
+export async function ensureCompanySalaryComponentsConfigCol(conn: any) {
+    try {
+        const activeDb = getActiveTenantDatabase();
+        if (activeDb && ensuredCompanySalaryComponentsDbs.has(activeDb)) return;
+
+        let dbKey = activeDb || 'default';
+        if (!activeDb) {
+            try {
+                const [dbRows]: any = await conn.query("SELECT DATABASE() as db");
+                if (dbRows && dbRows[0]?.db) dbKey = String(dbRows[0].db);
+            } catch {}
+            if (ensuredCompanySalaryComponentsDbs.has(dbKey)) return;
+        }
+
+        const [cols]: any = await conn.query("SHOW COLUMNS FROM pr_company_master LIKE 'pr_salary_components_config'");
+        if (!cols || cols.length === 0) {
+            console.log("[MySQL] Adding pr_salary_components_config column to pr_company_master...");
+            await conn.query("ALTER TABLE pr_company_master ADD COLUMN pr_salary_components_config TEXT NULL DEFAULT NULL");
+        }
+        ensuredCompanySalaryComponentsDbs.add(dbKey);
+    } catch (e) {
+        console.error('Error ensuring pr_salary_components_config in pr_company_master:', e);
+    }
+}
+
+/**
+ * Ensure dynamic salary component columns exist on pr_salary_structure and pr_payroll.
+ */
+export async function ensureSalaryComponentsCols(conn: any) {
+    try {
+        const activeDb = getActiveTenantDatabase();
+        if (activeDb && ensuredSalaryComponentsColsDbs.has(activeDb)) return;
+
+        let dbKey = activeDb || 'default';
+        if (!activeDb) {
+            try {
+                const [dbRows]: any = await conn.query("SELECT DATABASE() as db");
+                if (dbRows && dbRows[0]?.db) dbKey = String(dbRows[0].db);
+            } catch {}
+            if (ensuredSalaryComponentsColsDbs.has(dbKey)) return;
+        }
+
+        const [ssOtherCols]: any = await conn.query("SHOW COLUMNS FROM pr_salary_structure LIKE 'pr_other_allowance_percent'");
+        if (!ssOtherCols || ssOtherCols.length === 0) {
+            await conn.query("ALTER TABLE pr_salary_structure ADD COLUMN pr_other_allowance_percent DECIMAL(10,2) NULL DEFAULT 0.00 AFTER pr_lta_percent");
+        }
+        const [ssConfigCols]: any = await conn.query("SHOW COLUMNS FROM pr_salary_structure LIKE 'pr_components_config'");
+        if (!ssConfigCols || ssConfigCols.length === 0) {
+            await conn.query("ALTER TABLE pr_salary_structure ADD COLUMN pr_components_config TEXT NULL DEFAULT NULL AFTER pr_special_allowance_percent");
+        }
+        const [prOtherCols]: any = await conn.query("SHOW COLUMNS FROM pr_payroll LIKE 'pr_other_allowance'");
+        if (!prOtherCols || prOtherCols.length === 0) {
+            await conn.query("ALTER TABLE pr_payroll ADD COLUMN pr_other_allowance DECIMAL(12,2) NULL DEFAULT 0.00 AFTER pr_lta");
+        }
+        ensuredSalaryComponentsColsDbs.add(dbKey);
+    } catch (e) {
+        console.error('Error ensuring dynamic salary component columns:', e);
     }
 }
 

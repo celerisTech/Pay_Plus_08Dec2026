@@ -539,9 +539,8 @@ export default function SplitAmountPage() {
         const newRowSplits = { ...rowSplits };
 
         parsedRows.forEach(row => {
-            // Find employee by code, database id, or first/last name
+            // Find employee by database id or pr_employee_id
             const emp = employees.find(e =>
-                String(e.pr_employee_code || '').toLowerCase() === row.identifier.toLowerCase() ||
                 String(e.id).toLowerCase() === row.identifier.toLowerCase() ||
                 String(e.pr_employee_id).toLowerCase() === row.identifier.toLowerCase()
             );
@@ -611,7 +610,6 @@ export default function SplitAmountPage() {
                         const cellVal = stringCells[i];
                         if (cellVal && (
                             employees.some(e =>
-                                String(e.pr_employee_code || '').toLowerCase() === cellVal.toLowerCase() ||
                                 String(e.id).toLowerCase() === cellVal.toLowerCase() ||
                                 String(e.pr_employee_id).toLowerCase() === cellVal.toLowerCase()
                             )
@@ -673,7 +671,6 @@ export default function SplitAmountPage() {
                         const token = tokens[i].replace(/[:]/g, '').trim();
                         if (token && (
                             employees.some(e =>
-                                String(e.pr_employee_code || '').toLowerCase() === token.toLowerCase() ||
                                 String(e.id).toLowerCase() === token.toLowerCase() ||
                                 String(e.pr_employee_id).toLowerCase() === token.toLowerCase()
                             )

@@ -5,7 +5,7 @@ import { formatToISODateString } from '@/lib/utils/excelEmployeeParser';
 import { validateEmployeeMasterInput, calculateExperienceYears } from '@/lib/validations';
 import { formatDateYMD } from '@/lib/centralized-ot-calculator';
 import { formatEmployeeName } from '@/lib/utils/employeeFilter';
-import { logActivity } from '@/lib/activity-logger';
+import { logActivity, resolveChangedByName } from '@/lib/activity-logger';
 
 function normalizeChildRecordForDiff(row: any, ignoredKeys: Set<string>): string {
   if (!row || typeof row !== 'object') return '';
@@ -108,7 +108,7 @@ export async function GET(request: Request) {
       (await checkPermission(user, 'EMPLOYEE', 'view')) ||
       (await checkPermission(user, 'ATTENDANCE_RECORDS', 'view')) ||
       (await checkPermission(user, 'MANUAL_ATTENDANCE', 'view')) ||
-      (await checkPermission(user, 'LEAVE_ENTITLEMENT', 'view'));
+      (await checkPermission(user, 'LEAVE_APPLY', 'view'));
 
     // ✅ Extract ID from URL (safe & supported)
     const url = new URL(request.url);
@@ -124,16 +124,18 @@ export async function GET(request: Request) {
     /* ---------------- Employee Master ---------------- */
     const numericId = !isNaN(Number(employeeId)) ? parseInt(employeeId) : -1;
     const [employeeRows]: any = await pool.query(
-      `SELECT e.*, c.pr_company_name, d.pr_department_name, sub.pr_subcategory_name, ds.pr_designation_name
+      `SELECT e.*, c.pr_company_name, d.pr_department_name, sub.pr_subcategory_name, ds.pr_designation_name,
+              rm.pr_first_name as rm_first_name, rm.pr_middle_name as rm_middle_name, rm.pr_last_name as rm_last_name
        FROM pr_employee_master e
        LEFT JOIN pr_company_master c ON e.pr_company_id = c.pr_company_id
        LEFT JOIN pr_department_master d ON e.pr_department_id = d.pr_department_id
        LEFT JOIN pr_department_subcategory_master sub ON e.pr_subcategory_id = sub.pr_subcategory_id
        LEFT JOIN pr_designation_master ds ON e.pr_designation_id = ds.pr_designation_id
+       LEFT JOIN pr_employee_master rm ON (e.pr_reporting_to = rm.pr_employee_id OR e.pr_reporting_to = rm.id)
        WHERE e.id = ? OR e.pr_employee_id = ? OR e.pr_employee_code = ?
-       ORDER BY (e.id = ?) DESC
+       ORDER BY (e.pr_employee_id = ?) DESC, (e.id = ?) DESC
    LIMIT 1`,
-      [numericId, numericId, employeeId, numericId]
+      [numericId, numericId, employeeId, numericId, numericId]
     );
 
     if (employeeRows.length === 0) {
@@ -207,9 +209,10 @@ export async function GET(request: Request) {
         `SELECT sa.*, s.*
          FROM pr_shift_assignment sa
          JOIN pr_shift_master s ON sa.pr_shift_id = s.pr_shift_id
-         WHERE sa.pr_employee_id = ? AND sa.pr_is_active = 1
+         WHERE (sa.pr_employee_id = ? OR sa.pr_employee_id = ?) AND sa.pr_is_active = 1
+         ORDER BY (CURDATE() BETWEEN sa.pr_from_date AND sa.pr_to_date) DESC, sa.pr_to_date DESC, sa.pr_from_date DESC
          LIMIT 1`,
-        [actualPrEmployeeId]
+        [actualPrEmployeeId, employeeRows[0].id]
       ).catch(() => [[]]),
       pool.query(
         `SELECT *, DATE_FORMAT(pr_ot_date, '%Y-%m-%d') as pr_ot_date_str, DATE_FORMAT(pr_created_at, '%Y-%m-%d') as pr_created_at_str
@@ -229,10 +232,21 @@ export async function GET(request: Request) {
       }),
       pool.query(
         `SELECT * FROM pr_salary_structure 
-         WHERE (pr_employee_id = ? OR pr_employee_id = ?) AND pr_is_active = 1 
-         ORDER BY pr_effective_from DESC 
+         WHERE (pr_company_id = ? OR pr_company_id IS NULL)
+           AND (
+             pr_employee_id = ?
+             OR (
+               pr_employee_id = ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM pr_employee_master _ep
+                 WHERE _ep.pr_employee_id = ? AND _ep.pr_company_id = ?
+               )
+             )
+           )
+           AND pr_is_active = 1 
+         ORDER BY (pr_employee_id = ?) DESC, pr_effective_from DESC, pr_salary_structure_id DESC
          LIMIT 1`,
-        [actualPrEmployeeId, numericId]
+        [employeeRows[0].pr_company_id, actualPrEmployeeId, employeeRows[0].id, employeeRows[0].id, employeeRows[0].pr_company_id, actualPrEmployeeId]
       ).catch((salErr) => {
         console.warn("Salary structure lookup error in employee detail API:", salErr);
         return [[]];
@@ -460,6 +474,7 @@ export async function PUT(request: Request) {
       return NextResponse.json({ success: false, message: "Permission denied: Cannot edit employee" }, { status: 403 });
     }
     const currentUserId = user.userId ? String(user.userId) : (user.username || 'SYSTEM');
+    const currentActorName = (await resolveChangedByName(user.username || currentUserId)) || currentUserId;
 
     await connection.beginTransaction();
     // Fetch old employee row before update (support either primary key id or pr_employee_id)
@@ -699,11 +714,7 @@ export async function PUT(request: Request) {
     } catch {}
 
     const rawPan = String(empData.pr_pan_number || '').trim().toUpperCase();
-    if (!rawPan) {
-      await connection.rollback();
-      return NextResponse.json({ success: false, message: 'PAN Number is mandatory.' }, { status: 400 });
-    }
-    if (!/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(rawPan)) {
+    if (rawPan && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(rawPan)) {
       await connection.rollback();
       return NextResponse.json({ success: false, message: 'Invalid PAN Number format (e.g., ABCDE1234F).' }, { status: 400 });
     }
@@ -752,17 +763,15 @@ export async function PUT(request: Request) {
       customHoursEnabled && empData.pr_custom_work_interval_minutes ? parseInt(empData.pr_custom_work_interval_minutes) : 0,
       customHoursEnabled && empData.pr_auto_half_day_enabled ? 1 : 0,
       empData.pr_ot_applicable === 'YES' ? 'YES' : 'NO',
-      rawPan,
+      rawPan || null,
       oldDbId
     ]);
 
-    // Sync active salary structure's salary type if employee salary type is defined
-    if (empData.pr_salary_type) {
-      await connection.query(
-        'UPDATE pr_salary_structure SET pr_salary_type = ? WHERE (pr_employee_id = ? OR pr_employee_id = ?) AND pr_is_active = 1',
-        [empData.pr_salary_type, oldPrEmployeeId, newPrEmployeeId]
-      ).catch(() => {});
-    }
+    // Sync active salary structure's salary type and company if defined (strictly within company)
+    await connection.query(
+      'UPDATE pr_salary_structure SET pr_salary_type = COALESCE(?, pr_salary_type), pr_company_id = ? WHERE (pr_company_id = ? OR pr_company_id IS NULL) AND (pr_employee_id = ? OR pr_employee_id = ?) AND pr_is_active = 1',
+      [empData.pr_salary_type || null, companyId, companyId, oldPrEmployeeId, newPrEmployeeId]
+    ).catch(() => {});
 
     // Keep cached employee name snapshot on leave requests in sync with Employee Master
     const updatedFullName = formatEmployeeName(
@@ -935,13 +944,13 @@ export async function PUT(request: Request) {
       await connection.query(`INSERT INTO pr_employee_bank_details_activity_logs 
         (pr_company_id, pr_employee_id, module_name, table_name, record_id, action_type, old_data, new_data, changed_by)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [companyId, parseInt(employeeId), 'Employee Master', 'pr_employee_bank_details', oldBankData ? oldBankData.pr_bank_detail_id : bankResult.insertId, oldBankData ? 'UPDATE' : 'INSERT', oldBankData ? JSON.stringify(oldBankData) : null, JSON.stringify(newBankRows[0]), currentUserId]
+        [companyId, parseInt(employeeId), 'Employee Master', 'pr_employee_bank_details', oldBankData ? oldBankData.pr_bank_detail_id : bankResult.insertId, oldBankData ? 'UPDATE' : 'INSERT', oldBankData ? JSON.stringify(oldBankData) : null, JSON.stringify(newBankRows[0]), currentActorName]
       );
     } else if (oldBankData) {
       await connection.query(`INSERT INTO pr_employee_bank_details_activity_logs 
         (pr_company_id, pr_employee_id, module_name, table_name, record_id, action_type, old_data, new_data, changed_by)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [companyId, parseInt(employeeId), 'Employee Master', 'pr_employee_bank_details', oldBankData.pr_bank_detail_id, 'DELETE', JSON.stringify(oldBankData), null, currentUserId]
+        [companyId, parseInt(employeeId), 'Employee Master', 'pr_employee_bank_details', oldBankData.pr_bank_detail_id, 'DELETE', JSON.stringify(oldBankData), null, currentActorName]
       );
     }
 
@@ -1067,7 +1076,7 @@ export async function PUT(request: Request) {
                 'UPDATE',
                 JSON.stringify(oldEntitlement),
                 newEntitlementRows && newEntitlementRows[0] ? JSON.stringify(newEntitlementRows[0]) : null,
-                currentUserId
+                currentActorName
               ]
             );
           }
@@ -1087,7 +1096,7 @@ export async function PUT(request: Request) {
               'INSERT',
               null,
               newEntitlementRows && newEntitlementRows[0] ? JSON.stringify(newEntitlementRows[0]) : JSON.stringify({ pr_employee_id: newPrEmployeeId, pr_leave_type_id: leaveTypeId, pr_year: entitlementYear, pr_total_allocated: totalAllocated, pr_used: used, pr_balance: balance }),
-              currentUserId
+              currentActorName
             ]
           );
         }
@@ -1109,7 +1118,7 @@ export async function PUT(request: Request) {
             'DELETE',
             JSON.stringify(oldEntitlement),
             null,
-            currentUserId
+            currentActorName
           ]
         );
       }
@@ -1344,7 +1353,7 @@ export async function PUT(request: Request) {
             }
           }
           targetRuleId = sameDateRule.pr_ot_rule_id;
-        } else if (!isNaN(otRate) && otRate > 0) {
+        } else if (false && !isNaN(otRate) && otRate > 0) {
           // Insert new effective rule. Crucial: rules with date < otFromDate remain intact for past months!
           try {
             const [insertResult]: any = await connection.query(
@@ -1469,13 +1478,13 @@ export async function PUT(request: Request) {
         if (todayEffectiveRule || (!isNaN(otRate) && otRate > 0)) {
           const activeRateVal = todayEffectiveRule ? parseFloat(String(todayEffectiveRule.pr_ot_rate_per_hour || 0)) : otRate;
           await connection.query(
-            `UPDATE pr_salary_structure SET pr_ot_applicable = 'YES', pr_ot_rate_per_hour = ? WHERE (pr_employee_id = ? OR pr_employee_id = ?) AND pr_is_active = 1`,
-            [activeRateVal, newPrEmployeeId, oldDbId]
+            `UPDATE pr_salary_structure SET pr_ot_applicable = 'YES', pr_ot_rate_per_hour = ? WHERE (pr_company_id = ? OR pr_company_id IS NULL) AND (pr_employee_id = ? OR pr_employee_id = ?) AND pr_is_active = 1`,
+            [activeRateVal, companyId, newPrEmployeeId, oldDbId]
           );
         } else {
           await connection.query(
-            `UPDATE pr_salary_structure SET pr_ot_applicable = 'YES' WHERE (pr_employee_id = ? OR pr_employee_id = ?) AND pr_is_active = 1`,
-            [newPrEmployeeId, oldDbId]
+            `UPDATE pr_salary_structure SET pr_ot_applicable = 'YES' WHERE (pr_company_id = ? OR pr_company_id IS NULL) AND (pr_employee_id = ? OR pr_employee_id = ?) AND pr_is_active = 1`,
+            [companyId, newPrEmployeeId, oldDbId]
           );
         }
 
@@ -1611,8 +1620,8 @@ export async function PUT(request: Request) {
 
         // Sync active salary structure (set applicable to NO and clear old individual rate so Company Rule applies if re-enabled)
         await connection.query(
-          `UPDATE pr_salary_structure SET pr_ot_applicable = 'NO', pr_ot_rate_per_hour = NULL WHERE (pr_employee_id = ? OR pr_employee_id = ?) AND pr_is_active = 1`,
-          [newPrEmployeeId, oldDbId]
+          `UPDATE pr_salary_structure SET pr_ot_applicable = 'NO', pr_ot_rate_per_hour = NULL WHERE (pr_company_id = ? OR pr_company_id IS NULL) AND (pr_employee_id = ? OR pr_employee_id = ?) AND pr_is_active = 1`,
+          [companyId, newPrEmployeeId, oldDbId]
         );
 
         if (oldOtRule && targetRuleId) {
@@ -1696,15 +1705,15 @@ export async function PUT(request: Request) {
         await connection.query(
           `UPDATE pr_salary_structure 
            SET pr_ot_applicable = 'YES', pr_ot_rate_per_hour = ? 
-           WHERE (pr_employee_id = ? OR pr_employee_id = ?) AND pr_is_active = 1`,
-          [effectiveOtRate, newPrEmployeeId, oldDbId]
+           WHERE (pr_company_id = ? OR pr_company_id IS NULL) AND (pr_employee_id = ? OR pr_employee_id = ?) AND pr_is_active = 1`,
+          [effectiveOtRate, companyId, newPrEmployeeId, oldDbId]
         ).catch(() => {});
       } else {
         await connection.query(
           `UPDATE pr_salary_structure 
            SET pr_ot_applicable = 'NO', pr_ot_rate_per_hour = NULL 
-           WHERE (pr_employee_id = ? OR pr_employee_id = ?) AND pr_is_active = 1`,
-          [newPrEmployeeId, oldDbId]
+           WHERE (pr_company_id = ? OR pr_company_id IS NULL) AND (pr_employee_id = ? OR pr_employee_id = ?) AND pr_is_active = 1`,
+          [companyId, newPrEmployeeId, oldDbId]
         ).catch(() => {});
 
         if (indRules.length > 0) {
@@ -1737,7 +1746,7 @@ export async function PUT(request: Request) {
     if (data.salaryStructure && (data.salaryStructure.pr_ctc_monthly || data.salaryStructure.pr_ctc_annual || data.salaryStructure.pr_hourly_rate || data.salaryStructure.pr_daily_rate || data.salaryStructure.pr_weekly_rate)) {
       const ss = data.salaryStructure;
       const salaryType = ss.pr_salary_type || empData.pr_salary_type || (ss.pr_hourly_rate ? 'HOURLY' : ss.pr_daily_rate ? 'DAILY' : ss.pr_weekly_rate ? 'WEEKLY' : 'MONTHLY');
-      await connection.query('UPDATE pr_salary_structure SET pr_is_active = 0 WHERE pr_employee_id = ?', [newPrEmployeeId]);
+      await connection.query('UPDATE pr_salary_structure SET pr_is_active = 0 WHERE pr_employee_id = ? AND (pr_company_id = ? OR pr_company_id IS NULL)', [newPrEmployeeId, companyId]);
       const salaryQuery = `
         INSERT INTO pr_salary_structure (
           pr_company_id, pr_employee_id, pr_salary_type, pr_ctc_annual, pr_ctc_monthly, pr_tax_regime,
@@ -1932,6 +1941,7 @@ export async function DELETE(request: Request) {
       }, { status: 403 });
     }
 
+    const deleteActorName = (await resolveChangedByName(user.username || user.userId)) || 'SYSTEM';
     await connection.beginTransaction();
     await connection.query('SET FOREIGN_KEY_CHECKS = 0');
 
@@ -1978,7 +1988,7 @@ export async function DELETE(request: Request) {
       await safeQuery(`INSERT INTO pr_overtime_rules_activity_logs 
           (pr_company_id, pr_employee_id, module_name, table_name, record_id, action_type, old_data, new_data, changed_by)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [empDetails[0].pr_company_id, parseInt(employeeId), 'Employee Master', 'pr_overtime_rules', oldOtRule.pr_ot_rule_id, 'DELETE', JSON.stringify(oldOtRule), null, user.userId ? String(user.userId) : (user.username || 'SYSTEM')]
+        [empDetails[0].pr_company_id, parseInt(employeeId), 'Employee Master', 'pr_overtime_rules', oldOtRule.pr_ot_rule_id, 'DELETE', JSON.stringify(oldOtRule), null, deleteActorName]
       );
     }
 
@@ -1987,13 +1997,13 @@ export async function DELETE(request: Request) {
     await safeQuery(`INSERT INTO pr_leave_allocation_activity_logs 
       (pr_company_id, pr_employee_id, module_name, table_name, record_id, action_type, old_data, new_data, changed_by)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [empDetails[0].pr_company_id, parseInt(employeeId), 'Employee Master', 'pr_leave_allocation', oldPrEmployeeId, 'DELETE', JSON.stringify({ employee_id: oldPrEmployeeId, note: 'Deleted due to employee deletion' }), null, user.userId ? String(user.userId) : (user.username || 'SYSTEM')]
+      [empDetails[0].pr_company_id, parseInt(employeeId), 'Employee Master', 'pr_leave_allocation', oldPrEmployeeId, 'DELETE', JSON.stringify({ employee_id: oldPrEmployeeId, note: 'Deleted due to employee deletion' }), null, deleteActorName]
     );
     await safeQuery('DELETE FROM pr_incentive WHERE pr_employee_id = ?', [oldPrEmployeeId]);
     await safeQuery(`INSERT INTO pr_incentive_activity_logs 
       (pr_company_id, pr_employee_id, module_name, table_name, record_id, action_type, old_data, new_data, changed_by)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [empDetails[0].pr_company_id, parseInt(employeeId), 'Employee Master', 'pr_incentive', oldPrEmployeeId, 'DELETE', JSON.stringify({ employee_id: oldPrEmployeeId, note: 'Deleted due to employee deletion' }), null, user.userId ? String(user.userId) : (user.username || 'SYSTEM')]
+      [empDetails[0].pr_company_id, parseInt(employeeId), 'Employee Master', 'pr_incentive', oldPrEmployeeId, 'DELETE', JSON.stringify({ employee_id: oldPrEmployeeId, note: 'Deleted due to employee deletion' }), null, deleteActorName]
     );
     const [oldTripRows]: any = await safeQuery('SELECT * FROM pr_trip_master WHERE pr_driver_employee_id = ?', [oldPrEmployeeId]);
     await safeQuery('DELETE FROM pr_trip_master WHERE pr_driver_employee_id = ?', [oldPrEmployeeId]);
@@ -2026,42 +2036,47 @@ export async function DELETE(request: Request) {
       await safeQuery(`INSERT INTO pr_employee_bank_details_activity_logs 
         (pr_company_id, pr_employee_id, module_name, table_name, record_id, action_type, old_data, new_data, changed_by)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [empDetails[0].pr_company_id, parseInt(employeeId), 'Employee Master', 'pr_employee_bank_details', oldBankId, 'DELETE', JSON.stringify(oldBankData), null, user.userId ? String(user.userId) : (user.username || 'SYSTEM')]
+        [empDetails[0].pr_company_id, parseInt(employeeId), 'Employee Master', 'pr_employee_bank_details', oldBankId, 'DELETE', JSON.stringify(oldBankData), null, deleteActorName]
       );
     }
     await safeQuery('DELETE FROM pr_employee_leave_entitlement WHERE pr_employee_id = ?', [oldPrEmployeeId]);
     await safeQuery(`INSERT INTO pr_employee_leave_entitlement_activity_logs 
       (pr_company_id, pr_employee_id, module_name, table_name, record_id, action_type, old_data, new_data, changed_by)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [empDetails[0].pr_company_id, parseInt(employeeId), 'Employee Master', 'pr_employee_leave_entitlement', oldPrEmployeeId, 'DELETE', JSON.stringify({ employee_id: oldPrEmployeeId, note: 'Deleted due to employee deletion' }), null, user.userId ? String(user.userId) : (user.username || 'SYSTEM')]
+      [empDetails[0].pr_company_id, parseInt(employeeId), 'Employee Master', 'pr_employee_leave_entitlement', oldPrEmployeeId, 'DELETE', JSON.stringify({ employee_id: oldPrEmployeeId, note: 'Deleted due to employee deletion' }), null, deleteActorName]
     );
     await safeQuery('DELETE FROM pr_employee_itd WHERE pr_employee_id = ?', [oldPrEmployeeId]);
+    await safeQuery(`INSERT INTO pr_employee_itd_activity_logs 
+      (pr_company_id, pr_employee_id, module_name, table_name, record_id, action_type, old_data, new_data, changed_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [empDetails[0].pr_company_id, parseInt(employeeId), 'Employee Master', 'pr_employee_itd', oldPrEmployeeId, 'DELETE', JSON.stringify({ employee_id: oldPrEmployeeId, note: 'Deleted due to employee deletion' }), null, deleteActorName]
+    );
     await safeQuery('DELETE FROM pr_permission_entry WHERE pr_employee_id = ?', [oldPrEmployeeId]);
     await safeQuery('DELETE FROM pr_leave_request WHERE pr_employee_id = ?', [oldPrEmployeeId]);
     await safeQuery(`INSERT INTO pr_leave_request_activity_logs 
       (pr_company_id, pr_employee_id, module_name, table_name, record_id, action_type, old_data, new_data, changed_by)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [empDetails[0].pr_company_id, parseInt(employeeId), 'Employee Master', 'pr_leave_request', oldPrEmployeeId, 'DELETE', JSON.stringify({ employee_id: oldPrEmployeeId, note: 'Deleted due to employee deletion' }), null, user.userId ? String(user.userId) : (user.username || 'SYSTEM')]
+      [empDetails[0].pr_company_id, parseInt(employeeId), 'Employee Master', 'pr_leave_request', oldPrEmployeeId, 'DELETE', JSON.stringify({ employee_id: oldPrEmployeeId, note: 'Deleted due to employee deletion' }), null, deleteActorName]
     );
     await safeQuery('DELETE FROM pr_attendance WHERE pr_employee_id = ?', [oldPrEmployeeId]);
     await safeQuery('DELETE FROM pr_payroll WHERE pr_employee_id = ?', [oldPrEmployeeId]);
-    await safeQuery('DELETE FROM pr_salary_structure WHERE pr_employee_id = ?', [oldPrEmployeeId]);
+    await safeQuery('DELETE FROM pr_salary_structure WHERE pr_employee_id = ? AND (pr_company_id = ? OR pr_company_id IS NULL)', [oldPrEmployeeId, empDetails[0].pr_company_id]);
     await safeQuery(`INSERT INTO pr_salary_structure_activity_logs 
       (pr_company_id, pr_employee_id, module_name, table_name, record_id, action_type, old_data, new_data, changed_by)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [empDetails[0].pr_company_id, parseInt(employeeId), 'Employee Master', 'pr_salary_structure', oldPrEmployeeId, 'DELETE', JSON.stringify({ employee_id: oldPrEmployeeId, note: 'Deleted due to employee deletion' }), null, user.userId ? String(user.userId) : (user.username || 'SYSTEM')]
+      [empDetails[0].pr_company_id, parseInt(employeeId), 'Employee Master', 'pr_salary_structure', oldPrEmployeeId, 'DELETE', JSON.stringify({ employee_id: oldPrEmployeeId, note: 'Deleted due to employee deletion' }), null, deleteActorName]
     );
     await safeQuery('DELETE FROM pr_shift_assignment WHERE pr_employee_id = ?', [oldPrEmployeeId]);
     await safeQuery(`INSERT INTO pr_shift_assignment_activity_logs 
       (pr_company_id, pr_employee_id, module_name, table_name, record_id, action_type, old_data, new_data, changed_by)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [empDetails[0].pr_company_id, parseInt(employeeId), 'Employee Master', 'pr_shift_assignment', oldPrEmployeeId, 'DELETE', JSON.stringify({ employee_id: oldPrEmployeeId, note: 'Deleted due to employee deletion' }), null, user.userId ? String(user.userId) : (user.username || 'SYSTEM')]
+      [empDetails[0].pr_company_id, parseInt(employeeId), 'Employee Master', 'pr_shift_assignment', oldPrEmployeeId, 'DELETE', JSON.stringify({ employee_id: oldPrEmployeeId, note: 'Deleted due to employee deletion' }), null, deleteActorName]
     );
     await safeQuery('DELETE FROM pr_employee_transfer_history WHERE pr_employee_id = ? OR pr_employee_id = ?', [primaryId, oldPrEmployeeId]);
     await safeQuery(`INSERT INTO pr_employee_transfer_history_activity_logs 
       (pr_company_id, pr_employee_id, module_name, table_name, record_id, action_type, old_data, new_data, changed_by)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [empDetails[0].pr_company_id, primaryId, 'Employee Master', 'pr_employee_transfer_history', String(primaryId), 'DELETE', JSON.stringify({ employee_id: primaryId, pr_employee_id: oldPrEmployeeId, note: 'Deleted due to employee deletion' }), null, user.userId ? String(user.userId) : (user.username || 'SYSTEM')]
+      [empDetails[0].pr_company_id, primaryId, 'Employee Master', 'pr_employee_transfer_history', String(primaryId), 'DELETE', JSON.stringify({ employee_id: primaryId, pr_employee_id: oldPrEmployeeId, note: 'Deleted due to employee deletion' }), null, deleteActorName]
     );
 
     // Delete Employee Master
@@ -2167,6 +2182,7 @@ export async function PATCH(request: Request) {
     const targetDbId = emp.id;
     const companyId = emp.pr_company_id;
     const currentUserId = user.userId ? String(user.userId) : (user.username || 'SYSTEM');
+    const currentActorName = (await resolveChangedByName(user.username || currentUserId)) || currentUserId;
 
     await connection.beginTransaction();
 
@@ -2218,8 +2234,8 @@ export async function PATCH(request: Request) {
         await connection.query(
           `UPDATE pr_salary_structure 
            SET pr_ot_applicable = 'YES', pr_ot_rate_per_hour = ? 
-           WHERE (pr_employee_id = ? OR pr_employee_id = ?) AND pr_is_active = 1`,
-          [effectiveOtRate, targetPrEmpId, targetDbId]
+           WHERE (pr_company_id = ? OR pr_company_id IS NULL) AND (pr_employee_id = ? OR pr_employee_id = ?) AND pr_is_active = 1`,
+          [effectiveOtRate, companyId, targetPrEmpId, targetDbId]
         );
       } else {
         // newOtApplicable === 'NO'
@@ -2237,8 +2253,8 @@ export async function PATCH(request: Request) {
         await connection.query(
           `UPDATE pr_salary_structure 
            SET pr_ot_applicable = 'NO', pr_ot_rate_per_hour = NULL 
-           WHERE (pr_employee_id = ? OR pr_employee_id = ?) AND pr_is_active = 1`,
-          [targetPrEmpId, targetDbId]
+           WHERE (pr_company_id = ? OR pr_company_id IS NULL) AND (pr_employee_id = ? OR pr_employee_id = ?) AND pr_is_active = 1`,
+          [companyId, targetPrEmpId, targetDbId]
         );
 
         // Deactivate individual rules

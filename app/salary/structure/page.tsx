@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { Employee, SalaryStructure, SalaryBreakdown } from '@/lib/types';
 import { useModal } from '@/components/ModalProvider';
@@ -11,6 +11,15 @@ import { matchesEmployeeFilter, getEmployeeDisplayName } from "@/lib/utils/emplo
 import { X, Layers, Calendar, Clock, Sun, Plus, Edit2, Trash2 } from 'lucide-react';
 import { OT_NOT_ASSIGNED_MESSAGE } from '@/lib/payroll-calculator';
 import { clearApiCache } from '@/lib/apiCache';
+import { DynamicSalaryComponentsEditor } from '@/components/DynamicSalaryComponentsEditor';
+import {
+    CompanySalaryComponentsConfig,
+    SALARY_COMPONENT_DEFINITIONS,
+    buildConfigFromLegacySalaryRow,
+    calculateDynamicSalaryComponents,
+    createDefaultCompanySalaryComponentsConfig,
+    parseCompanySalaryComponentsConfig,
+} from '@/lib/salary-components-config';
 export default function SalaryStructurePage() {
     const router = useRouter();
     const { showAlert, showConfirm } = useModal();
@@ -40,6 +49,11 @@ export default function SalaryStructurePage() {
     const [historyLoading, setHistoryLoading] = useState(false);
     const [exportingReport, setExportingReport] = useState(false);
     const [inputMode, setInputMode] = useState<'PERCENTAGE' | 'AMOUNT'>('PERCENTAGE');
+    const [componentsConfig, setComponentsConfig] = useState<CompanySalaryComponentsConfig>(() =>
+        createDefaultCompanySalaryComponentsConfig()
+    );
+    const [hasSavedStructure, setHasSavedStructure] = useState(false);
+    const userEditedComponentsRef = useRef(false);
     const [formData, setFormData] = useState({
         ctc: '',
         pr_tax_regime: 'NEW' as 'OLD' | 'NEW',
@@ -55,6 +69,7 @@ export default function SalaryStructurePage() {
         pr_medical_percent: 5,
         pr_da_percent: 0,
         pr_lta_percent: 10,
+        pr_other_allowance_percent: 0,
         pr_special_allowance_percent: 0,
         pr_bonus_percent: 0,
         pr_pf_percent: 0,
@@ -134,6 +149,7 @@ export default function SalaryStructurePage() {
                 pr_medical_percent: 5,
                 pr_da_percent: 0,
                 pr_lta_percent: 10,
+                pr_other_allowance_percent: 0,
                 pr_special_allowance_percent: 0,
                 pr_bonus_percent: 0,
                 pr_pf_percent: 0,
@@ -154,8 +170,48 @@ export default function SalaryStructurePage() {
             setHistory([]);
             setDefinedSalaryType(null);
             setIsChangingType(false);
+            setHasSavedStructure(false);
+            userEditedComponentsRef.current = false;
+            const activeComp = companies.find(c => String(c.pr_company_id) === String(selectedCompanyId));
+            const compCfg = parseCompanySalaryComponentsConfig(activeComp?.pr_salary_components_config);
+            if (compCfg) {
+                setComponentsConfig(compCfg);
+                setFormData(prev => ({
+                    ...prev,
+                    pr_basic_percent: compCfg.components.basic.enabled && compCfg.components.basic.calcType !== 'FIXED_AMOUNT' ? compCfg.components.basic.value : 0,
+                    pr_da_percent: compCfg.components.da.enabled && compCfg.components.da.calcType !== 'FIXED_AMOUNT' ? compCfg.components.da.value : 0,
+                    pr_hra_percent: compCfg.components.hra.enabled && compCfg.components.hra.calcType !== 'FIXED_AMOUNT' ? compCfg.components.hra.value : 0,
+                    pr_conveyance_percent: compCfg.components.conveyance.enabled && compCfg.components.conveyance.calcType !== 'FIXED_AMOUNT' ? compCfg.components.conveyance.value : 0,
+                    pr_medical_percent: compCfg.components.medical.enabled && compCfg.components.medical.calcType !== 'FIXED_AMOUNT' ? compCfg.components.medical.value : 0,
+                    pr_lta_percent: compCfg.components.lta.enabled && compCfg.components.lta.calcType !== 'FIXED_AMOUNT' ? compCfg.components.lta.value : 0,
+                    pr_other_allowance_percent: compCfg.components.otherAllowance.enabled && compCfg.components.otherAllowance.calcType !== 'FIXED_AMOUNT' ? compCfg.components.otherAllowance.value : 0,
+                }));
+            } else {
+                setComponentsConfig(createDefaultCompanySalaryComponentsConfig());
+            }
         }
     }, [selectedEmployeeIds]);
+
+    const companyDefaultConfig = useMemo(() => {
+        const activeComp = companies.find(c => String(c.pr_company_id) === String(selectedCompanyId));
+        return parseCompanySalaryComponentsConfig(activeComp?.pr_salary_components_config);
+    }, [companies, selectedCompanyId]);
+
+    useEffect(() => {
+        if (!hasSavedStructure && !userEditedComponentsRef.current && companyDefaultConfig) {
+            setComponentsConfig(companyDefaultConfig);
+            setFormData(prev => ({
+                ...prev,
+                pr_basic_percent: companyDefaultConfig.components.basic.enabled && companyDefaultConfig.components.basic.calcType !== 'FIXED_AMOUNT' ? companyDefaultConfig.components.basic.value : 0,
+                pr_da_percent: companyDefaultConfig.components.da.enabled && companyDefaultConfig.components.da.calcType !== 'FIXED_AMOUNT' ? companyDefaultConfig.components.da.value : 0,
+                pr_hra_percent: companyDefaultConfig.components.hra.enabled && companyDefaultConfig.components.hra.calcType !== 'FIXED_AMOUNT' ? companyDefaultConfig.components.hra.value : 0,
+                pr_conveyance_percent: companyDefaultConfig.components.conveyance.enabled && companyDefaultConfig.components.conveyance.calcType !== 'FIXED_AMOUNT' ? companyDefaultConfig.components.conveyance.value : 0,
+                pr_medical_percent: companyDefaultConfig.components.medical.enabled && companyDefaultConfig.components.medical.calcType !== 'FIXED_AMOUNT' ? companyDefaultConfig.components.medical.value : 0,
+                pr_lta_percent: companyDefaultConfig.components.lta.enabled && companyDefaultConfig.components.lta.calcType !== 'FIXED_AMOUNT' ? companyDefaultConfig.components.lta.value : 0,
+                pr_other_allowance_percent: companyDefaultConfig.components.otherAllowance.enabled && companyDefaultConfig.components.otherAllowance.calcType !== 'FIXED_AMOUNT' ? companyDefaultConfig.components.otherAllowance.value : 0,
+            }));
+        }
+    }, [companyDefaultConfig, hasSavedStructure]);
 
     const fetchCompanies = async () => {
         try {
@@ -203,7 +259,8 @@ export default function SalaryStructurePage() {
     const fetchHistory = async (employeeId: string) => {
         setHistoryLoading(true);
         try {
-            const response = await authenticatedFetch(`/api/salary?employeeId=${employeeId}&history=true`);
+            const companyQs = selectedCompanyId ? `&companyId=${encodeURIComponent(selectedCompanyId)}` : '';
+            const response = await authenticatedFetch(`/api/salary?employeeId=${employeeId}&history=true${companyQs}`);
             const result = await response.json();
             if (result.success) {
                 setHistory(result.data || []);
@@ -216,6 +273,13 @@ export default function SalaryStructurePage() {
     };
 
     const handleAddNewStructure = () => {
+        setHasSavedStructure(false);
+        userEditedComponentsRef.current = false;
+        if (companyDefaultConfig) {
+            setComponentsConfig(companyDefaultConfig);
+        } else {
+            setComponentsConfig(createDefaultCompanySalaryComponentsConfig());
+        }
         setFormData({
             ctc: '',
             pr_tax_regime: 'NEW',
@@ -231,6 +295,7 @@ export default function SalaryStructurePage() {
             pr_medical_percent: 5,
             pr_da_percent: 0,
             pr_lta_percent: 10,
+            pr_other_allowance_percent: 0,
             pr_special_allowance_percent: 0,
             pr_bonus_percent: 0,
             pr_pf_percent: 0,
@@ -337,8 +402,9 @@ export default function SalaryStructurePage() {
             pr_hra_percent: record.pr_hra_percent !== undefined && record.pr_hra_percent !== null ? Number(record.pr_hra_percent) : 20,
             pr_conveyance_percent: record.pr_conveyance_percent !== undefined && record.pr_conveyance_percent !== null ? Number(record.pr_conveyance_percent) : 5,
             pr_medical_percent: record.pr_medical_percent !== undefined && record.pr_medical_percent !== null ? Number(record.pr_medical_percent) : 5,
-            pr_da_percent: 0,
+            pr_da_percent: record.pr_da_percent !== undefined && record.pr_da_percent !== null ? Number(record.pr_da_percent) : 0,
             pr_lta_percent: record.pr_lta_percent !== undefined && record.pr_lta_percent !== null ? Number(record.pr_lta_percent) : 10,
+            pr_other_allowance_percent: (record as any).pr_other_allowance_percent !== undefined && (record as any).pr_other_allowance_percent !== null ? Number((record as any).pr_other_allowance_percent) : 0,
             pr_special_allowance_percent: record.pr_special_allowance_percent !== undefined && record.pr_special_allowance_percent !== null ? Number(record.pr_special_allowance_percent) : 0,
             pr_bonus_percent: 0,
             pr_pf_percent: record.pr_pf_percent !== undefined && record.pr_pf_percent !== null ? Number(record.pr_pf_percent) : 0,
@@ -424,7 +490,8 @@ export default function SalaryStructurePage() {
 
     const fetchExistingStructure = async (employeeId: string) => {
         try {
-            const response = await authenticatedFetch(`/api/salary?employeeId=${employeeId}`);
+            const companyQs = selectedCompanyId ? `&companyId=${encodeURIComponent(selectedCompanyId)}` : '';
+            const response = await authenticatedFetch(`/api/salary?employeeId=${employeeId}${companyQs}`);
 
             if (!response.ok) {
                 throw new Error(`HTTP error! status: ${response.status}`);
@@ -517,8 +584,9 @@ export default function SalaryStructurePage() {
                     pr_hra_percent: structure.pr_hra_percent !== undefined && structure.pr_hra_percent !== null ? Number(structure.pr_hra_percent) : 20,
                     pr_conveyance_percent: structure.pr_conveyance_percent !== undefined && structure.pr_conveyance_percent !== null ? Number(structure.pr_conveyance_percent) : 5,
                     pr_medical_percent: structure.pr_medical_percent !== undefined && structure.pr_medical_percent !== null ? Number(structure.pr_medical_percent) : 5,
-                    pr_da_percent: 0,
+                    pr_da_percent: structure.pr_da_percent !== undefined && structure.pr_da_percent !== null ? Number(structure.pr_da_percent) : 0,
                     pr_lta_percent: structure.pr_lta_percent !== undefined && structure.pr_lta_percent !== null ? Number(structure.pr_lta_percent) : 10,
+                    pr_other_allowance_percent: (structure as any).pr_other_allowance_percent !== undefined && (structure as any).pr_other_allowance_percent !== null ? Number((structure as any).pr_other_allowance_percent) : 0,
                     pr_special_allowance_percent: structure.pr_special_allowance_percent !== undefined && structure.pr_special_allowance_percent !== null ? Number(structure.pr_special_allowance_percent) : 0,
                     pr_bonus_percent: 0,
                     pr_pf_percent: structure.pr_pf_percent !== undefined && structure.pr_pf_percent !== null ? Number(structure.pr_pf_percent) : 0,
@@ -535,6 +603,10 @@ export default function SalaryStructurePage() {
                     pr_effective_to: structure.pr_effective_to ? structure.pr_effective_to.split('T')[0] : '',
                 });
                 setHasComponentsDivision(structure.pr_has_components_division !== 0);
+                const parsedSavedCfg = parseCompanySalaryComponentsConfig((structure as any).pr_components_config);
+                setComponentsConfig(parsedSavedCfg || buildConfigFromLegacySalaryRow(structure));
+                setHasSavedStructure(true);
+                userEditedComponentsRef.current = false;
                 if (structure.pr_working_days_per_week) setWorkingDaysPerWeek(structure.pr_working_days_per_week);
                 if (structure.pr_weekly_off_day) setWeeklyOffDay(structure.pr_weekly_off_day);
                 if (structure.pr_working_hours_per_day) setWorkingHoursPerDay(structure.pr_working_hours_per_day);
@@ -542,6 +614,25 @@ export default function SalaryStructurePage() {
                 setEsiApplicable(structure.pr_esi_percent > 0);
             } else {
                 // No existing structure: check if employee has a defined salary type
+                setHasSavedStructure(false);
+                userEditedComponentsRef.current = false;
+                const empComp = companies.find(c => String(c.pr_company_id) === String(selectedCompanyId));
+                const compCfg = parseCompanySalaryComponentsConfig(empComp?.pr_salary_components_config);
+                if (compCfg) {
+                    setComponentsConfig(compCfg);
+                    setFormData(prev => ({
+                        ...prev,
+                        pr_basic_percent: compCfg.components.basic.enabled && compCfg.components.basic.calcType !== 'FIXED_AMOUNT' ? compCfg.components.basic.value : 0,
+                        pr_da_percent: compCfg.components.da.enabled && compCfg.components.da.calcType !== 'FIXED_AMOUNT' ? compCfg.components.da.value : 0,
+                        pr_hra_percent: compCfg.components.hra.enabled && compCfg.components.hra.calcType !== 'FIXED_AMOUNT' ? compCfg.components.hra.value : 0,
+                        pr_conveyance_percent: compCfg.components.conveyance.enabled && compCfg.components.conveyance.calcType !== 'FIXED_AMOUNT' ? compCfg.components.conveyance.value : 0,
+                        pr_medical_percent: compCfg.components.medical.enabled && compCfg.components.medical.calcType !== 'FIXED_AMOUNT' ? compCfg.components.medical.value : 0,
+                        pr_lta_percent: compCfg.components.lta.enabled && compCfg.components.lta.calcType !== 'FIXED_AMOUNT' ? compCfg.components.lta.value : 0,
+                        pr_other_allowance_percent: compCfg.components.otherAllowance.enabled && compCfg.components.otherAllowance.calcType !== 'FIXED_AMOUNT' ? compCfg.components.otherAllowance.value : 0,
+                    }));
+                } else {
+                    setComponentsConfig(createDefaultCompanySalaryComponentsConfig());
+                }
                 const selectedEmp = employees.find(e => String(e.id) === employeeId || String(e.pr_employee_id) === employeeId);
                 const empOtApp = (selectedEmp as any)?.pr_ot_applicable === 'YES' ? 'YES' : 'NO';
                 const empOtRate = Number((selectedEmp as any)?.pr_ot_rate_per_hour) || 0;
@@ -849,6 +940,7 @@ export default function SalaryStructurePage() {
         const isNetBased = formData.pr_deduction_basis === 'NET_SALARY';
 
         const currentCompany = companies.find(c => String(c.pr_company_id) === String(selectedCompanyId));
+        const companyDefaultCfg = parseCompanySalaryComponentsConfig(currentCompany?.pr_salary_components_config);
         const esiLimit = parseFloat(String(currentCompany?.pr_esi_limit ?? '')) || 0;
         const esiEmployerPercent = parseFloat(String(currentCompany?.pr_esi_employer_percent ?? '')) || 0;
 
@@ -897,8 +989,23 @@ export default function SalaryStructurePage() {
         let esiEmployeeMonthly = 0;
         let esiEmployerMonthly = 0;
 
-        const basicCalc = (grossSalaryMonthly * formData.pr_basic_percent) / 100;
-        const pfWageBaseMonthly = Math.min(basicCalc, 15000);
+        // Calculate dynamic monthly components (single source of truth)
+        const dynamicResult = calculateDynamicSalaryComponents({
+            grossMonthly: grossSalaryMonthly,
+            config: componentsConfig,
+            legacyConveyanceCap: !hasSavedStructure && !companyDefaultCfg,
+        });
+        const basicMonthly = dynamicResult.amounts.basic;
+        const daMonthly = dynamicResult.amounts.da;
+        const hraMonthly = dynamicResult.amounts.hra;
+        const conveyanceMonthly = dynamicResult.amounts.conveyance;
+        const medicalMonthly = dynamicResult.amounts.medical;
+        const ltaMonthly = dynamicResult.amounts.lta;
+        const otherAllowanceMonthly = dynamicResult.amounts.otherAllowance;
+        const specialAllowanceMonthly = dynamicResult.amounts.specialAllowance;
+        const bonusMonthly = (grossSalaryMonthly * (formData.pr_bonus_percent || 0)) / 100;
+
+        const pfWageBaseMonthly = Math.min(basicMonthly + daMonthly, 15000);
 
         if (hasComponentsDivision) {
             if (epfApplicable) {
@@ -926,26 +1033,14 @@ export default function SalaryStructurePage() {
             }
         }
 
-        // Calculate components (monthly)
-        // Basic: percentage of Gross CTC
-        const basicMonthly = (grossSalaryMonthly * formData.pr_basic_percent) / 100;
-        // HRA: percentage of Basic Salary
-        const hraMonthly = (basicMonthly * formData.pr_hra_percent) / 100;
-        // Conveyance: percentage of Basic Salary, capped at ₹1,600/month (₹19,200/year)
-        const rawConveyance = (basicMonthly * conveyancePercent) / 100;
-        const conveyanceMonthly = Math.min(1600, rawConveyance);
-        // Medical / Other Allowance: percentage of Basic Salary
-        const medicalMonthly = (basicMonthly * medicalPercent) / 100;
-        const bonusMonthly = (grossSalaryMonthly * (formData.pr_bonus_percent || 0)) / 100;
-        // Special Allowance: Gross - (Basic + HRA + Conveyance + Medical + Bonus) automatically
-        const otherComponentsSum = basicMonthly + hraMonthly + conveyanceMonthly + medicalMonthly + bonusMonthly;
-        const specialAllowanceMonthly = Math.max(0, Math.round((grossSalaryMonthly - otherComponentsSum) * 100) / 100);
-
         // Calculate annual components
         const basicAnnual = basicMonthly * 12;
+        const daAnnual = daMonthly * 12;
         const hraAnnual = hraMonthly * 12;
         const conveyanceAnnual = conveyanceMonthly * 12;
         const medicalAnnual = medicalMonthly * 12;
+        const ltaAnnual = ltaMonthly * 12;
+        const otherAllowanceAnnual = otherAllowanceMonthly * 12;
         const specialAllowanceAnnual = specialAllowanceMonthly * 12;
         const bonusAnnual = bonusMonthly * 12;
         const grossSalaryAnnual = grossSalaryMonthly * 12;
@@ -1012,8 +1107,9 @@ export default function SalaryStructurePage() {
                     medical: medicalMonthly,
                     specialAllowance: specialAllowanceMonthly,
                     bonus: bonusMonthly,
-                    da: conveyanceMonthly,
-                    lta: medicalMonthly
+                    da: daMonthly,
+                    lta: ltaMonthly,
+                    otherAllowance: otherAllowanceMonthly,
                 },
                 grossSalary: grossSalaryMonthly,
                 grossSalaryMonthly: grossSalaryMonthly,
@@ -1043,8 +1139,9 @@ export default function SalaryStructurePage() {
                     medical: medicalAnnual,
                     specialAllowance: specialAllowanceAnnual,
                     bonus: bonusAnnual,
-                    da: conveyanceAnnual,
-                    lta: medicalAnnual
+                    da: daAnnual,
+                    lta: ltaAnnual,
+                    otherAllowance: otherAllowanceAnnual,
                 },
                 grossSalary: grossSalaryAnnual,
                 grossSalaryMonthly: grossSalaryMonthly,
@@ -1064,7 +1161,7 @@ export default function SalaryStructurePage() {
                 costToCompany: costToCompanyAnnual
             };
         }
-    }, [formData, isMonthly, epfApplicable, esiApplicable, companies, selectedCompanyId, hasComponentsDivision, salaryFrequency, inputMode]);
+    }, [formData, isMonthly, epfApplicable, esiApplicable, companies, selectedCompanyId, hasComponentsDivision, salaryFrequency, inputMode, componentsConfig, hasSavedStructure]);
 
     // Bulk salary generation
     const handleSubmit = async () => {
@@ -1107,6 +1204,16 @@ export default function SalaryStructurePage() {
             await showAlert('ESI Contribution percentage must be between 0% and 100%', 'error');
             return;
         }
+        if (hasComponentsDivision) {
+            const dynCheck = calculateDynamicSalaryComponents({
+                grossMonthly: toMonthly(parseFloat(formData.ctc) || 0, salaryFrequency),
+                config: componentsConfig,
+            });
+            if (dynCheck.exceedsGross) {
+                await showAlert(dynCheck.errors[0] || 'Total components exceed Gross Salary', 'error');
+                return;
+            }
+        }
 
         setLoading(true);
 
@@ -1125,9 +1232,10 @@ export default function SalaryStructurePage() {
                 : 0;
 
             for (const empId of selectedEmployeeIds) {
+                const targetEmp = employees.find(e => String(e.id) === String(empId));
                 const payload = {
                     pr_company_id: selectedCompanyId,
-                    pr_employee_id: empId,
+                    pr_employee_id: targetEmp?.pr_employee_id || empId,
                     pr_salary_type: salaryFrequency,
                     salaryFrequency: salaryFrequency,
                     pr_ctc_monthly: ctcMonthly,
@@ -1144,13 +1252,15 @@ export default function SalaryStructurePage() {
                     pr_working_days_per_week: workingDaysPerWeek,
                     pr_weekly_off_day: weeklyOffDay,
                     pr_working_hours_per_day: workingHoursPerDay,
-                    pr_basic_percent: formData.pr_basic_percent,
-                    pr_hra_percent: formData.pr_hra_percent,
-                    pr_conveyance_percent: formData.pr_conveyance_percent ?? 5,
-                    pr_medical_percent: formData.pr_medical_percent ?? 5,
-                    pr_da_percent: formData.pr_da_percent,
-                    pr_lta_percent: formData.pr_lta_percent ?? 10,
+                    pr_basic_percent: componentsConfig.components.basic.enabled && componentsConfig.components.basic.calcType !== 'FIXED_AMOUNT' ? componentsConfig.components.basic.value : 0,
+                    pr_hra_percent: componentsConfig.components.hra.enabled && componentsConfig.components.hra.calcType !== 'FIXED_AMOUNT' ? componentsConfig.components.hra.value : 0,
+                    pr_conveyance_percent: componentsConfig.components.conveyance.enabled && componentsConfig.components.conveyance.calcType !== 'FIXED_AMOUNT' ? componentsConfig.components.conveyance.value : 0,
+                    pr_medical_percent: componentsConfig.components.medical.enabled && componentsConfig.components.medical.calcType !== 'FIXED_AMOUNT' ? componentsConfig.components.medical.value : 0,
+                    pr_da_percent: componentsConfig.components.da.enabled && componentsConfig.components.da.calcType !== 'FIXED_AMOUNT' ? componentsConfig.components.da.value : 0,
+                    pr_lta_percent: componentsConfig.components.lta.enabled && componentsConfig.components.lta.calcType !== 'FIXED_AMOUNT' ? componentsConfig.components.lta.value : 0,
+                    pr_other_allowance_percent: componentsConfig.components.otherAllowance.enabled && componentsConfig.components.otherAllowance.calcType !== 'FIXED_AMOUNT' ? componentsConfig.components.otherAllowance.value : 0,
                     pr_special_allowance_percent: autoSpecialPercent,
+                    pr_components_config: componentsConfig,
                     pr_bonus_percent: formData.pr_bonus_percent,
                     pr_pf_percent: epfApplicable && inputMode === 'PERCENTAGE' ? (Number(formData.pr_pf_percent) || 0) : 0,
                     pr_pf_amount: epfApplicable
@@ -1892,217 +2002,49 @@ export default function SalaryStructurePage() {
                                         {hasComponentsDivision && (
                                             <>
                                                 {/* Component Percentages */}
-                                                <div>
-                                                    <div className="flex justify-between items-center mb-4">
-                                                        <label className="text-sm font-bold text-gray-800">
-                                                            Customize Components
-                                                        </label>
-                                                    </div>
-
-                                                    <div className="grid grid-cols-12 gap-4 mb-4 pb-2 border-b border-gray-100 text-xs font-semibold text-gray-500 uppercase tracking-wider">
-                                                        <div className="col-span-5">Component</div>
-                                                        <div className="col-span-3 text-center">Percentage</div>
-                                                        <div className="col-span-4 text-right">Amount</div>
-                                                    </div>
-
-                                                    <div className="flex items-center gap-3 mb-6">
-                                                        <span className="text-xs font-semibold text-gray-500 uppercase">Input Mode:</span>
-                                                        <div className="flex bg-gray-100 p-0.5 rounded-lg border border-gray-200">
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => setInputMode('PERCENTAGE')}
-                                                                className={`px-3 py-1.5 text-xs font-bold rounded-md transition-all ${inputMode === 'PERCENTAGE' ? 'bg-indigo-600 text-white shadow-sm' : 'text-gray-600 hover:bg-gray-200'}`}
-                                                            >
-                                                                Percentage
-                                                            </button>
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => setInputMode('AMOUNT')}
-                                                                className={`px-3 py-1.5 text-xs font-bold rounded-md transition-all ${inputMode === 'AMOUNT' ? 'bg-indigo-600 text-white shadow-sm' : 'text-gray-600 hover:bg-gray-200'}`}
-                                                            >
-                                                                Amount
-                                                            </button>
-                                                        </div>
-                                                    </div>
-
-                                                    <div className="space-y-3">
-                                                        {/* Basic Salary */}
-                                                        <div className="grid grid-cols-12 gap-4 items-center group hover:bg-gray-50 p-2 -mx-2 rounded-lg transition-colors">
-                                                            <div className="col-span-5 flex flex-col">
-                                                                <span className="text-sm text-gray-800 font-semibold">Basic Salary</span>
-                                                                <span className="text-[11px] text-gray-500 font-medium">(40% - 50% of CTC)</span>
-                                                            </div>
-                                                            <div className="col-span-3">
-                                                                <div className="relative">
-                                                                    <input
-                                                                        type="number"
-                                                                        min="0"
-                                                                        max="100"
-                                                                        step="any"
-                                                                        name="pr_basic_percent"
-                                                                        value={formData.pr_basic_percent}
-                                                                        onChange={handleChange}
-                                                                        disabled={inputMode === 'AMOUNT'}
-                                                                        className={`w-full pr-7 px-2 py-1.5 border border-gray-200 rounded text-center text-sm font-semibold transition-all focus:ring-2 focus:ring-indigo-500 ${inputMode === 'AMOUNT' ? 'bg-gray-50 text-gray-400' : 'bg-white text-gray-800 shadow-sm'}`}
-                                                                    />
-                                                                    <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 text-xs font-bold">%</span>
-                                                                </div>
-                                                            </div>
-                                                            <div className="col-span-4 relative">
-                                                                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 text-sm font-bold">₹</span>
-                                                                <input
-                                                                    type="number"
-                                                                    name="pr_basic_percent"
-                                                                    value={Math.round(salaryBreakdown.components.basic)}
-                                                                    onChange={handleAmountChange}
-                                                                    disabled={inputMode === 'PERCENTAGE'}
-                                                                    className={`w-full pl-7 pr-2 py-1.5 border border-gray-200 rounded text-right text-sm font-semibold transition-all focus:ring-2 focus:ring-indigo-500 ${inputMode === 'PERCENTAGE' ? 'bg-transparent border-transparent text-gray-800' : 'bg-white text-gray-800 shadow-sm'}`}
-                                                                />
-                                                            </div>
-                                                        </div>
-
-                                                        {/* HRA */}
-                                                        <div className="grid grid-cols-12 gap-4 items-center group hover:bg-gray-50 p-2 -mx-2 rounded-lg transition-colors">
-                                                            <div className="col-span-5 flex flex-col">
-                                                                <span className="text-sm text-gray-800 font-semibold">HRA</span>
-                                                                <span className="text-[11px] text-gray-500 font-medium">(40% - 50% of Basic Salary)</span>
-                                                            </div>
-                                                            <div className="col-span-3">
-                                                                <div className="relative">
-                                                                    <input
-                                                                        type="number"
-                                                                        min="0"
-                                                                        max="100"
-                                                                        step="any"
-                                                                        name="pr_hra_percent"
-                                                                        value={formData.pr_hra_percent}
-                                                                        onChange={handleChange}
-                                                                        disabled={inputMode === 'AMOUNT'}
-                                                                        className={`w-full pr-7 px-2 py-1.5 border border-gray-200 rounded text-center text-sm font-semibold transition-all focus:ring-2 focus:ring-indigo-500 ${inputMode === 'AMOUNT' ? 'bg-gray-50 text-gray-400' : 'bg-white text-gray-800 shadow-sm'}`}
-                                                                    />
-                                                                    <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 text-xs font-bold">%</span>
-                                                                </div>
-                                                            </div>
-                                                            <div className="col-span-4 relative">
-                                                                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 text-sm font-bold">₹</span>
-                                                                <input
-                                                                    type="number"
-                                                                    name="pr_hra_percent"
-                                                                    value={Math.round(salaryBreakdown.components.hra)}
-                                                                    onChange={handleAmountChange}
-                                                                    disabled={inputMode === 'PERCENTAGE'}
-                                                                    className={`w-full pl-7 pr-2 py-1.5 border border-gray-200 rounded text-right text-sm font-semibold transition-all focus:ring-2 focus:ring-indigo-500 ${inputMode === 'PERCENTAGE' ? 'bg-transparent border-transparent text-gray-800' : 'bg-white text-gray-800 shadow-sm'}`}
-                                                                />
-                                                            </div>
-                                                        </div>
-
-                                                        {/* Conveyance - LTA */}
-                                                        <div className="grid grid-cols-12 gap-4 items-center group hover:bg-gray-50 p-2 -mx-2 rounded-lg transition-colors">
-                                                            <div className="col-span-5 flex flex-col">
-                                                                <span className="text-sm text-gray-800 font-semibold">Conveyance - LTA</span>
-                                                                <span className="text-[11px] text-gray-500 font-medium">(5% of Basic, Max ₹1,600/month & ₹19,200/year)</span>
-                                                            </div>
-                                                            <div className="col-span-3">
-                                                                <div className="relative">
-                                                                    <input
-                                                                        type="number"
-                                                                        min="0"
-                                                                        max="100"
-                                                                        step="any"
-                                                                        name="pr_conveyance_percent"
-                                                                        value={formData.pr_conveyance_percent ?? 5}
-                                                                        onChange={handleChange}
-                                                                        disabled={inputMode === 'AMOUNT'}
-                                                                        className={`w-full pr-7 px-2 py-1.5 border border-gray-200 rounded text-center text-sm font-semibold transition-all focus:ring-2 focus:ring-indigo-500 ${inputMode === 'AMOUNT' ? 'bg-gray-50 text-gray-400' : 'bg-white text-gray-800 shadow-sm'}`}
-                                                                    />
-                                                                    <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 text-xs font-bold">%</span>
-                                                                </div>
-                                                            </div>
-                                                            <div className="col-span-4 relative">
-                                                                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 text-sm font-bold">₹</span>
-                                                                <input
-                                                                    type="number"
-                                                                    name="pr_conveyance_percent"
-                                                                    max="1600"
-                                                                    value={Math.round(salaryBreakdown.components.conveyance)}
-                                                                    onChange={handleAmountChange}
-                                                                    disabled={inputMode === 'PERCENTAGE'}
-                                                                    className={`w-full pl-7 pr-2 py-1.5 border border-gray-200 rounded text-right text-sm font-semibold transition-all focus:ring-2 focus:ring-indigo-500 ${inputMode === 'PERCENTAGE' ? 'bg-transparent border-transparent text-gray-800' : 'bg-white text-gray-800 shadow-sm'} ${Math.round(salaryBreakdown.components.conveyance) >= 1600 ? 'border-amber-400 text-amber-700 font-bold' : ''}`}
-                                                                />
-                                                            </div>
-                                                        </div>
-
-                                                        {/* Medical / Other Allowance */}
-                                                        <div className="grid grid-cols-12 gap-4 items-center group hover:bg-gray-50 p-2 -mx-2 rounded-lg transition-colors">
-                                                            <div className="col-span-5 flex flex-col">
-                                                                <span className="text-sm text-gray-800 font-semibold">Medical / Other Allowance</span>
-                                                                <span className="text-[11px] text-gray-500 font-medium">(5% of Basic Salary)</span>
-                                                            </div>
-                                                            <div className="col-span-3">
-                                                                <div className="relative">
-                                                                    <input
-                                                                        type="number"
-                                                                        min="0"
-                                                                        max="100"
-                                                                        step="any"
-                                                                        name="pr_medical_percent"
-                                                                        value={formData.pr_medical_percent ?? 5}
-                                                                        onChange={handleChange}
-                                                                        disabled={inputMode === 'AMOUNT'}
-                                                                        className={`w-full pr-7 px-2 py-1.5 border border-gray-200 rounded text-center text-sm font-semibold transition-all focus:ring-2 focus:ring-indigo-500 ${inputMode === 'AMOUNT' ? 'bg-gray-50 text-gray-400' : 'bg-white text-gray-800 shadow-sm'}`}
-                                                                    />
-                                                                    <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 text-xs font-bold">%</span>
-                                                                </div>
-                                                            </div>
-                                                            <div className="col-span-4 relative">
-                                                                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 text-sm font-bold">₹</span>
-                                                                <input
-                                                                    type="number"
-                                                                    name="pr_medical_percent"
-                                                                    value={Math.round(salaryBreakdown.components.medical ?? salaryBreakdown.components.lta)}
-                                                                    onChange={handleAmountChange}
-                                                                    disabled={inputMode === 'PERCENTAGE'}
-                                                                    className={`w-full pl-7 pr-2 py-1.5 border border-gray-200 rounded text-right text-sm font-semibold transition-all focus:ring-2 focus:ring-indigo-500 ${inputMode === 'PERCENTAGE' ? 'bg-transparent border-transparent text-gray-800' : 'bg-white text-gray-800 shadow-sm'}`}
-                                                                />
-                                                            </div>
-                                                        </div>
-
-                                                        {/* Special Allowance (Auto-calculated) */}
-                                                        <div className="grid grid-cols-12 gap-4 items-center group hover:bg-gray-50 p-2 -mx-2 rounded-lg transition-colors">
-                                                            <div className="col-span-5 flex flex-col">
-                                                                <span className="text-sm text-indigo-900 font-bold flex items-center gap-1.5">
-                                                                    Special Allowance
-                                                                    <span className="text-[10px] px-1.5 py-0.5 bg-indigo-100 text-indigo-700 rounded-full font-bold">Auto</span>
-                                                                </span>
-                                                                <span className="text-[11px] text-indigo-600 font-medium">CTC - (Basic + HRA + Conveyance + Medical)</span>
-                                                            </div>
-                                                            <div className="col-span-3">
-                                                                <div className="relative">
-                                                                    <input
-                                                                        type="text"
-                                                                        readOnly
-                                                                        disabled
-                                                                        value={salaryBreakdown.grossSalaryMonthly > 0 ? (Math.round((salaryBreakdown.components.specialAllowance / salaryBreakdown.grossSalaryMonthly) * 100 * 100) % 100 === 0 ? Math.round((salaryBreakdown.components.specialAllowance / salaryBreakdown.grossSalaryMonthly) * 100) : parseFloat(((salaryBreakdown.components.specialAllowance / salaryBreakdown.grossSalaryMonthly) * 100).toFixed(2))) : 0}
-                                                                        className="w-full pr-7 px-2 py-1.5 border border-dashed border-indigo-200 rounded text-center text-sm font-bold bg-indigo-50/50 text-indigo-700 cursor-not-allowed shadow-2xs"
-                                                                        title="Automatically calculated: Gross CTC minus (Basic + HRA + Conveyance + Medical)"
-                                                                    />
-                                                                    <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 text-xs font-bold">%</span>
-                                                                </div>
-                                                            </div>
-                                                            <div className="col-span-4 relative">
-                                                                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-indigo-500 text-sm font-bold">₹</span>
-                                                                <input
-                                                                    type="number"
-                                                                    readOnly
-                                                                    disabled
-                                                                    value={Math.round(salaryBreakdown.components.specialAllowance)}
-                                                                    className="w-full pl-7 pr-2 py-1.5 border border-dashed border-indigo-200 rounded text-right text-sm font-bold bg-indigo-50/50 text-indigo-700 cursor-not-allowed shadow-2xs"
-                                                                    title="Automatically calculated: Gross CTC minus (Basic + HRA + Conveyance + Medical)"
-                                                                />
-                                                            </div>
-                                                        </div>
-                                                    </div>
-                                                </div>
+                                                <DynamicSalaryComponentsEditor
+                                                    componentsConfig={componentsConfig}
+                                                    companyDefaultConfig={parseCompanySalaryComponentsConfig(
+                                                        companies.find(c => String(c.pr_company_id) === String(selectedCompanyId))?.pr_salary_components_config
+                                                    )}
+                                                    hasSavedStructure={hasSavedStructure}
+                                                    grossMonthly={salaryBreakdown.grossSalaryMonthly}
+                                                    inputMode={inputMode}
+                                                    setInputMode={setInputMode}
+                                                    onConfigChange={(nextCfg) => {
+                                                        userEditedComponentsRef.current = true;
+                                                        setComponentsConfig(nextCfg);
+                                                        setFormData(prev => ({
+                                                            ...prev,
+                                                            pr_basic_percent: nextCfg.components.basic.enabled && nextCfg.components.basic.calcType !== 'FIXED_AMOUNT' ? nextCfg.components.basic.value : 0,
+                                                            pr_da_percent: nextCfg.components.da.enabled && nextCfg.components.da.calcType !== 'FIXED_AMOUNT' ? nextCfg.components.da.value : 0,
+                                                            pr_hra_percent: nextCfg.components.hra.enabled && nextCfg.components.hra.calcType !== 'FIXED_AMOUNT' ? nextCfg.components.hra.value : 0,
+                                                            pr_conveyance_percent: nextCfg.components.conveyance.enabled && nextCfg.components.conveyance.calcType !== 'FIXED_AMOUNT' ? nextCfg.components.conveyance.value : 0,
+                                                            pr_medical_percent: nextCfg.components.medical.enabled && nextCfg.components.medical.calcType !== 'FIXED_AMOUNT' ? nextCfg.components.medical.value : 0,
+                                                            pr_lta_percent: nextCfg.components.lta.enabled && nextCfg.components.lta.calcType !== 'FIXED_AMOUNT' ? nextCfg.components.lta.value : 0,
+                                                            pr_other_allowance_percent: nextCfg.components.otherAllowance.enabled && nextCfg.components.otherAllowance.calcType !== 'FIXED_AMOUNT' ? nextCfg.components.otherAllowance.value : 0,
+                                                        }));
+                                                    }}
+                                                    onApplyCompanyDefaults={() => {
+                                                        const compCfg = parseCompanySalaryComponentsConfig(
+                                                            companies.find(c => String(c.pr_company_id) === String(selectedCompanyId))?.pr_salary_components_config
+                                                        );
+                                                        if (compCfg) {
+                                                            userEditedComponentsRef.current = true;
+                                                            setComponentsConfig(compCfg);
+                                                            setFormData(prev => ({
+                                                                ...prev,
+                                                                pr_basic_percent: compCfg.components.basic.enabled && compCfg.components.basic.calcType !== 'FIXED_AMOUNT' ? compCfg.components.basic.value : 0,
+                                                                pr_da_percent: compCfg.components.da.enabled && compCfg.components.da.calcType !== 'FIXED_AMOUNT' ? compCfg.components.da.value : 0,
+                                                                pr_hra_percent: compCfg.components.hra.enabled && compCfg.components.hra.calcType !== 'FIXED_AMOUNT' ? compCfg.components.hra.value : 0,
+                                                                pr_conveyance_percent: compCfg.components.conveyance.enabled && compCfg.components.conveyance.calcType !== 'FIXED_AMOUNT' ? compCfg.components.conveyance.value : 0,
+                                                                pr_medical_percent: compCfg.components.medical.enabled && compCfg.components.medical.calcType !== 'FIXED_AMOUNT' ? compCfg.components.medical.value : 0,
+                                                                pr_lta_percent: compCfg.components.lta.enabled && compCfg.components.lta.calcType !== 'FIXED_AMOUNT' ? compCfg.components.lta.value : 0,
+                                                                pr_other_allowance_percent: compCfg.components.otherAllowance.enabled && compCfg.components.otherAllowance.calcType !== 'FIXED_AMOUNT' ? compCfg.components.otherAllowance.value : 0,
+                                                            }));
+                                                        }
+                                                    }}
+                                                />
 
                                                 {/* Deduction Calculation Basis (EPF & ESI) */}
                                                 <div className="pt-2 border-t border-gray-100">
@@ -2467,26 +2409,21 @@ export default function SalaryStructurePage() {
                                 <div className="space-y-2">
                                     {hasComponentsDivision ? (
                                         <>
-                                            <div className="flex justify-between">
-                                                <span className="text-sm text-gray-600">Basic Salary</span>
-                                                <span className="text-sm font-medium text-black">{formatFreqCurrency(salaryBreakdown.grossSalaryMonthly * formData.pr_basic_percent / 100)}</span>
-                                            </div>
-                                            <div className="flex justify-between">
-                                                <span className="text-sm text-gray-600">HRA</span>
-                                                <span className="text-sm font-medium text-black">{formatFreqCurrency((salaryBreakdown.grossSalaryMonthly * formData.pr_basic_percent / 100) * formData.pr_hra_percent / 100)}</span>
-                                            </div>
-                                            <div className="flex justify-between">
-                                                <span className="text-sm text-gray-600">Conveyance / Travel Allowance</span>
-                                                <span className="text-sm font-medium text-black">{formatFreqCurrency(Math.min(1600, (salaryBreakdown.grossSalaryMonthly * formData.pr_basic_percent / 100) * (formData.pr_conveyance_percent ?? 5) / 100))}</span>
-                                            </div>
-                                            <div className="flex justify-between">
-                                                <span className="text-sm text-gray-600">Medical / Other Allowance</span>
-                                                <span className="text-sm font-medium text-black">{formatFreqCurrency((salaryBreakdown.grossSalaryMonthly * formData.pr_basic_percent / 100) * (formData.pr_medical_percent ?? 5) / 100)}</span>
-                                            </div>
-                                            <div className="flex justify-between">
-                                                <span className="text-sm text-gray-600">Special Allowance</span>
-                                                <span className="text-sm font-medium text-black">{formatFreqCurrency(salaryBreakdown.components.specialAllowance / (isMonthly ? 1 : 12))}</span>
-                                            </div>
+                                            {SALARY_COMPONENT_DEFINITIONS.filter(
+                                                (def) => componentsConfig.components[def.key]?.enabled
+                                            ).map((def) => {
+                                                const amt = Number(
+                                                    (salaryBreakdown.components as any)[def.key] ?? 0
+                                                );
+                                                return (
+                                                    <div key={def.key} className="flex justify-between">
+                                                        <span className="text-sm text-gray-600">{def.label}</span>
+                                                        <span className="text-sm font-medium text-black">
+                                                            {formatFreqCurrency(amt / (isMonthly ? 1 : 12))}
+                                                        </span>
+                                                    </div>
+                                                );
+                                            })}
                                         </>
                                     ) : (
                                         <div className="flex justify-between text-sm py-1">

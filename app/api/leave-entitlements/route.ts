@@ -129,7 +129,7 @@ export async function PUT(request: Request) {
     if (!authenticated) {
         return NextResponse.json({ message: 'Unauthorized access' }, { status: 401 });
     }
-    const hasPermissionFlag = await checkPermission(user.userId, 'LEAVE_ENTITLEMENT', 'edit');
+    const hasPermissionFlag = await checkPermission(user.userId, 'LEAVE_APPLY', 'edit');
     if (!hasPermissionFlag) {
         return NextResponse.json({ message: 'Permission denied' }, { status: 403 });
     }

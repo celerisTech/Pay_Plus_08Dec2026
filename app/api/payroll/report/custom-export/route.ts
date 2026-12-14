@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getConsolidatedPayrollWithBankDetails } from '@/lib/db-payroll';
-import { CUSTOM_EXPORT_FIELDS, CustomExportColumn, resolveCustomExportValue } from '@/lib/custom-export-fields';
+import { ALL_CUSTOM_EXPORT_FIELDS, CustomExportColumn, isCustomEmptyColumnKey, resolveCustomExportValue } from '@/lib/custom-export-fields';
 import { applyNetPayableRounding } from '@/lib/payroll-calculator';
 import * as XLSX from 'xlsx-js-style';
 import { verifyAuth, checkPermission } from '../../../utils/auth';
@@ -93,7 +93,7 @@ export async function POST(request: NextRequest) {
 
         const selectedCols: CustomExportColumn[] = columns;
         const colCount = selectedCols.length;
-        const fieldMetaMap = new Map(CUSTOM_EXPORT_FIELDS.map(f => [f.key, f]));
+        const fieldMetaMap = new Map(ALL_CUSTOM_EXPORT_FIELDS.map(f => [f.key, f]));
 
         const wsData: any[][] = [];
         const company = data.company || {};
@@ -138,7 +138,7 @@ export async function POST(request: NextRequest) {
 
         // Table Header Row
         const headerRowIdx = wsData.length;
-        wsData.push(selectedCols.map(c => c.label || c.key));
+        wsData.push(selectedCols.map(c => (isCustomEmptyColumnKey(c.key) ? (c.label ?? '') : (c.label || c.key))));
 
         // Data Rows & PF/ESI Accumulators
         const numericTotals = new Array(colCount).fill(0);
@@ -186,7 +186,7 @@ export async function POST(request: NextRequest) {
         const totalRow = selectedCols.map((col, idx) => {
             const meta = fieldMetaMap.get(col.key);
             if (meta?.isNumeric) {
-                return Math.round(numericTotals[idx]);
+                return Math.round((numericTotals[idx] + Number.EPSILON) * 100) / 100;
             }
             if (idx === 0) {
                 return `TOTAL (${data.employees.length})`;
@@ -408,7 +408,7 @@ export async function POST(request: NextRequest) {
 
         // Auto-size columns
         ws['!cols'] = selectedCols.map((col, idx) => {
-            let maxLen = (col.label || col.key).length;
+            let maxLen = (isCustomEmptyColumnKey(col.key) ? (col.label ?? '') : (col.label || col.key)).length;
             for (let r = headerRowIdx + 1; r <= totalRowIdx; r++) {
                 const cellVal = wsData[r]?.[idx];
                 const len = cellVal !== undefined && cellVal !== null ? String(cellVal).length : 0;

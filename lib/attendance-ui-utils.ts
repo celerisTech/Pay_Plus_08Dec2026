@@ -135,6 +135,8 @@ export interface AttendanceRowData extends Record<string, unknown> {
   inTime?: string | null;
   outTime?: string | null;
   punchRecords?: string | null;
+  punchSource?: string | null;
+  punchSources?: string[];
   workHours?: number | string | null;
   otHours?: number | string | null;
   status?: string | null;
@@ -343,7 +345,9 @@ export function formatPunchWithDirection(timeStr: string, tag?: string): string 
     .replace(/\([IiOo]\)/g, '')
     .replace(/\(IN\)/gi, '')
     .replace(/\(OUT\)/gi, '')
+    .replace(/✓/g, '')
     .trim();
+  const hasFaceTick = String(timeStr).includes('✓');
   const parts = clean.split(':');
   if (parts.length >= 2) {
     const h = parseInt(parts[0], 10);
@@ -354,7 +358,8 @@ export function formatPunchWithDirection(timeStr: string, tag?: string): string 
       const hh = String(h12).padStart(2, '0');
       const mm = String(m).padStart(2, '0');
       const time12 = `${hh}:${mm} ${ampm}`;
-      return tag ? `${time12} — ${tag}` : time12;
+      const base = tag ? `${time12} — ${tag}` : time12;
+      return hasFaceTick && !base.includes('✓') ? `${base} ✓` : base;
     }
   }
   return tag ? `${clean} — ${tag}` : clean;
@@ -438,6 +443,7 @@ export function resolveShiftTimes(
       : null;
 
   if (options.mergeFallbacks) {
+    let addedFallback = false;
     if (cleanInFallback) {
       const cinClean = cleanInFallback
         .replace(/\([IiOo]\)/g, '')
@@ -449,7 +455,8 @@ export function resolveShiftTimes(
         (p) => p.time.startsWith(cinClean.slice(0, 5)) || cinClean.startsWith(p.time.slice(0, 5))
       );
       if (!exists && cinM !== null) {
-        rawPunches.push({ time: cinClean, tag: 'IN', mins: cinM });
+        rawPunches.unshift({ time: cinClean, tag: 'IN', mins: cinM });
+        addedFallback = true;
       }
     }
 
@@ -465,10 +472,18 @@ export function resolveShiftTimes(
       );
       if (!exists && coutM !== null) {
         rawPunches.push({ time: coutClean, tag: 'OUT', mins: coutM });
+        addedFallback = true;
       }
     }
 
-    rawPunches.sort((a, b) => (a.mins ?? 0) - (b.mins ?? 0));
+    const hasOvernightOrder = rawPunches.some((p, idx) => {
+      if (idx === 0 || p.mins === null) return false;
+      const prev = rawPunches[idx - 1].mins;
+      return prev !== null && p.mins < prev - 1;
+    });
+    if (addedFallback && !isNight && !hasOvernightOrder) {
+      rawPunches.sort((a, b) => (a.mins ?? 0) - (b.mins ?? 0));
+    }
   }
 
   if (rawPunches.length === 0) {
@@ -646,9 +661,11 @@ export function parsePunchRecords(
                 else if (dir.includes('OT_IN')) tag = 'OT_IN';
                 else if (dir.includes('OT_OUT')) tag = 'OT_OUT';
                 const explicitDate = rec.date || rec.punch_date;
+                const isFaceSource = String(rec.source || '').toUpperCase().trim() === 'FACE';
+                const displayTag = isFaceSource ? (tag ? `${tag} ✓` : '✓') : tag;
                 return {
                   time: t,
-                  tag,
+                  tag: displayTag,
                   explicitDate: explicitDate ? String(explicitDate) : undefined,
                 };
               }
@@ -692,7 +709,7 @@ export function parsePunchRecords(
           : null;
       if (cleanOut) {
         const outItem = times.find(
-          (t) => t.time.startsWith(cleanOut) || cleanOut.startsWith(t.time.slice(0, 5))
+          (t) => !t.tag && (t.time.startsWith(cleanOut) || cleanOut.startsWith(t.time.slice(0, 5)))
         );
         if (outItem) {
           outItem.tag = 'OUT';
@@ -784,7 +801,7 @@ export function parsePunchRecords(
     }
 
     const formatted = formatPunchWithDirection(item.time, tag);
-    const punchObj: ParsedPunch = { time: item.time, tag, formatted };
+    const punchObj: ParsedPunch = { time: item.time, tag, formatted, date: dateKey, dayOffset: currentDayOffset };
     if (!groupsMap.has(dateKey)) groupsMap.set(dateKey, []);
     groupsMap.get(dateKey)!.push(punchObj);
     return punchObj;
@@ -917,11 +934,24 @@ export function isNightShiftRecord(
         checkOut?: string | null;
         remarks?: string | null;
         attendanceDetail?: string | null;
+        pr_is_night_shift?: boolean | number | null;
+        shiftStart?: string | null;
+        shiftEnd?: string | null;
       }
     | null
     | undefined
 ): boolean {
   if (!row) return false;
+  if (Boolean(row.pr_is_night_shift)) return true;
+  const parseMin = (t: string) => {
+    const parts = t.split(':').map(Number);
+    return parts.length >= 2 && !Number.isNaN(parts[0]) && !Number.isNaN(parts[1]) ? parts[0] * 60 + parts[1] : null;
+  };
+  if (row.shiftStart && row.shiftEnd) {
+    const sM = parseMin(String(row.shiftStart).trim());
+    const eM = parseMin(String(row.shiftEnd).trim());
+    if (sM !== null && eM !== null && eM < sM) return true;
+  }
   const detail = (row.remarks || row.attendanceDetail || '').toLowerCase();
   if (detail.includes('night') || detail.includes('+1 day')) return true;
   const inT = row.inTime || row.checkIn;
@@ -929,11 +959,9 @@ export function isNightShiftRecord(
   if (!inT || !outT || inT === '-' || outT === '-' || inT === '00:00:00' || outT === '00:00:00') return false;
   const cleanIn = inT.replace(/\([IiOo]\)/g, '').replace(/\(IN\)/gi, '').replace(/\(OUT\)/gi, '').trim();
   const cleanOut = outT.replace(/\([IiOo]\)/g, '').replace(/\(IN\)/gi, '').replace(/\(OUT\)/gi, '').trim();
-  const parseMin = (t: string) => {
-    const parts = t.split(':').map(Number);
-    return parts.length >= 2 ? parts[0] * 60 + parts[1] : 0;
-  };
-  return parseMin(cleanOut) < parseMin(cleanIn);
+  const inM = parseMin(cleanIn);
+  const outM = parseMin(cleanOut);
+  return inM !== null && outM !== null && outM < inM;
 }
 
 export function calculateEffectiveWorkHours(
@@ -1084,7 +1112,7 @@ export function computeRowOtHours(
     row.punchRecords,
     row.checkIn,
     row.checkOut,
-    Boolean(row.pr_is_night_shift),
+    isNightShiftRecord(row),
     { mergeFallbacks: true }
   );
   return computeAttendanceRowOtHours({
@@ -1176,7 +1204,7 @@ export function getRecordEffectiveStatus(
 
   if (hasIn && hasOut) {
     const detailStr = String(r.attendanceDetail || '');
-    if (hasAttendancePenaltyDemotion(r)) return rawStatus;
+    if (hasAttendancePenaltyDemotion(r) || rawStatus === 'HALF_DAY') return rawStatus;
 
     const fullTarget = parseFloat(String(r.pr_full_day_hours ?? '')) || 0;
     if (fullTarget <= 0) return rawStatus || 'ABSENT';

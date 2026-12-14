@@ -1,8 +1,16 @@
 import 'server-only';
+import fs from 'fs';
+import path from 'path';
 import { createHash } from 'crypto';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import pool, { type DBConnection } from '@/lib/db';
+import {
+  resolveSdkDirectory,
+  ZKEMKEEPER_CLSID,
+  ZKEMKEEPER_MANIFEST_FILE,
+  ZKEMKEEPER_REQUIRED_DLLS,
+} from '@/lib/zkemkeeper-bridge/sdk-paths';
 
 const execFileAsync = promisify(execFile);
 
@@ -30,17 +38,27 @@ export interface DeviceMethodOrderResult {
   commKeyChanged: boolean;
 }
 
+export interface ZkemkeeperSdkReadiness {
+  available: boolean;
+  preferredInitMethod: 'regfree-com' | 'registered-com' | 'none';
+  sdkDir: string;
+  regFreeAvailable: boolean;
+  regFreeError: string | null;
+  registeredAvailable: boolean;
+  registeredError: string | null;
+  checkedAt: number;
+}
+
 declare global {
   var __biometricMethodCache: Map<string, BiometricMethodCacheEntry> | undefined;
   var __biometricCacheTableReady: boolean | undefined;
-  var __zkemkeeperSdkAvailability: { available: boolean; checkedAt: number } | undefined;
+  var __zkemkeeperRegisteredComCache: { available: boolean; error: string | null; checkedAt: number } | undefined;
 }
 
 const VALID_METHODS = new Set<BiometricMethod>(BASELINE_METHOD_ORDER);
 const VALID_TRANSPORTS = new Set<BiometricTransport>(['tcp', 'udp', 'sdk']);
 const VALID_STATUSES = new Set<BiometricCacheStatus>(['SUCCESS', 'FAILED', 'TIMEOUT', 'AUTH_FAILED']);
 
-const SDK_CLSID = '{00853A19-BD51-419B-9269-2DABE57EB61F}';
 const SDK_FALSE_TTL_MS = 60_000;
 const SDK_TRUE_TTL_MS = 300_000;
 
@@ -107,25 +125,49 @@ function buildOrderedMethods(preferred: BiometricMethod | null): BiometricMethod
   return [preferred, ...BASELINE_METHOD_ORDER.filter((m) => m !== preferred)];
 }
 
-/**
- * Checks if zkemkeeper.dll COM object is registered on Windows, caching negative
- * lookups for 60s so newly registered DLLs are picked up without server restart.
- */
-export async function isZkemkeeperSdkAvailable(): Promise<boolean> {
-  if (process.platform !== 'win32') return false;
+function checkRegFreeSdkFiles(): { ready: boolean; sdkDir: string; error: string | null } {
+  const sdkDir = resolveSdkDirectory();
+  if (!fs.existsSync(sdkDir)) {
+    return {
+      ready: false,
+      sdkDir,
+      error: `SDK directory not found at '${sdkDir}'`,
+    };
+  }
 
-  const cached = globalThis.__zkemkeeperSdkAvailability;
-  const now = Date.now();
+  const manifestPath = path.join(sdkDir, ZKEMKEEPER_MANIFEST_FILE);
+  if (!fs.existsSync(manifestPath)) {
+    return {
+      ready: false,
+      sdkDir,
+      error: `SxS manifest '${ZKEMKEEPER_MANIFEST_FILE}' not found in '${sdkDir}'`,
+    };
+  }
+
+  const missingDlls = ZKEMKEEPER_REQUIRED_DLLS.filter((dll) => !fs.existsSync(path.join(sdkDir, dll)));
+  if (missingDlls.length > 0) {
+    return {
+      ready: false,
+      sdkDir,
+      error: `Missing required SDK file(s) in '${sdkDir}': ${missingDlls.join(', ')}`,
+    };
+  }
+
+  return { ready: true, sdkDir, error: null };
+}
+
+async function checkRegisteredComFallback(now: number): Promise<{ available: boolean; error: string | null }> {
+  const cached = globalThis.__zkemkeeperRegisteredComCache;
   if (cached) {
     const ttl = cached.available ? SDK_TRUE_TTL_MS : SDK_FALSE_TTL_MS;
     if (now - cached.checkedAt < ttl) {
-      return cached.available;
+      return { available: cached.available, error: cached.error };
     }
   }
 
   const queries: string[][] = [
-    ['query', `HKCR\\CLSID\\${SDK_CLSID}\\InprocServer32`, '/reg:32'],
-    ['query', `HKCR\\WOW6432Node\\CLSID\\${SDK_CLSID}\\InprocServer32`],
+    ['query', `HKCR\\CLSID\\${ZKEMKEEPER_CLSID}\\InprocServer32`, '/reg:32'],
+    ['query', `HKCR\\WOW6432Node\\CLSID\\${ZKEMKEEPER_CLSID}\\InprocServer32`],
   ];
 
   let found = false;
@@ -133,11 +175,14 @@ export async function isZkemkeeperSdkAvailable(): Promise<boolean> {
 
   for (const args of queries) {
     try {
-      await execFileAsync('reg', args, { windowsHide: true, timeout: 2000 });
-      found = true;
-      break;
+      const { stdout } = await execFileAsync('reg', args, { windowsHide: true, timeout: 2000 });
+      const match = stdout.match(/\(Default\)\s+REG_\w+\s+(.+)/i);
+      const regPath = match?.[1]?.trim().replace(/^"|"$/g, '');
+      if (!regPath || fs.existsSync(regPath)) {
+        found = true;
+        break;
+      }
     } catch (err: unknown) {
-      // reg.exe exits with code 1 when key is absent; ENOENT means reg tool unavailable
       if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
         hadSystemError = true;
         break;
@@ -146,11 +191,83 @@ export async function isZkemkeeperSdkAvailable(): Promise<boolean> {
   }
 
   if (hadSystemError) {
-    return true;
+    return { available: true, error: null };
   }
 
-  globalThis.__zkemkeeperSdkAvailability = { available: found, checkedAt: now };
-  return found;
+  const error = found
+    ? null
+    : `COM CLSID ${ZKEMKEEPER_CLSID} (zkemkeeper.ZKEM.1) is not registered in Windows Registry`;
+  globalThis.__zkemkeeperRegisteredComCache = { available: found, error, checkedAt: now };
+  return { available: found, error };
+}
+
+/**
+ * Evaluates zkemkeeper SDK readiness:
+ * 1. Primary: Registration-Free COM (SxS manifest + SDK DLLs in app-relative sdk/).
+ * 2. Fallback: Registered Windows COM object in Registry (cached 60s/300s).
+ */
+export async function getZkemkeeperSdkReadiness(): Promise<ZkemkeeperSdkReadiness> {
+  const now = Date.now();
+  if (process.platform !== 'win32') {
+    return {
+      available: false,
+      preferredInitMethod: 'none',
+      sdkDir: '',
+      regFreeAvailable: false,
+      regFreeError: 'Registration-Free COM is only supported on Windows',
+      registeredAvailable: false,
+      registeredError: 'Windows COM is only supported on Windows',
+      checkedAt: now,
+    };
+  }
+
+  const regFree = checkRegFreeSdkFiles();
+  if (regFree.ready) {
+    return {
+      available: true,
+      preferredInitMethod: 'regfree-com',
+      sdkDir: regFree.sdkDir,
+      regFreeAvailable: true,
+      regFreeError: null,
+      registeredAvailable: false,
+      registeredError: null,
+      checkedAt: now,
+    };
+  }
+
+  const registered = await checkRegisteredComFallback(now);
+  return {
+    available: registered.available,
+    preferredInitMethod: registered.available ? 'registered-com' : 'none',
+    sdkDir: regFree.sdkDir,
+    regFreeAvailable: false,
+    regFreeError: regFree.error,
+    registeredAvailable: registered.available,
+    registeredError: registered.error,
+    checkedAt: now,
+  };
+}
+
+export function formatSdkUnavailableMessage(readiness: ZkemkeeperSdkReadiness): string {
+  const parts: string[] = [];
+  if (readiness.regFreeError) {
+    parts.push(`[Registration-Free COM]: ${readiness.regFreeError}`);
+  }
+  if (readiness.registeredError) {
+    parts.push(`[Registered COM Fallback]: ${readiness.registeredError}`);
+  }
+  return parts.length > 0
+    ? `zkemkeeper SDK initialization unavailable. ${parts.join(' | ')}`
+    : 'zkemkeeper SDK initialization unavailable.';
+}
+
+/**
+ * Checks whether zkemkeeper SDK can be initialized via Registration-Free COM
+ * (primary) or Registered COM (fallback).
+ */
+export async function isZkemkeeperSdkAvailable(): Promise<boolean> {
+  const readiness = await getZkemkeeperSdkReadiness();
+  return readiness.available;
 }
 
 /**

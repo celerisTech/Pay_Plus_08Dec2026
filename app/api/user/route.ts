@@ -38,9 +38,10 @@ export async function POST(request: NextRequest) {
             ? rawDeviceAccess.join(',') 
             : (rawDeviceAccess !== undefined && rawDeviceAccess !== null ? String(rawDeviceAccess) : 'MOBILE,DESKTOP');
 
+        const cleanEmail = toNullableString(email);
+
         const missing = collectMissingFields([
             ['Name', name],
-            ['Email', email],
             ['Phone', phone],
             ['Role', role],
         ]);
@@ -77,11 +78,11 @@ export async function POST(request: NextRequest) {
             const [matchedEmps] = await connection.query<RowDataPacket[]>(
                 `SELECT pr_employee_id, id, pr_company_id FROM pr_employee_master 
                  WHERE (RIGHT(REPLACE(REPLACE(REPLACE(COALESCE(pr_phone, ''), '+91', ''), ' ', ''), '-', ''), 10) = ? AND ? != '')
-                    OR (pr_email IS NOT NULL AND pr_email != '' AND LOWER(pr_email) = LOWER(?))
+                    OR (? IS NOT NULL AND pr_email IS NOT NULL AND pr_email != '' AND LOWER(pr_email) = LOWER(?))
                     OR (LOWER(TRIM(pr_first_name)) = LOWER(?) AND (LOWER(TRIM(COALESCE(pr_last_name, ''))) = LOWER(?) OR ? = ' ' OR ? = ''))
                  ORDER BY pr_employee_id ASC
                  LIMIT 1`,
-                [phone10, phone10, email, firstName, lastName, lastName, lastName]
+                [phone10, phone10, cleanEmail, cleanEmail, firstName, lastName, lastName, lastName]
             );
             if (matchedEmps.length > 0) {
                 targetEmployeeId = matchedEmps[0].pr_employee_id || matchedEmps[0].id;
@@ -147,10 +148,10 @@ export async function POST(request: NextRequest) {
             // Update the existing employee record
             await connection.query(
                 `UPDATE pr_employee_master 
-                 SET pr_first_name = ?, pr_last_name = ?, pr_email = ?, pr_phone = ?,
+                 SET pr_first_name = ?, pr_last_name = ?, pr_email = COALESCE(?, pr_email), pr_phone = ?,
                      pr_department_id = COALESCE(?, pr_department_id)
                  WHERE pr_employee_id = ? OR id = ?`,
-                [firstName, lastName, email.trim(), toNullableString(phone), toNullableInt(deptId), targetEmployeeId, targetEmployeeId]
+                [firstName, lastName, cleanEmail, toNullableString(phone), toNullableInt(deptId), targetEmployeeId, targetEmployeeId]
             );
             const [newEmpRows] = await connection.query<RowDataPacket[]>(
                 'SELECT * FROM pr_employee_master WHERE pr_employee_id = ? OR id = ? LIMIT 1',
@@ -174,7 +175,7 @@ export async function POST(request: NextRequest) {
             `;
             const employeeValues = [
                 targetEmployeeId, targetEmployeeId, companyId, employeeCode, firstName, lastName,
-                email.trim(), toNullableString(phone),
+                cleanEmail, toNullableString(phone),
                 toNullableString(body.employeeType),
                 toNullableString(body.employmentStatus),
                 1,
@@ -210,27 +211,32 @@ export async function POST(request: NextRequest) {
             isSetupNeeded = 0;
         }
 
-        const username = name.toLowerCase().replace(/\s+/g, '');
+        let username = name.toLowerCase().replace(/\s+/g, '') || `user${targetEmployeeId || Date.now()}`;
 
         // 4. Check if user account already exists in pr_users
-        const [existingUsers] = await connection.query<RowDataPacket[]>(
-            `SELECT pr_user_id, pr_username, pr_password_hash FROM pr_users 
-             WHERE pr_employee_id = ? OR LOWER(pr_username) = LOWER(?) OR (pr_email IS NOT NULL AND LOWER(pr_email) = LOWER(?)) LIMIT 1`,
-            [targetEmployeeId, username, email]
-        );
+        const [existingUsers] = targetEmployeeId
+            ? await connection.query<RowDataPacket[]>(
+                `SELECT pr_user_id, pr_username, pr_password_hash FROM pr_users WHERE pr_employee_id = ? LIMIT 1`,
+                [targetEmployeeId]
+            )
+            : await connection.query<RowDataPacket[]>(
+                `SELECT pr_user_id, pr_username, pr_password_hash FROM pr_users 
+                 WHERE LOWER(pr_username) = LOWER(?) OR (? IS NOT NULL AND pr_email IS NOT NULL AND LOWER(pr_email) = LOWER(?)) LIMIT 1`,
+                [username, cleanEmail, cleanEmail]
+            );
 
         // Check if email already belongs to another user
-        if (email && email.trim()) {
+        if (cleanEmail) {
             const matchedUserId = existingUsers.length > 0 ? existingUsers[0].pr_user_id : 0;
             const [dupEmail] = await connection.query<RowDataPacket[]>(
                 'SELECT pr_user_id, pr_username FROM pr_users WHERE LOWER(pr_email) = LOWER(?) AND pr_user_id != ? LIMIT 1',
-                [email.trim(), matchedUserId]
+                [cleanEmail, matchedUserId]
             );
             if (dupEmail.length > 0) {
                 await connection.rollback();
                 return NextResponse.json({
                     success: false,
-                    message: `Email '${email.trim()}' is already registered with user account '${dupEmail[0].pr_username}'.`
+                    message: `Email '${cleanEmail}' is already registered with user account '${dupEmail[0].pr_username}'.`
                 }, { status: 400 });
             }
         }
@@ -239,14 +245,15 @@ export async function POST(request: NextRequest) {
 
         if (existingUsers.length > 0) {
             finalUserId = existingUsers[0].pr_user_id;
-            let pwdUpdate = '';
+            username = existingUsers[0].pr_username || username;
+            const pwdUpdate = hashedPassword ? ', pr_password_hash = ?' : '';
             await connection.query(
                 `UPDATE pr_users 
-                 SET pr_email = ?, pr_phone = ?, pr_role = ?, pr_employee_id = ?,
+                 SET pr_email = COALESCE(?, pr_email), pr_phone = ?, pr_role = ?, pr_employee_id = ?,
                      pr_department_id = COALESCE(?, pr_department_id), pr_is_active = ?, pr_account_status = ?
                      ${pwdUpdate}
                  WHERE pr_user_id = ?`,
-                [email.trim(), toNullableString(phone), formattedRole, targetEmployeeId, toNullableInt(deptId), targetIsActive, targetAccountStatus, ...(hashedPassword ? [hashedPassword] : []), finalUserId]
+                [cleanEmail, toNullableString(phone), formattedRole, targetEmployeeId, toNullableInt(deptId), targetIsActive, targetAccountStatus, ...(hashedPassword ? [hashedPassword] : []), finalUserId]
             );
             try {
                 await connection.query(`UPDATE pr_users SET pr_device_access = ? WHERE pr_user_id = ?`, [effectiveDeviceAccess, finalUserId]);
@@ -259,6 +266,21 @@ export async function POST(request: NextRequest) {
                     message: 'Password is required to create a new user account.'
                 }, { status: 400 });
             }
+            const [dupUsername] = await connection.query<RowDataPacket[]>(
+                'SELECT pr_user_id FROM pr_users WHERE LOWER(pr_username) = LOWER(?) LIMIT 1',
+                [username]
+            );
+            if (dupUsername.length > 0) {
+                const suffix = targetEmployeeId || Date.now().toString().slice(-4);
+                username = `${username}${suffix}`;
+                const [dupUsername2] = await connection.query<RowDataPacket[]>(
+                    'SELECT pr_user_id FROM pr_users WHERE LOWER(pr_username) = LOWER(?) LIMIT 1',
+                    [username]
+                );
+                if (dupUsername2.length > 0) {
+                    username = `${username}_${Date.now().toString().slice(-3)}`;
+                }
+            }
             const userQuery = `
                 INSERT INTO pr_users (
                     pr_company_id, pr_username, pr_password_hash, pr_email, pr_phone,
@@ -266,7 +288,7 @@ export async function POST(request: NextRequest) {
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `;
             const [userResult] = await connection.query<ResultSetHeader>(userQuery, [
-                companyId, username, hashedPassword, email.trim(), toNullableString(phone), targetEmployeeId, toNullableInt(deptId), formattedRole, targetIsActive, targetAccountStatus, isSetupNeeded, effectiveDeviceAccess
+                companyId, username, hashedPassword, cleanEmail, toNullableString(phone), targetEmployeeId, toNullableInt(deptId), formattedRole, targetIsActive, targetAccountStatus, isSetupNeeded, effectiveDeviceAccess
             ]);
             finalUserId = userResult.insertId;
         }
@@ -511,7 +533,7 @@ export async function GET(request: NextRequest) {
             SELECT 
                 u.pr_user_id,
                 u.pr_user_id AS user_id,
-                COALESCE(u.pr_employee_id, u.pr_user_id) as pr_employee_id, 
+                COALESCE(e.pr_employee_id, u.pr_employee_id, u.pr_user_id) as pr_employee_id, 
                 e.id AS internal_id,
                 e.id,
                 e.pr_employee_code,

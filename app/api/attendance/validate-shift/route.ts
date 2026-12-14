@@ -13,6 +13,8 @@ import {
     countPreviousEarlyExitOccurrences,
     countMonthlyPermissionUsage,
     countMonthlyTotalPermissionUsage,
+    getPermissionDurationHours,
+    getShiftDurationHours,
     timeToMinutes,
     formatHoursToHM
 } from '@/lib/shift-attendance';
@@ -253,12 +255,9 @@ export async function POST(req: Request) {
                 }
 
                 const permission = await getApprovedPermission(record.pr_employee_id, dateStr);
-                let permissionHours = 0;
-                if (permission) {
-                    const t1 = timeToMinutes(permission.pr_from_time);
-                    const t2 = timeToMinutes(permission.pr_to_time);
-                    permissionHours = Math.max(0, (t2 - t1) / 60);
-                }
+                const permissionHours = permission
+                    ? getPermissionDurationHours(permission.pr_from_time, permission.pr_to_time)
+                    : 0;
 
                 const full = Number(record.pr_full_day_hours) || 0;
                 const effectiveWorkHours = workHours + permissionHours;
@@ -313,7 +312,7 @@ export async function POST(req: Request) {
                 }
 
                 if (notes.includes('[Late Waived]') || notes.includes('[Early Exit Waived]')) {
-                    const shiftDuration = ((timeToMinutes(shift.pr_end_time) - timeToMinutes(shift.pr_start_time)) / 60);
+                    const shiftDuration = getShiftDurationHours(shift);
                     const target = shiftDuration > 0 ? shiftDuration : full;
 
                     if (effectiveWorkHours >= target) status = 'PRESENT';
@@ -364,7 +363,8 @@ export async function POST(req: Request) {
                         pr_is_late = ?, pr_is_early_exit = ?,
                         pr_late_occurrence_count = ?, pr_early_exit_occurrence_count = ?,
                         pr_penalty_days = 0, pr_penalty_reason = NULL,
-                        pr_pre_penalty_status = NULL, pr_pre_penalty_ot_hours = NULL
+                        pr_pre_penalty_status = NULL, pr_pre_penalty_ot_hours = NULL,
+                        pr_updated_at = NOW(), pr_updated_by = 'VALIDATE_SHIFT'
                      WHERE pr_attendance_id = ?`,
                     [checkInTime, checkOutTime, status, workHours, finalOT, detail, isLate ? 1 : 0, isEarlyExit ? 1 : 0, lateOccurrenceCount, earlyExitOccurrenceCount, record.pr_attendance_id]
                 );
@@ -380,12 +380,9 @@ export async function POST(req: Request) {
 
                 const actualWork = await calculateActualWorkFromBiometricLogs(biometricId, dateStr, cId, null, includePreShiftOt);
                 const permission = await getApprovedPermission(record.pr_employee_id, dateStr);
-                let permissionHours = 0;
-                if (permission) {
-                    const t1 = timeToMinutes(permission.pr_from_time);
-                    const t2 = timeToMinutes(permission.pr_to_time);
-                    permissionHours = Math.max(0, (t2 - t1) / 60);
-                }
+                const permissionHours = permission
+                    ? getPermissionDurationHours(permission.pr_from_time, permission.pr_to_time)
+                    : 0;
 
                 // 1. Calculate status and harmonize missing checkout
                 checkInTime = null;
@@ -497,8 +494,8 @@ export async function POST(req: Request) {
 
                 // 2. Penalty rules for No-Shift (duration-based, no rule grace)
                 let isLate = false;
-                if ((status === 'PRESENT' || status === 'HALF_DAY') && hasCheckOut) {
-                    if (workHours < fullHours) {
+                if (pRule && pRule.pr_is_active && (status === 'PRESENT' || status === 'HALF_DAY') && hasCheckOut) {
+                    if ((workHours + permissionHours) < fullHours) {
                         isLate = true;
                     }
                 }
@@ -517,7 +514,8 @@ export async function POST(req: Request) {
                         pr_attendance_detail = ?, pr_is_late = ?, pr_is_early_exit = 0,
                         pr_late_occurrence_count = ?,
                         pr_penalty_days = 0, pr_penalty_reason = NULL,
-                        pr_pre_penalty_status = NULL, pr_pre_penalty_ot_hours = NULL
+                        pr_pre_penalty_status = NULL, pr_pre_penalty_ot_hours = NULL,
+                        pr_updated_at = NOW(), pr_updated_by = 'VALIDATE_SHIFT'
                      WHERE pr_attendance_id = ?`,
                     [workHours, ot, status, `No shift assigned. Mode: Duration-based${notes}`, isLate ? 1 : 0, lateOccurrenceCount, record.pr_attendance_id]
                 );
@@ -535,6 +533,25 @@ export async function POST(req: Request) {
         }
 
         await conn.commit();
+
+        if (updatedCount > 0) {
+            try {
+                const { syncFaceAttendance } = await import('@/lib/face-attendance-sync');
+                const recalcDates = Array.from(recalcByCompany.values())
+                    .flat()
+                    .map((e) => e.date)
+                    .sort();
+                await syncFaceAttendance({
+                    companyId: companyId ? Number(companyId) : undefined,
+                    fromDate: fromDate || attendanceDate || recalcDates[0],
+                    toDate: toDate || attendanceDate || recalcDates[recalcDates.length - 1],
+                    forceReconcile: true,
+                });
+            } catch (faceErr: any) {
+                console.warn('[Validate Shift] Face attendance re-merge warning:', faceErr?.message);
+            }
+        }
+
         const res = NextResponse.json({
             success: true,
             message: `Validated ${updatedCount} records. ${onLeaveCount} records synced with approved leaves.`,

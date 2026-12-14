@@ -111,8 +111,67 @@ export function getHalfDaySession(
 
   // Midday reference boundary: default is 13:30 (1:30 PM = 810 mins)
   let midDayM = 810;
-  const sStartM = parseTimeToMinutes(shiftStart);
-  const sEndM = parseTimeToMinutes(shiftEnd);
+  let resolvedShiftStart = shiftStart;
+  let resolvedShiftEnd = shiftEnd;
+  if ((!resolvedShiftStart || !resolvedShiftEnd) && detail) {
+    const shiftMatch = detail.match(/Shift\s+(\d{1,2}:\d{2}(?:\s*[APap][Mm])?)\s*-\s*(\d{1,2}:\d{2}(?:\s*[APap][Mm])?)/i);
+    if (shiftMatch) {
+      resolvedShiftStart = resolvedShiftStart || shiftMatch[1];
+      resolvedShiftEnd = resolvedShiftEnd || shiftMatch[2];
+    }
+  }
+  const sStartM = parseTimeToMinutes(resolvedShiftStart);
+  const sEndM = parseTimeToMinutes(resolvedShiftEnd);
+  const isNightShift =
+    (sStartM !== null && sEndM !== null && sEndM < sStartM) ||
+    det.includes('night') ||
+    det.includes('+1 day');
+
+  if (isNightShift) {
+    // Map punches onto the cross-midnight shift timeline so evening start isn't treated as Second Half
+    const nightStartM = sStartM ?? 1320;
+    const nightEndM = sEndM ?? 360;
+    const shiftEndAbs = nightEndM < nightStartM ? nightEndM + 1440 : (nightEndM === nightStartM ? nightStartM + 1440 : nightEndM);
+    const cutoffM = nightEndM < nightStartM ? Math.floor((nightStartM + nightEndM) / 2) : 720;
+    const nightMidAbs = (sStartM !== null && sEndM !== null)
+      ? Math.round((nightStartM + shiftEndAbs) / 2)
+      : 1440; // Midnight fallback when only text mentions night shift
+    const toNightAbs = (m: number) => (m < cutoffM ? m + 1440 : m);
+
+    const inAbs = inM !== null ? toNightAbs(inM) : null;
+    let outAbs = outM !== null ? toNightAbs(outM) : null;
+    if (inAbs !== null && outAbs !== null && outAbs < inAbs) {
+      outAbs += 1440;
+    }
+
+    if (inAbs !== null && outAbs !== null) {
+      let effIn = inAbs;
+      let effOut = outAbs;
+      if (sStartM !== null && sEndM !== null && shiftEndAbs > nightStartM) {
+        const clampedIn = Math.max(inAbs, nightStartM);
+        const clampedOut = Math.min(outAbs, shiftEndAbs);
+        if (clampedOut > clampedIn) {
+          effIn = clampedIn;
+          effOut = clampedOut;
+        }
+      }
+      const workBeforeMid = Math.max(0, Math.min(effOut, nightMidAbs) - effIn);
+      const workAfterMid = Math.max(0, effOut - Math.max(effIn, nightMidAbs));
+      if (workBeforeMid > workAfterMid) return 'FIRST_HALF';
+      if (workAfterMid > workBeforeMid) return 'SECOND_HALF';
+      const workMid = Math.round((effIn + effOut) / 2);
+      return workMid < nightMidAbs ? 'FIRST_HALF' : 'SECOND_HALF';
+    }
+
+    if (inAbs !== null) {
+      return inAbs < nightMidAbs ? 'FIRST_HALF' : 'SECOND_HALF';
+    }
+    if (outAbs !== null) {
+      return outAbs <= nightMidAbs ? 'FIRST_HALF' : 'SECOND_HALF';
+    }
+    return null;
+  }
+
   if (sStartM !== null && sEndM !== null && sEndM > sStartM) {
     midDayM = Math.round((sStartM + sEndM) / 2);
   }
@@ -129,16 +188,27 @@ export function getHalfDaySession(
       return 'FIRST_HALF';
     }
 
-    // If span covers middle of the day, compare duration before vs after midDay:
-    const workBeforeMid = Math.max(0, Math.min(outM, midDayM) - inM);
-    const workAfterMid = Math.max(0, outM - Math.max(inM, midDayM));
+    // If span covers middle of the day, compare duration before vs after midDay
+    // (clamped to the shift window when known so pre-shift/post-shift extra minutes don't skew the half):
+    let effInM = inM;
+    let effOutM = outM;
+    if (sStartM !== null && sEndM !== null && sEndM > sStartM) {
+      const clampedIn = Math.max(inM, sStartM);
+      const clampedOut = Math.min(outM, sEndM);
+      if (clampedOut > clampedIn) {
+        effInM = clampedIn;
+        effOutM = clampedOut;
+      }
+    }
+    const workBeforeMid = Math.max(0, Math.min(effOutM, midDayM) - effInM);
+    const workAfterMid = Math.max(0, effOutM - Math.max(effInM, midDayM));
 
     if (workBeforeMid > workAfterMid) {
       return 'FIRST_HALF';
     } else if (workAfterMid > workBeforeMid) {
       return 'SECOND_HALF';
     } else {
-      const workMidM = Math.round((inM + outM) / 2);
+      const workMidM = Math.round((effInM + effOutM) / 2);
       return workMidM < midDayM ? 'FIRST_HALF' : 'SECOND_HALF';
     }
   }

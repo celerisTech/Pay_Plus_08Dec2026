@@ -152,9 +152,10 @@ export async function PUT(request: Request) {
             finalDeptId = targetUser[0].pr_department_id;
         }
 
+        const cleanEmail = toNullableString(email);
+
         const missing = collectMissingFields([
             ['Name', name],
-            ['Email', email],
             ...(hasPermissionFlag ? [['Phone', phone], ['Role', finalRole]] as Array<[string, unknown]> : []),
         ]);
         if (missing.length > 0) {
@@ -213,12 +214,12 @@ export async function PUT(request: Request) {
                 UPDATE pr_employee_master 
                 SET pr_first_name = ?, 
                     pr_last_name = ?, 
-                    pr_email = ?, 
+                    pr_email = COALESCE(?, pr_email), 
                     pr_phone = ?, 
                     pr_department_id = COALESCE(?, pr_department_id),
                     pr_updated_at = NOW()
                 WHERE id = ? OR pr_employee_id = ?
-            `, [firstName, lastName, email ? email.trim() : null, toNullableString(phone), toNullableInt(finalDeptId), targetEmpId, targetEmpId]);
+            `, [firstName, lastName, cleanEmail, toNullableString(phone), toNullableInt(finalDeptId), targetEmpId, targetEmpId]);
             const [newEmpRows] = await connection.query<RowDataPacket[]>(
                 'SELECT * FROM pr_employee_master WHERE id = ? OR pr_employee_id = ? LIMIT 1',
                 [targetEmpId, targetEmpId]
@@ -239,7 +240,7 @@ export async function PUT(request: Request) {
 
         let passwordUpdateQuery = '';
         let queryParams: any[] = [
-            email.trim(), 
+            cleanEmail, 
             toNullableString(phone), 
             formattedRole, 
             toNullableInt(finalDeptId),
@@ -263,16 +264,16 @@ export async function PUT(request: Request) {
         }
         
         // Check if the new email is already used by another user account
-        if (email && email.trim()) {
+        if (cleanEmail) {
             const [dupEmail] = await connection.query<RowDataPacket[]>(
                 'SELECT pr_user_id, pr_username FROM pr_users WHERE LOWER(pr_email) = LOWER(?) AND pr_user_id != ? LIMIT 1',
-                [email.trim(), targetUserId]
+                [cleanEmail, targetUserId]
             );
             if (dupEmail.length > 0) {
                 await connection.rollback();
                 return NextResponse.json({
                     success: false,
-                    message: `Email '${email.trim()}' is already registered with user account '${dupEmail[0].pr_username}'.`
+                    message: `Email '${cleanEmail}' is already registered with user account '${dupEmail[0].pr_username}'.`
                 }, { status: 400 });
             }
         }
@@ -308,7 +309,7 @@ export async function PUT(request: Request) {
 
         await connection.query(`
             UPDATE pr_users 
-            SET pr_email = ?, 
+            SET pr_email = COALESCE(?, pr_email), 
                 pr_phone = ?, 
                 pr_role = ?, 
                 pr_department_id = ?, 
@@ -365,11 +366,11 @@ export async function PUT(request: Request) {
             }
         }
 
-        // Sync customized user permissions if provided
+        // Sync customized user permissions if provided (only when caller has USER edit permission)
         let oldUserPermsLog: any[] | null = null;
         let newUserPermsLog: any[] | null = null;
         let hasUserPermsChange = false;
-        if (Array.isArray(body.permissions)) {
+        if (hasPermissionFlag && Array.isArray(body.permissions)) {
             try {
                 await connection.query(`
                     CREATE TABLE IF NOT EXISTS pr_user_permissions (
@@ -535,8 +536,18 @@ export async function DELETE(request: Request) {
             [employeeId, employeeId, employeeId]
         );
 
-        if (currentUser.length > 0 && targetUser.length > 0) {
-            if (currentUser[0].pr_employee_id === targetUser[0].pr_employee_id || user.userId === targetUser[0].pr_user_id) {
+        if (targetUser.length === 0) {
+            await connection.rollback();
+            return NextResponse.json({ success: false, message: 'User not found' }, { status: 404 });
+        }
+
+        if (currentUser.length > 0) {
+            const isSameEmpId =
+                currentUser[0].pr_employee_id != null &&
+                targetUser[0].pr_employee_id != null &&
+                currentUser[0].pr_employee_id === targetUser[0].pr_employee_id;
+            if (isSameEmpId || user.userId === targetUser[0].pr_user_id) {
+                await connection.rollback();
                 return NextResponse.json({ success: false, message: 'You cannot delete your own account' }, { status: 400 });
             }
         }

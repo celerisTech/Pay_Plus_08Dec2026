@@ -36,6 +36,7 @@ interface EmployeeOTComputationInput {
     dailyRowsByMonth: Map<string, RowDataPacket[]>;
     months: string[];
     includeDailyDetails: boolean;
+    ignoreSalaryPreparation?: boolean;
 }
 
 interface ComputedMonthOT {
@@ -170,7 +171,7 @@ function computeEmployeeMonthsOT(input: EmployeeOTComputationInput) {
             ? selectAuthoritativePreparedRows(monthPreparedRows, monthStr)
             : [];
 
-        if (authoritativePrepared.length === 0) {
+        if (authoritativePrepared.length === 0 && !input.ignoreSalaryPreparation) {
             const monthHasAnyLocked = monthsWithAnyLock.has(monthStr);
             resultData.push({
                 month: monthStr,
@@ -195,7 +196,7 @@ function computeEmployeeMonthsOT(input: EmployeeOTComputationInput) {
 
         const savedPayrollOtHours = authoritativePrepared.reduce((s, r) => s + (parseFloat(r.pr_ot_hours) || 0), 0);
         const savedPayrollOtAmount = authoritativePrepared.reduce((s, r) => s + (parseFloat(r.pr_ot_amount) || 0), 0);
-        const savedPayrollRate = parseFloat(authoritativePrepared[0].pr_ot_rate_per_hour) || 0;
+        const savedPayrollRate = parseFloat(authoritativePrepared[0]?.pr_ot_rate_per_hour) || 0;
         const savedSystemOtAmount = authoritativePrepared.reduce((s, r) => s + (parseFloat(r.pr_system_ot_amount) || 0), 0);
         const savedSystemOtHours = authoritativePrepared.reduce((s, r) => s + (parseFloat(r.pr_system_ot_hours) || 0), 0);
         const hasPayrollGenerated = true;
@@ -358,6 +359,7 @@ export async function GET(request: Request) {
         const singleMonthParam = searchParams.get('month');
         const fromMonthParam = searchParams.get('fromMonth');
         const toMonthParam = searchParams.get('toMonth');
+        const ignoreSalaryPreparation = searchParams.get('ignoreSalaryPreparation') === 'true';
 
         const months: string[] = [];
         if (singleMonthParam && /^\d{4}-\d{2}$/.test(singleMonthParam)) {
@@ -437,7 +439,7 @@ export async function GET(request: Request) {
                     }
                 }
 
-                if (monthsWithAnyLock.size === 0) {
+                if (monthsWithAnyLock.size === 0 && !ignoreSalaryPreparation) {
                     const emptyPrepRes = NextResponse.json({
                         success: true,
                         mode: 'summary',
@@ -749,6 +751,29 @@ export async function GET(request: Request) {
                     empAttMap.get(monthKey)!.push(row);
                 }
 
+                const paidByEmpMap = new Map<string, number>();
+                if (months.length > 0) {
+                    try {
+                        const ledgerSql = parsedCompanyId
+                            ? `SELECT pr_company_id, pr_employee_id, COALESCE(SUM(pr_paid_ot_amount), 0) AS paid_amount
+                               FROM pr_ot_ledger
+                               WHERE pr_company_id = ? AND pr_month IN (?)
+                               GROUP BY pr_company_id, pr_employee_id`
+                            : `SELECT pr_company_id, pr_employee_id, COALESCE(SUM(pr_paid_ot_amount), 0) AS paid_amount
+                               FROM pr_ot_ledger
+                               WHERE pr_month IN (?)
+                               GROUP BY pr_company_id, pr_employee_id`;
+                        const ledgerParams = parsedCompanyId ? [parsedCompanyId, months] : [months];
+                        const [ledgerRows] = await pool.query<RowDataPacket[]>(ledgerSql, ledgerParams);
+                        for (const lr of ledgerRows) {
+                            const key = `${Number(lr.pr_company_id || 0)}:${Number(lr.pr_employee_id)}`;
+                            paidByEmpMap.set(key, Number(lr.paid_amount || 0));
+                        }
+                    } catch {
+                        // pr_ot_ledger may not exist yet
+                    }
+                }
+
                 const computedRows = targetEmployees.map((emp) => {
                     const empPk = Number(emp.id);
                     const companyId = emp.pr_company_id ? Number(emp.pr_company_id) : null;
@@ -777,7 +802,8 @@ export async function GET(request: Request) {
                         monthsWithAnyLock,
                         dailyRowsByMonth: attendanceMap.get(empPk) || new Map(),
                         months,
-                        includeDailyDetails: false
+                        includeDailyDetails: false,
+                        ignoreSalaryPreparation
                     });
 
                     const calculatedMonths = monthlyResults.filter(m => m.is_calculated === true);
@@ -798,6 +824,15 @@ export async function GET(request: Request) {
                         ? (assignedMonths[assignedMonths.length - 1].otRatePerHour || uniqueRates[uniqueRates.length - 1] || 0)
                         : 0;
 
+                    const empNumericId = Number(emp.pr_employee_id || empPk);
+                    const compKey = Number(companyId || 0);
+                    const paidOtAmount = Math.round(
+                        (paidByEmpMap.get(`${compKey}:${empNumericId}`) ??
+                         paidByEmpMap.get(`${compKey}:${empPk}`) ??
+                         0) * 100
+                    ) / 100;
+                    const remainingOtAmount = Math.max(0, Math.round((totalOtAmount - paidOtAmount) * 100) / 100);
+
                     return {
                         id: empPk,
                         pr_employee_id: emp.pr_employee_id,
@@ -815,6 +850,8 @@ export async function GET(request: Request) {
                         totalOtHours,
                         totalOtMinutes,
                         totalOtAmount,
+                        paidOtAmount,
+                        remainingOtAmount,
                         otRatePerHour: latestAssignedRate,
                         hasSplitRates,
                         appliedRates: uniqueRates,

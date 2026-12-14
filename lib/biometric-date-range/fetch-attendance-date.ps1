@@ -16,40 +16,22 @@ function Write-Result($obj) {
     Write-Output ($obj | ConvertTo-Json -Depth 6 -Compress)
 }
 
-# Resolve zkemkeeper.dll directory so dependent transport DLLs load correctly
-$sdkDir = $null
-foreach ($clsidPath in @(
-    "Registry::HKEY_CLASSES_ROOT\CLSID\{00853A19-BD51-419B-9269-2DABE57EB61F}\InprocServer32",
-    "Registry::HKEY_CLASSES_ROOT\WOW6432Node\CLSID\{00853A19-BD51-419B-9269-2DABE57EB61F}\InprocServer32"
-)) {
-    if ($sdkDir) { break }
-    try {
-        $dllPath = (Get-ItemProperty -Path $clsidPath -ErrorAction Stop).'(default)'
-        if ($dllPath) {
-            $candidate = Split-Path -Parent ($dllPath.Trim('"'))
-            if ($candidate -and (Test-Path $candidate)) { $sdkDir = $candidate }
-        }
-    } catch { }
-}
-if (-not $sdkDir) {
-    $localSdk = Join-Path $PSScriptRoot "..\zkemkeeper-bridge\sdk"
-    if (Test-Path $localSdk) { $sdkDir = $localSdk }
-}
-if ($sdkDir -and (Test-Path $sdkDir)) {
-    Set-Location $sdkDir
-    [System.Environment]::CurrentDirectory = $sdkDir
-    if ($env:PATH -notlike "*$sdkDir*") { $env:PATH = "$sdkDir;$env:PATH" }
-}
-
-try {
-    $zk = New-Object -ComObject zkemkeeper.ZKEM.1
-} catch {
-    Write-Result @{ 
-        success = $false; 
-        message = "zkemkeeper.dll COM object not registered on this machine ($($_.Exception.Message)). Please register lib/zkemkeeper-bridge/sdk/zkemkeeper.dll using regsvr32 (32-bit)." 
-    }
+# Initialize zkemkeeper.dll via Registration-Free COM (primary) or Registered COM (fallback)
+$initHelperPath = Join-Path $PSScriptRoot "..\zkemkeeper-bridge\init-zkemkeeper.ps1"
+if (-not (Test-Path $initHelperPath)) {
+    Write-Result @{ success = $false; message = "SDK initializer script not found at '$initHelperPath'" }
     exit 0
 }
+. $initHelperPath
+
+$sdkInit = Initialize-ZkemkeeperSdk -LocalSdkDir (Join-Path $PSScriptRoot "..\zkemkeeper-bridge\sdk")
+if (-not $sdkInit.success) {
+    Write-Result @{ success = $false; message = $sdkInit.message }
+    exit 0
+}
+$zk = $sdkInit.zk
+$sdkDir = $sdkInit.sdkDir
+$sdkActCtx = $sdkInit.actCtx
 
 # Format start and end date-time strings strictly as "YYYY-MM-DD HH:mm:ss"
 $cleanDate = $Date.Trim().Substring(0, 10)

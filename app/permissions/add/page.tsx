@@ -30,6 +30,8 @@ export default function AddPermissionPage() {
     const [companies, setCompanies] = useState<any[]>([]);
     const [departments, setDepartments] = useState<any[]>([]);
     const [selectedDepartmentId, setSelectedDepartmentId] = useState<string>('');
+    const [subdepartments, setSubdepartments] = useState<any[]>([]);
+    const [selectedSubdepartmentId, setSelectedSubdepartmentId] = useState<string>('');
     const [employees, setEmployees] = useState<any[]>([]);
     const [employeeSearchQuery, setEmployeeSearchQuery] = useState('');
     const [showEmployeeDropdown, setShowEmployeeDropdown] = useState(false);
@@ -39,9 +41,9 @@ export default function AddPermissionPage() {
     const [formData, setFormData] = useState({
         pr_employee_id: '',
         pr_date: formatDateToYYYYMMDD(new Date()),
-        pr_from_time: '09:00',
-        pr_to_time: '09:30',
-        pr_duration_minutes: 30,
+        pr_from_time: '',
+        pr_to_time: '',
+        pr_duration_minutes: 0,
         pr_reason: '',
         pr_permission_category_id: '',
         pr_status: 'APPROVED'
@@ -85,6 +87,15 @@ export default function AddPermissionPage() {
             setEmployeeSearchQuery('');
         }
     }, [selectedCompanyId, selectedDepartmentId]);
+
+    useEffect(() => {
+        setSelectedSubdepartmentId('');
+        if (selectedDepartmentId) {
+            fetchSubdepartments(selectedDepartmentId);
+        } else {
+            setSubdepartments([]);
+        }
+    }, [selectedDepartmentId]);
 
     const handleQuickAddPermission = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -165,6 +176,21 @@ export default function AddPermissionPage() {
         }
     };
 
+    const fetchSubdepartments = async (departmentId: string) => {
+        try {
+            const res = await authenticatedFetch(`/api/department-subcategory?departmentId=${departmentId}`);
+            const data = await res.json();
+            if (res.ok && data.success) {
+                setSubdepartments(data.data || []);
+            } else {
+                setSubdepartments([]);
+            }
+        } catch (err) {
+            console.error('Failed to fetch subdepartments:', err);
+            setSubdepartments([]);
+        }
+    };
+
     const fetchEmployees = async (companyId: string, departmentId?: string) => {
         try {
             let url = `/api/employee?company_id=${companyId}`;
@@ -242,6 +268,12 @@ export default function AddPermissionPage() {
     };
 
     const filteredEmployees = employees.filter(emp => {
+        if (
+            selectedSubdepartmentId &&
+            String(emp.pr_subcategory_id ?? emp.pr_subdepartment_id ?? '') !== selectedSubdepartmentId
+        ) {
+            return false;
+        }
         if (!employeeSearchQuery) return true;
         return matchesEmployeeFilter(emp, employeeSearchQuery);
     });
@@ -264,252 +296,272 @@ export default function AddPermissionPage() {
     }
 
     return (
-        <div className="min-h-screen bg-white p-4 md:p-6 lg:p-8">
+        <div className="min-h-screen bg-slate-50 p-2 sm:p-4">
             <div className="w-full">
-                {/* Header */}
-                <div className="mb-8">
-
-                    <div className="mt-4">
-                        <h1 className="text-2xl md:text-3xl font-bold text-gray-900">Add Permission</h1>
-                        <p className="text-gray-600 mt-2">Assign a short-time permission to an employee</p>
+                <div className="bg-white rounded-xl shadow-xs border border-gray-200 overflow-hidden">
+                    {/* Header */}
+                    <div className="px-5 py-4 border-b border-gray-200 bg-white">
+                        <h1 className="text-xl md:text-2xl font-bold text-gray-900 tracking-tight">Add Permission</h1>
+                        <p className="text-gray-500 text-xs sm:text-sm mt-0.5">Assign a short-time permission to an employee</p>
                     </div>
-                </div>
 
-                {/* Form */}
-                <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-8">
-                    <form onSubmit={handleSubmit} className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-6">
-                        {/* Company - Auto-selected (single company mode) */}
-                        <div>
-                            <label className="block text-sm font-semibold text-gray-700 mb-2">Company</label>
-                            <div className="w-full px-3 py-1.5 border border-gray-200 rounded-xl bg-gray-50 text-gray-700 text-sm shadow-sm">
-                                {companies.length > 0 ? companies[0]?.pr_company_name : 'Loading...'}
-                            </div>
-                        </div>
-
-                        {/* Department Filter */}
-                        <div>
-                            <label className="block text-sm font-semibold text-gray-700 mb-2">Filter by Department</label>
-                            <select
-                                value={selectedDepartmentId}
-                                onChange={(e) => {
-                                    setSelectedDepartmentId(e.target.value);
-                                    setFormData({ ...formData, pr_employee_id: '' });
-                                    setEmployeeSearchQuery('');
-                                }}
-                                className="w-full px-3 py-1.5 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none text-sm transition-all shadow-sm bg-white"
-                            >
-                                <option value="">All Departments</option>
-                                {departments.map(dept => (
-                                    <option key={dept.pr_department_id} value={dept.pr_department_id}>
-                                        {dept.pr_department_name}
-                                    </option>
-                                ))}
-                            </select>
-                        </div>
-
-                        {/* Employee */}
-                        <div className="relative">
-                            <label className="block text-sm font-semibold text-gray-700 mb-2">Employee <span className="text-red-500">*</span></label>
-                            <div className="relative">
-                                <input
-                                    type="text"
-                                    placeholder="Search & Select Employee..."
-                                    value={employeeSearchQuery}
-                                    onChange={(e) => {
-                                        setEmployeeSearchQuery(e.target.value);
-                                        setShowEmployeeDropdown(true);
-                                        if (formData.pr_employee_id) {
-                                            setFormData({ ...formData, pr_employee_id: '' });
-                                        }
-                                    }}
-                                    onClick={() => {
-                                        if (selectedCompanyId) {
-                                            setShowEmployeeDropdown(true);
-                                        }
-                                    }}
-                                    onKeyDown={(e) => { if (e.key === 'Escape') setShowEmployeeDropdown(false); }}
-                                    onBlur={() => setTimeout(() => setShowEmployeeDropdown(false), 200)}
-                                    className="w-full pl-3 pr-9 py-1.5 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none text-sm transition-all shadow-sm disabled:cursor-not-allowed"
-                                    disabled={!selectedCompanyId}
-                                />
-                                <button
-                                    type="button"
-                                    aria-label="Toggle employee options"
-                                    tabIndex={-1}
-                                    disabled={!selectedCompanyId}
-                                    onClick={(e) => {
-                                        e.preventDefault();
-                                        e.stopPropagation();
-                                        if (selectedCompanyId) {
-                                            setShowEmployeeDropdown(prev => !prev);
-                                        }
-                                    }}
-                                    className="absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center text-gray-400 hover:text-gray-600 disabled:cursor-not-allowed disabled:text-gray-300 cursor-pointer"
-                                >
-                                    <svg className={`w-4 h-4 transition-transform ${showEmployeeDropdown ? 'rotate-180 text-blue-600' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-                                    </svg>
-                                </button>
-                            </div>
-                            {showEmployeeDropdown && employees.length > 0 && (
-                                <ul className="absolute z-10 w-full mt-1 max-h-60 overflow-y-auto bg-white border border-gray-100 rounded-xl shadow-xl">
-                                    {filteredEmployees.length > 0 ? (
-                                        filteredEmployees.map(emp => (
-                                            <li
-                                                key={emp.id}
-                                                className={`px-3 py-1.5 cursor-pointer hover:bg-blue-50 text-sm transition-colors ${formData.pr_employee_id === emp.id ? 'bg-blue-50 text-blue-700 font-semibold' : 'text-gray-700'}`}
-                                                onMouseDown={(e) => {
-                                                    e.preventDefault(); 
-                                                    setFormData({ ...formData, pr_employee_id: emp.id });
-                                                    setEmployeeSearchQuery(`${getEmployeeDisplayName(emp)} (ID: ${emp.pr_employee_id})`);
-                                                    setShowEmployeeDropdown(false);
-                                                }}
-                                            >
-                                                {getEmployeeDisplayName(emp)} <span className="text-gray-400">(ID: {emp.pr_employee_id})</span>
-                                            </li>
-                                        ))
-                                    ) : (
-                                        <li className="px-3 py-1.5 text-sm text-gray-500 text-center">No employees found</li>
-                                    )}
-                                </ul>
-                            )}
-                        </div>
-
-                        {/* Permission Type/Category */}
-                        <div>
-                            <label className="block text-sm font-semibold text-gray-700 mb-2">Permission Type <span className="text-red-500">*</span></label>
-                            <div className="flex gap-2">
+                    {/* Form */}
+                    <form onSubmit={handleSubmit} className="p-5 space-y-5">
+                        {/* Row 1: Department, Sub-Department, Employee, Permission Type */}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                            <div>
+                                <label className="block text-xs font-bold uppercase tracking-wide text-gray-600 mb-1.5">Filter by Department</label>
                                 <select
-                                    value={formData.pr_permission_category_id}
-                                    onChange={(e) => setFormData({ ...formData, pr_permission_category_id: e.target.value })}
-                                    className="w-full px-3 py-1.5 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none text-sm transition-all shadow-sm bg-white"
-                                    required
+                                    value={selectedDepartmentId}
+                                    onChange={(e) => {
+                                        setSelectedDepartmentId(e.target.value);
+                                        setSelectedSubdepartmentId('');
+                                        setFormData({ ...formData, pr_employee_id: '' });
+                                        setEmployeeSearchQuery('');
+                                    }}
+                                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none text-sm bg-white h-[38px]"
                                 >
-                                    <option value="">Select Type</option>
-                                    {categories.map((cat) => (
-                                        <option key={cat.pr_permission_id} value={cat.pr_permission_id}>
-                                            {cat.pr_permission_name} {cat.pr_max_minutes_per_month ? `(Max ${cat.pr_max_minutes_per_month}m)` : ''}
+                                    <option value="">All Departments</option>
+                                    {departments.map(dept => (
+                                        <option key={dept.pr_department_id} value={dept.pr_department_id}>
+                                            {dept.pr_department_name}
                                         </option>
                                     ))}
                                 </select>
-                                <button
-                                    type="button"
-                                    onClick={() => setQuickAddModal({
-                                        isOpen: true,
-                                        name: '',
-                                        code: '',
-                                        maxMinutes: '0',
-                                        maxCount: '0'
-                                    })}
-                                    className="px-3 py-1.5 bg-blue-100 text-blue-600 rounded-xl hover:bg-blue-200 transition-colors flex items-center justify-center shrink-0"
-                                    title="Add New Permission Type"
+                            </div>
+
+                            <div>
+                                <label className="block text-xs font-bold uppercase tracking-wide text-gray-600 mb-1.5">Sub-Department</label>
+                                <select
+                                    value={selectedSubdepartmentId}
+                                    onChange={(e) => {
+                                        setSelectedSubdepartmentId(e.target.value);
+                                        setFormData({ ...formData, pr_employee_id: '' });
+                                        setEmployeeSearchQuery('');
+                                    }}
+                                    disabled={!selectedDepartmentId}
+                                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none text-sm bg-white h-[38px] disabled:bg-gray-100 disabled:text-gray-400"
                                 >
-                                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" /></svg>
-                                </button>
+                                    <option value="">All Sub-Departments</option>
+                                    {subdepartments.map((sd: any) => {
+                                        const sdId = sd.pr_subcategory_id ?? sd.pr_subdepartment_id ?? sd.id;
+                                        const sdName = sd.pr_subcategory_name ?? sd.pr_subdepartment_name ?? sd.name;
+                                        return (
+                                            <option key={sdId} value={String(sdId)}>
+                                                {sdName}
+                                            </option>
+                                        );
+                                    })}
+                                </select>
                             </div>
-                        </div>
 
-                        {/* Date */}
-                        <div>
-                            <label className="block text-sm font-semibold text-gray-700 mb-2">Date <span className="text-red-500">*</span></label>
-                            <input
-                                type="date"
-                                min="1900-01-01"
-                                max="9999-12-31"
-                                value={formData.pr_date}
-                                onChange={(e) => setFormData({ ...formData, pr_date: e.target.value })}
-                                className="w-full px-3 py-1.5 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none text-sm transition-all shadow-sm"
-                                required
-                            />
-                        </div>
-
-                        {/* From Time */}
-                        <div>
-                            <label className="block text-sm font-semibold text-gray-700 mb-2">From Time</label>
-                            <input
-                                type="time"
-                                value={formData.pr_from_time}
-                                onChange={(e) => {
-                                    const from = e.target.value;
-                                    const duration = calculateDuration(from, formData.pr_to_time);
-                                    setFormData({ ...formData, pr_from_time: from, pr_duration_minutes: duration });
-                                }}
-                                className="w-full px-3 py-1.5 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none text-sm transition-all shadow-sm"
-                            />
-                        </div>
-                        
-                        {/* To Time */}
-                        <div>
-                            <label className="block text-sm font-semibold text-gray-700 mb-2">To Time</label>
-                            <input
-                                type="time"
-                                value={formData.pr_to_time}
-                                onChange={(e) => {
-                                    const to = e.target.value;
-                                    const duration = calculateDuration(formData.pr_from_time, to);
-                                    setFormData({ ...formData, pr_to_time: to, pr_duration_minutes: duration });
-                                }}
-                                className="w-full px-3 py-1.5 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none text-sm transition-all shadow-sm"
-                            />
-                        </div>
-
-                        {/* Duration Display */}
-                        <div className="md:col-span-2 bg-gradient-to-r from-blue-50 to-indigo-50 border border-blue-100/50 rounded-xl p-4 flex items-center justify-between shadow-inner">
-                            <div className="flex items-center gap-3">
-                                <div className="p-2 bg-blue-100 rounded-lg text-blue-600">
-                                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
+                            <div className="relative">
+                                <label className="block text-xs font-bold uppercase tracking-wide text-gray-600 mb-1.5">
+                                    Employee <span className="text-red-500">*</span>
+                                </label>
+                                <div className="relative">
+                                    <input
+                                        type="text"
+                                        placeholder="Search & Select Employee..."
+                                        value={employeeSearchQuery}
+                                        onChange={(e) => {
+                                            setEmployeeSearchQuery(e.target.value);
+                                            setShowEmployeeDropdown(true);
+                                            if (formData.pr_employee_id) {
+                                                setFormData({ ...formData, pr_employee_id: '' });
+                                            }
+                                        }}
+                                        onClick={() => {
+                                            if (selectedCompanyId) {
+                                                setShowEmployeeDropdown(true);
+                                            }
+                                        }}
+                                        onKeyDown={(e) => { if (e.key === 'Escape') setShowEmployeeDropdown(false); }}
+                                        onBlur={() => setTimeout(() => setShowEmployeeDropdown(false), 200)}
+                                        className="w-full pl-3 pr-9 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none text-sm bg-white h-[38px] disabled:cursor-not-allowed"
+                                        disabled={!selectedCompanyId}
+                                    />
+                                    <button
+                                        type="button"
+                                        aria-label="Toggle employee options"
+                                        tabIndex={-1}
+                                        disabled={!selectedCompanyId}
+                                        onClick={(e) => {
+                                            e.preventDefault();
+                                            e.stopPropagation();
+                                            if (selectedCompanyId) {
+                                                setShowEmployeeDropdown(prev => !prev);
+                                            }
+                                        }}
+                                        className="absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center text-gray-400 hover:text-gray-600 disabled:cursor-not-allowed disabled:text-gray-300 cursor-pointer"
+                                    >
+                                        <svg className={`w-4 h-4 transition-transform ${showEmployeeDropdown ? 'rotate-180 text-blue-600' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                                        </svg>
+                                    </button>
                                 </div>
-                                <span className="text-sm font-medium text-blue-900">Total Duration Requested</span>
+                                {showEmployeeDropdown && employees.length > 0 && (
+                                    <ul className="absolute z-20 w-full mt-1 max-h-60 overflow-y-auto bg-white border border-gray-200 rounded-lg shadow-lg">
+                                        {filteredEmployees.length > 0 ? (
+                                            filteredEmployees.map(emp => (
+                                                <li
+                                                    key={emp.id}
+                                                    className={`px-3 py-2 cursor-pointer hover:bg-blue-50 text-sm transition-colors ${formData.pr_employee_id === emp.id ? 'bg-blue-50 text-blue-700 font-semibold' : 'text-gray-700'}`}
+                                                    onMouseDown={(e) => {
+                                                        e.preventDefault();
+                                                        setFormData({ ...formData, pr_employee_id: emp.id });
+                                                        setEmployeeSearchQuery(`${getEmployeeDisplayName(emp)} (ID: ${emp.pr_employee_id})`);
+                                                        setShowEmployeeDropdown(false);
+                                                    }}
+                                                >
+                                                    {getEmployeeDisplayName(emp)} <span className="text-gray-400">(ID: {emp.pr_employee_id})</span>
+                                                </li>
+                                            ))
+                                        ) : (
+                                            <li className="px-3 py-2 text-sm text-gray-500 text-center">No employees found</li>
+                                        )}
+                                    </ul>
+                                )}
                             </div>
-                            <div className="text-right">
-                                <span className="text-2xl font-bold text-blue-700">{formData.pr_duration_minutes || 0}</span>
-                                <span className="text-sm text-blue-600 ml-1 font-medium">mins</span>
+
+                            <div>
+                                <label className="block text-xs font-bold uppercase tracking-wide text-gray-600 mb-1.5">
+                                    Permission Type <span className="text-red-500">*</span>
+                                </label>
+                                <div className="flex gap-2">
+                                    <select
+                                        value={formData.pr_permission_category_id}
+                                        onChange={(e) => setFormData({ ...formData, pr_permission_category_id: e.target.value })}
+                                        className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none text-sm bg-white h-[38px]"
+                                        required
+                                    >
+                                        <option value="">Select Type</option>
+                                        {categories.map((cat) => (
+                                            <option key={cat.pr_permission_id} value={cat.pr_permission_id}>
+                                                {cat.pr_permission_name} {cat.pr_max_minutes_per_month ? `(Max ${cat.pr_max_minutes_per_month}m)` : ''}
+                                            </option>
+                                        ))}
+                                    </select>
+                                    <button
+                                        type="button"
+                                        onClick={() => setQuickAddModal({
+                                            isOpen: true,
+                                            name: '',
+                                            code: '',
+                                            maxMinutes: '0',
+                                            maxCount: '0'
+                                        })}
+                                        className="px-3 bg-blue-50 text-blue-600 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors flex items-center justify-center shrink-0 h-[38px] cursor-pointer"
+                                        title="Add New Permission Type"
+                                    >
+                                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" /></svg>
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+
+                        {/* Row 2: Date, From Time, To Time, Status */}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
+                            <div>
+                                <label className="block text-xs font-bold uppercase tracking-wide text-gray-600 mb-1.5">
+                                    Date <span className="text-red-500">*</span>
+                                </label>
+                                <input
+                                    type="date"
+                                    min="1900-01-01"
+                                    max="9999-12-31"
+                                    value={formData.pr_date}
+                                    onChange={(e) => setFormData({ ...formData, pr_date: e.target.value })}
+                                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none text-sm bg-white h-[38px]"
+                                    required
+                                />
+                            </div>
+
+                            <div>
+                                <label className="block text-xs font-bold uppercase tracking-wide text-gray-600 mb-1.5">From Time</label>
+                                <input
+                                    type="time"
+                                    value={formData.pr_from_time}
+                                    onChange={(e) => {
+                                        const from = e.target.value;
+                                        const duration = calculateDuration(from, formData.pr_to_time);
+                                        setFormData({ ...formData, pr_from_time: from, pr_duration_minutes: duration });
+                                    }}
+                                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none text-sm bg-white h-[38px]"
+                                />
+                            </div>
+
+                            <div>
+                                <label className="block text-xs font-bold uppercase tracking-wide text-gray-600 mb-1.5">To Time</label>
+                                <input
+                                    type="time"
+                                    value={formData.pr_to_time}
+                                    onChange={(e) => {
+                                        const to = e.target.value;
+                                        const duration = calculateDuration(formData.pr_from_time, to);
+                                        setFormData({ ...formData, pr_to_time: to, pr_duration_minutes: duration });
+                                    }}
+                                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none text-sm bg-white h-[38px]"
+                                />
+                            </div>
+
+                            <div>
+                                <label className="block text-xs font-bold uppercase tracking-wide text-gray-600 mb-1.5">Status</label>
+                                <select
+                                    value={formData.pr_status}
+                                    onChange={(e) => setFormData({ ...formData, pr_status: e.target.value })}
+                                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none text-sm bg-white h-[38px]"
+                                >
+                                    <option value="APPROVED">Approved</option>
+                                    <option value="PENDING">Pending</option>
+                                    <option value="REJECTED">Rejected</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        {/* Duration Banner */}
+                        <div className="bg-blue-50/70 border border-blue-100 rounded-lg px-4 py-2.5 flex items-center justify-between">
+                            <div className="flex items-center gap-2.5">
+                                <div className="p-1.5 bg-blue-100 rounded-md text-blue-600">
+                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
+                                </div>
+                                <span className="text-sm font-semibold text-blue-900">Total Duration Requested</span>
+                            </div>
+                            <div>
+                                <span className="text-xl font-bold text-blue-700">{formData.pr_duration_minutes || 0}</span>
+                                <span className="text-xs text-blue-600 ml-1 font-semibold">mins</span>
                             </div>
                         </div>
 
                         {/* Reason */}
-                        <div className="md:col-span-2">
-                            <label className="block text-sm font-semibold text-gray-700 mb-2">Reason</label>
+                        <div>
+                            <label className="block text-xs font-bold uppercase tracking-wide text-gray-600 mb-1.5">Reason</label>
                             <textarea
                                 value={formData.pr_reason}
                                 onChange={(e) => setFormData({ ...formData, pr_reason: e.target.value })}
                                 rows={3}
-                                className="w-full px-3 py-1.5 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none text-sm resize-none transition-all shadow-sm"
+                                className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none text-sm resize-none bg-white"
                                 placeholder="Enter reason for permission..."
                             />
                         </div>
 
-                        {/* Status */}
-                        <div className="md:col-span-2">
-                            <label className="block text-sm font-semibold text-gray-700 mb-2">Status</label>
-                            <select
-                                value={formData.pr_status}
-                                onChange={(e) => setFormData({ ...formData, pr_status: e.target.value })}
-                                className="w-full md:w-1/2 px-3 py-1.5 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none text-sm transition-all shadow-sm bg-white"
-                            >
-                                <option value="APPROVED">Approved</option>
-                                <option value="PENDING">Pending</option>
-                                <option value="REJECTED">Rejected</option>
-                            </select>
-                        </div>
-
                         {/* Actions */}
-                        <div className="md:col-span-2 flex justify-end gap-4 mt-6 pt-6 border-t border-gray-100">
+                        <div className="flex justify-end gap-3 pt-4 border-t border-gray-100">
                             <button
                                 type="button"
                                 onClick={() => router.push('/permissions')}
-                                className="px-6 py-2.5 border border-gray-200 text-gray-600 rounded-xl font-semibold hover:bg-gray-50 hover:text-gray-900 transition-all shadow-sm"
+                                className="px-5 py-2 border border-gray-300 text-gray-700 rounded-lg text-sm font-semibold hover:bg-gray-50 transition-colors cursor-pointer"
                             >
                                 Cancel
                             </button>
                             <button
                                 type="submit"
                                 disabled={saving}
-                                className="px-8 py-2.5 bg-blue-600 text-white rounded-xl font-semibold shadow-md shadow-blue-500/20 hover:bg-blue-700 hover:shadow-lg hover:shadow-blue-600/30 transition-all disabled:opacity-50 disabled:hover:shadow-none flex items-center gap-2"
+                                className="px-6 py-2 bg-blue-600 text-white rounded-lg text-sm font-semibold shadow-xs hover:bg-blue-700 transition-colors disabled:opacity-50 flex items-center gap-2 cursor-pointer"
                             >
                                 {saving ? (
                                     <>
-                                        <svg className="animate-spin h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+                                        <svg className="animate-spin h-4 w-4 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
                                         Saving...
                                     </>
                                 ) : 'Add Permission'}

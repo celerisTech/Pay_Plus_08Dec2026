@@ -35,6 +35,13 @@ import CompanyAttendanceSettingsCard, {
 } from "@/components/CompanyAttendanceSettingsCard";
 import { Building2, Globe, Mail, Phone, Landmark, ShieldCheck, X, Camera, Pencil, CalendarClock, Clock3 } from "lucide-react";
 import { BANK_EXPORT_FORMAT_OPTIONS, BankExportFormatKey, DEFAULT_BANK_EXPORT_FORMATS, parseExportFormats } from "@/lib/export-formats";
+import { CompanySalaryComponentsCard } from "@/components/CompanySalaryComponentsCard";
+import {
+    CompanySalaryComponentsConfig,
+    createDefaultCompanySalaryComponentsConfig,
+    parseCompanySalaryComponentsConfig,
+    validateCompanySalaryComponentsConfig,
+} from "@/lib/salary-components-config";
 import { COMPANY_DEVICE_ACCESS_OPTIONS, formatCompanyDeviceAccessLabel, normalizeCompanyDeviceAccess } from "@/lib/device-access";
 
 function DisplayField({
@@ -112,6 +119,7 @@ export default function CompanyPage() {
         pr_logo_url: '',
         pr_payslip_format: '1',
         pr_export_formats: [...DEFAULT_BANK_EXPORT_FORMATS] as BankExportFormatKey[],
+        pr_salary_components_config: createDefaultCompanySalaryComponentsConfig() as CompanySalaryComponentsConfig,
         pr_device_access: 'MOBILE,DESKTOP' as string,
         ...DEFAULT_COMPANY_ATTENDANCE_SETTINGS,
     });
@@ -255,6 +263,7 @@ export default function CompanyPage() {
             pr_logo_url: company.pr_logo_url || '',
             pr_payslip_format: String(company.pr_payslip_format ?? 1),
             pr_export_formats: parseExportFormats(company.pr_export_formats) ?? [...DEFAULT_BANK_EXPORT_FORMATS],
+            pr_salary_components_config: parseCompanySalaryComponentsConfig(company.pr_salary_components_config) ?? createDefaultCompanySalaryComponentsConfig(),
             pr_device_access: normalizeCompanyDeviceAccess(company.pr_device_access),
             ...extractCompanyAttendanceSettings(company),
         });
@@ -463,6 +472,10 @@ export default function CompanyPage() {
         }
         if (!formData.pr_phone.trim()) newErrors.pr_phone = 'Phone Number is required';
         Object.assign(newErrors, validateSalaryPrepValues(formData));
+        const salaryCfgCheck = validateCompanySalaryComponentsConfig(formData.pr_salary_components_config);
+        if (!salaryCfgCheck.valid) {
+            newErrors.pr_salary_components_config = salaryCfgCheck.errors[0];
+        }
 
         if (formData.pr_email) {
             const emailErr = validateEmail(formData.pr_email);
@@ -535,6 +548,29 @@ export default function CompanyPage() {
 
     const canSaveCompany = companyData ? hasPermission('COMPANY', 'edit') : hasPermission('COMPANY', 'create');
 
+    const hasSalaryComponentDivisionChanged = (
+        prevCfg: CompanySalaryComponentsConfig,
+        nextCfg: CompanySalaryComponentsConfig
+    ): boolean => {
+        const prevComps = (prevCfg?.components || {}) as Record<string, any>;
+        const nextComps = (nextCfg?.components || {}) as Record<string, any>;
+        const allKeys = new Set([...Object.keys(prevComps), ...Object.keys(nextComps)]);
+        for (const k of allKeys) {
+            const a = prevComps[k];
+            const b = nextComps[k];
+            if (!a || !b) return true;
+            if (
+                Boolean(a.enabled) !== Boolean(b.enabled) ||
+                a.calcType !== b.calcType ||
+                Number(a.value ?? 0) !== Number(b.value ?? 0) ||
+                String(a.label ?? '') !== String(b.label ?? '')
+            ) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     const handleSave = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!canSaveCompany) {
@@ -549,10 +585,45 @@ export default function CompanyPage() {
             return;
         }
 
+        const isUpdate = Boolean(companyData && companyData.pr_company_id);
+        if (isUpdate) {
+            const originalSalaryCfg =
+                parseCompanySalaryComponentsConfig(companyData.pr_salary_components_config) ??
+                createDefaultCompanySalaryComponentsConfig();
+            if (hasSalaryComponentDivisionChanged(originalSalaryCfg, formData.pr_salary_components_config)) {
+                const firstConfirm = await showConfirm(
+                    'You have modified the Salary Component Division.\n\nAfter saving, you must go to Salary Structure (Salary Type) and update the salary components for all employees so the new division applies.\n\nDo you want to proceed?',
+                    'Salary Component Division Changed (1/2)',
+                    'Continue',
+                    'Cancel'
+                );
+                if (!firstConfirm) {
+                    setFormData(prev => ({
+                        ...prev,
+                        pr_salary_components_config: originalSalaryCfg,
+                    }));
+                    return;
+                }
+
+                const secondConfirm = await showConfirm(
+                    'Final Confirmation: Please confirm again that you will update Salary Structure (Salary Type) for all employees after saving this Salary Component Division change.',
+                    'Confirm Salary Component Changes (2/2)',
+                    'Confirm & Save',
+                    'Cancel'
+                );
+                if (!secondConfirm) {
+                    setFormData(prev => ({
+                        ...prev,
+                        pr_salary_components_config: originalSalaryCfg,
+                    }));
+                    return;
+                }
+            }
+        }
+
         setSaving(true);
 
         try {
-            const isUpdate = companyData && companyData.pr_company_id;
             const endpoint = isUpdate ? `/api/company/${companyData.pr_company_id}` : '/api/company';
             const method = isUpdate ? 'PUT' : 'POST';
 
@@ -1322,6 +1393,16 @@ export default function CompanyPage() {
                                     </div>
                                 </div>
 
+                                <CompanySalaryComponentsCard
+                                    config={formData.pr_salary_components_config}
+                                    onChange={(nextCfg) =>
+                                        setFormData((prev) => ({
+                                            ...prev,
+                                            pr_salary_components_config: nextCfg,
+                                        }))
+                                    }
+                                />
+
                             </div>
                         </div>
                     )}
@@ -1509,6 +1590,14 @@ export default function CompanyPage() {
                                             )}
                                         </div>
                                     </div>
+
+                                    <CompanySalaryComponentsCard
+                                        config={
+                                            parseCompanySalaryComponentsConfig(companyData.pr_salary_components_config) ??
+                                            createDefaultCompanySalaryComponentsConfig()
+                                        }
+                                        readOnly
+                                    />
                                 </div>
                             </div>
                         </div>

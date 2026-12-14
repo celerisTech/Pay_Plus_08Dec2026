@@ -33,7 +33,9 @@ CREATE TABLE IF NOT EXISTS pr_company_master (
   pr_created_by TEXT,
   pr_updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   pr_updated_by TEXT,
-  pr_is_active INTEGER DEFAULT 1
+  pr_is_active INTEGER DEFAULT 1,
+  pr_enable_24h_duty_split INTEGER NOT NULL DEFAULT 0,
+  pr_protect_manual_attendance_sync INTEGER NOT NULL DEFAULT 0
 );
 
 -- Department Master
@@ -120,6 +122,7 @@ CREATE TABLE IF NOT EXISTS pr_employee_master (
   pr_reason_for_leaving TEXT,
   pr_license_number TEXT,
   pr_ot_applicable TEXT DEFAULT 'NO',
+  pr_reporting_to INTEGER DEFAULT NULL,
   UNIQUE(pr_company_id, pr_employee_id),
   FOREIGN KEY (pr_company_id) REFERENCES pr_company_master (pr_company_id),
   FOREIGN KEY (pr_department_id) REFERENCES pr_department_master (pr_department_id),

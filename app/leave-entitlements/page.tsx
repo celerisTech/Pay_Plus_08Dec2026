@@ -425,7 +425,7 @@
 //         });
 //     }, [leaveHistory]);
 
-//     if (!hasPermission('LEAVE_ENTITLEMENT', 'view')) {
+//     if (!hasPermission('LEAVE_APPLY', 'view')) {
 //         return (
 //             <div className="min-h-screen bg-white p-4 md:p-8 flex items-center justify-center">
 //                 <div className="max-w-md w-full text-center">
@@ -744,7 +744,7 @@
 
 //                                             {/* 5️⃣ Apply Button */}
 //                                             <div className="flex flex-col justify-end">
-//                                                 {hasPermission('LEAVE_ENTITLEMENT', 'create') ? (
+//                                                 {hasPermission('LEAVE_APPLY', 'create') ? (
 //                                                     <button
 //                                                         onClick={handleApplyLeave}
 //                                                         disabled={
@@ -888,7 +888,7 @@
 //                                                             >
 //                                                                 Cancel
 //                                                             </button>
-//                                                             {hasPermission('LEAVE_ENTITLEMENT', 'edit') ? (
+//                                                             {hasPermission('LEAVE_APPLY', 'edit') ? (
 //                                                                 <button
 //                                                                     onClick={handleSaveChanges}
 //                                                                     disabled={isSaving}
@@ -955,7 +955,7 @@
 //                                                                 </td>
 //                                                                 <td className="px-5 py-4 text-center">
 //                                                                     <div className="flex items-center justify-center gap-2">
-//                                                                         {hasPermission('LEAVE_ENTITLEMENT', 'edit') && (
+//                                                                         {hasPermission('LEAVE_APPLY', 'edit') && (
 //                                                                             <button
 //                                                                                 onClick={() => handleEditLeave(l)}
 //                                                                                 className="text-blue-500 hover:text-blue-700 hover:bg-blue-50 p-2 rounded-lg transition-colors"
@@ -966,7 +966,7 @@
 //                                                                                 </svg>
 //                                                                             </button>
 //                                                                         )}
-//                                                                         {hasPermission('LEAVE_ENTITLEMENT', 'delete') && (
+//                                                                         {hasPermission('LEAVE_APPLY', 'delete') && (
 //                                                                             <button
 //                                                                                 onClick={() => handleDeleteLeave(l.pr_leave_request_id, l.pr_leave_name)}
 //                                                                                 className="text-red-500 hover:text-red-700 hover:bg-red-50 p-2 rounded-lg transition-colors"
@@ -977,7 +977,7 @@
 //                                                                                 </svg>
 //                                                                             </button>
 //                                                                         )}
-//                                                                         {!hasPermission('LEAVE_ENTITLEMENT', 'edit') && !hasPermission('LEAVE_ENTITLEMENT', 'delete') && (
+//                                                                         {!hasPermission('LEAVE_APPLY', 'edit') && !hasPermission('LEAVE_APPLY', 'delete') && (
 //                                                                             <span className="text-gray-400 text-[10px] font-bold">READ ONLY</span>
 //                                                                         )}
 //                                                                     </div>
@@ -1770,7 +1770,7 @@ export default function LeaveEntitlementsPage() {
         });
     }, [leaveHistory]);
 
-    if (!hasPermission('LEAVE_ENTITLEMENT', 'view')) {
+    if (!hasPermission('LEAVE_APPLY', 'view')) {
         return (
             <div className="min-h-screen bg-white p-4 md:p-8 flex items-center justify-center">
                 <div className="max-w-md w-full text-center">
@@ -1789,7 +1789,7 @@ export default function LeaveEntitlementsPage() {
     }
 
     return (
-        <div className="min-h-screen bg-gradient-to-br from-gray-50 to-slate-100 p-4 md:p-6 lg:p-8">
+        <div className="min-h-screen bg-slate-50 p-2 sm:p-3">
             {/* Edit Modal */}
             {editingLeave && (
                 <div
@@ -1885,34 +1885,32 @@ export default function LeaveEntitlementsPage() {
             )}
 
             <div className="w-full">
-                <div className="bg-white rounded-2xl shadow-lg overflow-hidden">
+                <div className="bg-white rounded-xl border border-gray-200 shadow-xs overflow-hidden">
                     {/* Header */}
-                    <div className="bg-white px-6 py-8 md:py-10 border-b">
-                        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                    <div className="bg-white px-5 py-4 border-b border-gray-200">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                             <div>
-                                <h1 className="text-2xl md:text-3xl font-bold text-black mb-2">
-                                    Leave Entitlements Management
+                                <h1 className="text-xl md:text-2xl font-bold text-gray-900 tracking-tight">
+                                    Leave Apply
                                 </h1>
-                                <p className="text-gray-700 text-sm md:text-base">
-                                    Manage and update employee leave balances efficiently
+                                <p className="text-gray-500 text-xs sm:text-sm mt-0.5">
+                                    Apply leave and view employee leave balances efficiently
                                 </p>
                             </div>
 
                             {selectedEmployee && (
-                                <div className="bg-gray-100 rounded-xl p-4 border border-gray-300">
+                                <div className="bg-blue-50 rounded-xl px-4 py-2.5 border-2 border-blue-500 shadow-xs">
                                     <div className="flex items-center gap-3">
-                                        <div className="w-10 h-10 bg-gray-300 rounded-full flex items-center justify-center">
-                                            <span className="text-black font-bold text-sm">
-                                                {selectedEmployee.pr_first_name?.[0]}
-                                                {selectedEmployee.pr_last_name?.[0]}
-                                            </span>
+                                        <div className="w-9 h-9 bg-blue-600 text-white rounded-full flex items-center justify-center font-bold text-xs shadow-2xs">
+                                            {selectedEmployee.pr_first_name?.[0]}
+                                            {selectedEmployee.pr_last_name?.[0]}
                                         </div>
                                         <div>
-                                            <h3 className="text-black font-semibold">
+                                            <h3 className="text-blue-950 font-extrabold text-sm leading-tight uppercase">
                                                 {getEmployeeDisplayName(selectedEmployee)}
                                             </h3>
-                                            <p className="text-gray-600 text-xs">
-                                                {selectedEmployee.pr_employee_id}
+                                            <p className="text-blue-700 font-bold text-xs">
+                                                ID: {selectedEmployee.pr_employee_id ?? selectedEmployee.id}
                                             </p>
                                         </div>
                                     </div>
@@ -1921,49 +1919,64 @@ export default function LeaveEntitlementsPage() {
                         </div>
                     </div>
 
-
-                    <div className="grid grid-cols-1 lg:grid-cols-4 gap-6 p-6">
+                    <div className="grid grid-cols-1 lg:grid-cols-4 gap-4 p-4">
                         {/* Left Panel - Employee Search */}
                         <div className="lg:col-span-1">
-                            <div className="bg-gray-50 rounded-xl border border-gray-200 p-5 sticky top-6">
-                                <div className="mb-6">
-                                    <h2 className="text-lg font-semibold text-gray-800 mb-3">Company</h2>
-                                    <div className="w-full px-4 py-3 bg-white border border-gray-200 rounded-lg text-sm mb-4 font-semibold text-gray-700">
-                                        {memoizedCompanyName}
+                            <div className="bg-slate-50/70 rounded-xl border border-gray-200 p-4 sticky top-4">
+                                <div className="mb-4 space-y-3">
+                                    <div>
+                                        <label className="block text-xs font-bold uppercase tracking-wide text-gray-500 mb-1">Company</label>
+                                        <div className="w-full px-3 py-2 bg-white border border-gray-200 rounded-lg text-sm font-semibold text-gray-800">
+                                            {memoizedCompanyName}
+                                        </div>
                                     </div>
 
-                                    <h2 className="text-lg font-semibold text-gray-800 mb-3">Department</h2>
-                                    <select
-                                        value={selectedDepartmentId}
-                                        onChange={(e) => setSelectedDepartmentId(e.target.value)}
-                                        className="w-full px-4 py-3 bg-white border border-gray-200 rounded-lg text-sm mb-4 font-medium text-gray-700 outline-none focus:ring-2 focus:ring-blue-500"
-                                    >
-                                        <option value="">All Departments</option>
-                                        {departments.map((dept) => (
-                                            <option key={dept.pr_department_id} value={dept.pr_department_id}>
-                                                {dept.pr_department_name}
-                                            </option>
-                                        ))}
-                                    </select>
+                                    <div>
+                                        <label className="block text-xs font-bold uppercase tracking-wide text-gray-500 mb-1">Department</label>
+                                        <select
+                                            value={selectedDepartmentId}
+                                            onChange={(e) => setSelectedDepartmentId(e.target.value)}
+                                            className="w-full px-3 py-2 bg-white border border-gray-200 rounded-lg text-sm font-medium text-gray-700 outline-none focus:ring-2 focus:ring-blue-500"
+                                        >
+                                            <option value="">All Departments</option>
+                                            {departments.map((dept) => (
+                                                <option key={dept.pr_department_id} value={dept.pr_department_id}>
+                                                    {dept.pr_department_name}
+                                                </option>
+                                            ))}
+                                        </select>
+                                    </div>
 
-                                    <h2 className="text-lg font-semibold text-gray-800 mb-3">Select Employee</h2>
-                                    <div className="relative">
-                                        <input
-                                            type="text"
-                                            placeholder="Search by ID or name..."
-                                            value={searchTerm}
-                                            onChange={(e) => setSearchTerm(e.target.value)}
-                                            className="w-full px-4 py-3 bg-white border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all text-sm"
-                                        />
-                                        <div className="absolute right-3 top-3">
-                                            <svg className="w-5 h-5 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-                                            </svg>
+                                    <div>
+                                        <label className="block text-xs font-bold uppercase tracking-wide text-gray-500 mb-1">Select Employee</label>
+                                        <div className="relative">
+                                            <input
+                                                type="text"
+                                                placeholder="Search by ID or name..."
+                                                value={searchTerm}
+                                                onChange={(e) => setSearchTerm(e.target.value)}
+                                                className="w-full pl-3 pr-9 py-2 bg-white border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all text-sm"
+                                            />
+                                            <div className="absolute right-2.5 top-2.5">
+                                                <svg className="w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                                                </svg>
+                                            </div>
                                         </div>
+                                        {selectedEmployee && (
+                                            <div className="mt-2 px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold flex items-center justify-between gap-2 shadow-xs">
+                                                <span className="truncate">
+                                                    Selected: {getEmployeeDisplayName(selectedEmployee)}
+                                                </span>
+                                                <span className="px-1.5 py-0.5 rounded bg-white/20 text-[10px] font-bold shrink-0">
+                                                    ID: {selectedEmployee.pr_employee_id ?? selectedEmployee.id}
+                                                </span>
+                                            </div>
+                                        )}
                                     </div>
                                 </div>
 
-                                <div className="space-y-2 max-h-[500px] overflow-y-auto pr-2">
+                                <div className="space-y-1.5 max-h-[500px] overflow-y-auto pr-1">
                                     {!selectedCompanyId ? (
                                         <div className="text-center py-8 text-gray-500 text-sm">
                                             Please select a company to view employees
@@ -1973,31 +1986,43 @@ export default function LeaveEntitlementsPage() {
                                             No employees found for this company
                                         </div>
                                     ) : (
-                                        filteredEmployees.map((emp) => (
+                                        filteredEmployees.map((emp) => {
+                                            const empKey = emp.pr_employee_id ?? emp.id;
+                                            const selectedKey = selectedEmployee ? (selectedEmployee.pr_employee_id ?? selectedEmployee.id) : null;
+                                            const isSelectedEmp = selectedKey !== null && String(selectedKey) === String(empKey);
+                                            return (
                                             <button
-                                                key={emp.id}
+                                                key={empKey}
                                                 onClick={() => handleSelectEmployee(emp)}
-                                                className={`w-full p-4 rounded-xl text-left transition-all duration-200 ${selectedEmployee?.id === emp.id
-                                                    ? 'bg-gradient-to-r from-blue-50 to-indigo-50 border-2 border-blue-200 shadow-sm'
-                                                    : 'bg-white border border-gray-200 hover:border-blue-200 hover:bg-blue-50/50'
+                                                className={`w-full p-3 rounded-xl text-left transition-all duration-150 cursor-pointer ${isSelectedEmp
+                                                    ? 'bg-blue-50 border-2 border-blue-600 shadow-xs'
+                                                    : 'bg-white border border-gray-200 hover:border-blue-300 hover:bg-blue-50/40'
                                                     }`}
                                             >
                                                 <div className="flex items-center gap-3">
-                                                    <div className={`w-8 h-8 rounded-full flex items-center justify-center ${selectedEmployee?.id === emp.id
-                                                        ? 'bg-blue-100 text-blue-600'
+                                                    <div className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${isSelectedEmp
+                                                        ? 'bg-blue-600 text-white'
                                                         : 'bg-gray-100 text-gray-600'
                                                         }`}>
-                                                        <span className="font-bold text-sm">
+                                                        <span className="font-bold text-xs">
                                                             {emp.pr_first_name?.[0]}{emp.pr_last_name?.[0]}
                                                         </span>
                                                     </div>
                                                     <div className="flex-1 min-w-0">
-                                                        <p className="font-semibold text-gray-800 text-sm truncate">{getEmployeeDisplayName(emp)}</p>
-                                                        <p className="text-xs text-gray-500 truncate">{emp.pr_employee_id}</p>
+                                                        <p className={`text-sm truncate ${isSelectedEmp ? 'font-bold text-blue-900' : 'font-semibold text-gray-800'}`}>
+                                                            {getEmployeeDisplayName(emp)}
+                                                        </p>
+                                                        <p className={`text-xs truncate ${isSelectedEmp ? 'text-blue-700 font-medium' : 'text-gray-500'}`}>
+                                                            ID: {emp.pr_employee_id ?? emp.id}
+                                                        </p>
                                                     </div>
+                                                    {isSelectedEmp && (
+                                                        <span className="w-2 h-2 rounded-full bg-blue-600 shrink-0" />
+                                                    )}
                                                 </div>
                                             </button>
-                                        ))
+                                            );
+                                        })
                                     )}
                                 </div>
                             </div>
@@ -2008,33 +2033,30 @@ export default function LeaveEntitlementsPage() {
                             {selectedEmployee ? (
                                 <div className="space-y-6">
                                     {/* Quick Apply Leave Card */}
-                                    <div className="bg-gradient-to-r from-slate-50 to-blue-50 rounded-2xl border border-blue-100 p-5 md:p-6 shadow-sm">
-                                        <div className="flex items-center justify-between mb-5">
+                                    <div className="bg-gradient-to-r from-slate-50 to-blue-50/70 rounded-xl border border-blue-100 p-4 shadow-xs">
+                                        <div className="flex items-center justify-between mb-3.5">
                                             <div>
-                                                <h3 className="text-lg font-bold text-gray-800">
+                                                <h3 className="text-base font-bold text-gray-900">
                                                     Quick Leave Application
                                                 </h3>
-                                                <p className="text-gray-600 text-sm">
+                                                <p className="text-gray-500 text-xs">
                                                     Apply leave for selected employee
                                                 </p>
                                             </div>
-                                            <div className="p-2 bg-white rounded-lg border border-blue-100">
-                                                <svg className="w-6 h-6 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                            <div className="p-2 bg-white rounded-lg border border-blue-100 shadow-2xs">
+                                                <svg className="w-5 h-5 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
                                                         d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
                                                 </svg>
                                             </div>
                                         </div>
 
-                                        {/* 🔹 Responsive grid (4 or 5 columns based on approval requirement) */}
-                                        <div className={`grid grid-cols-1 md:grid-cols-2 ${isApprovalRequired ? 'lg:grid-cols-5' : 'lg:grid-cols-4'} gap-4`}>
-
-                                            {/* 1️⃣ Leave Type */}
+                                        {/* Responsive single-row aligned form grid */}
+                                        <div className={`grid grid-cols-1 sm:grid-cols-2 ${isApprovalRequired ? 'xl:grid-cols-5' : 'xl:grid-cols-4'} gap-3 items-end`}>
                                             <div>
-                                                <label className="block text-xs font-semibold text-gray-700 mb-2">
+                                                <label className="block text-xs font-semibold text-gray-700 mb-1.5">
                                                     Leave Type
                                                 </label>
-
                                                 <select
                                                     value={leaveRequest.pr_leave_type_id}
                                                     onChange={(e) => {
@@ -2050,7 +2072,7 @@ export default function LeaveEntitlementsPage() {
                                                             pr_total_days: (leaveRequest.pr_leave_duration === 'Morning Half' || leaveRequest.pr_leave_duration === 'Evening Half') ? 0.5 : calculateDays(leaveRequest.pr_from_date, leaveRequest.pr_to_date)
                                                         });
                                                     }}
-                                                    className="w-full px-4 py-3 bg-white border border-gray-300 rounded-xl text-sm font-medium focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+                                                    className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-sm font-medium focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none h-[38px]"
                                                 >
                                                     <option value="">Select Type</option>
                                                     {uniqueLeaveTypes.map((ent) => (
@@ -2059,28 +2081,27 @@ export default function LeaveEntitlementsPage() {
                                                         </option>
                                                     ))}
                                                 </select>
-
-                                                {isCasualLeaveSelected && (
-                                                    <div className="mt-3 animate-fade-in">
-                                                        <label className="block text-[10px] uppercase font-bold text-gray-500 mb-1.5">
-                                                            Leave Duration
-                                                        </label>
-                                                        <select
-                                                            value={leaveRequest.pr_leave_duration || 'Full Day'}
-                                                            onChange={(e) => handleLeaveDurationChange(e.target.value)}
-                                                            className="w-full px-4 py-3 bg-white border border-gray-300 rounded-xl text-sm font-medium focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none shadow-sm"
-                                                        >
-                                                            <option value="Full Day">Full Day</option>
-                                                            <option value="Morning Half">Morning Half</option>
-                                                            <option value="Evening Half">Evening Half</option>
-                                                        </select>
-                                                    </div>
-                                                )}
                                             </div>
 
-                                            {/* 2️⃣ From Date */}
+                                            {isCasualLeaveSelected && (
+                                                <div>
+                                                    <label className="block text-xs font-semibold text-gray-700 mb-1.5">
+                                                        Leave Duration
+                                                    </label>
+                                                    <select
+                                                        value={leaveRequest.pr_leave_duration || 'Full Day'}
+                                                        onChange={(e) => handleLeaveDurationChange(e.target.value)}
+                                                        className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-sm font-medium focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none h-[38px]"
+                                                    >
+                                                        <option value="Full Day">Full Day</option>
+                                                        <option value="Morning Half">Morning Half</option>
+                                                        <option value="Evening Half">Evening Half</option>
+                                                    </select>
+                                                </div>
+                                            )}
+
                                             <div>
-                                                <label className="block text-xs font-semibold text-gray-700 mb-2 whitespace-nowrap">
+                                                <label className="block text-xs font-semibold text-gray-700 mb-1.5 whitespace-nowrap">
                                                     From Date
                                                 </label>
                                                 <input
@@ -2089,13 +2110,12 @@ export default function LeaveEntitlementsPage() {
                                                     max="9999-12-31"
                                                     value={leaveRequest.pr_from_date}
                                                     onChange={(e) => handleFromDateChange(e.target.value)}
-                                                    className="w-full px-4 py-3 bg-white border border-gray-300 rounded-xl text-sm font-medium focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+                                                    className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-sm font-medium focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none h-[38px]"
                                                 />
                                             </div>
 
-                                            {/* 3️⃣ To Date */}
                                             <div>
-                                                <label className="block text-xs font-semibold text-gray-700 mb-2 whitespace-nowrap">
+                                                <label className="block text-xs font-semibold text-gray-700 mb-1.5 whitespace-nowrap">
                                                     To Date
                                                 </label>
                                                 <input
@@ -2112,14 +2132,13 @@ export default function LeaveEntitlementsPage() {
                                                             }
                                                         }
                                                     }}
-                                                    className="w-full px-4 py-3 bg-white border border-gray-300 rounded-xl text-sm font-medium focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+                                                    className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-sm font-medium focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none h-[38px]"
                                                 />
                                             </div>
 
-                                            {/* 4️⃣ Status (Only shown if Leave Type requires approval) */}
                                             {isApprovalRequired && (
                                                 <div>
-                                                    <label className="block text-xs font-semibold text-gray-700 mb-2 whitespace-nowrap">
+                                                    <label className="block text-xs font-semibold text-gray-700 mb-1.5 whitespace-nowrap">
                                                         Status
                                                     </label>
                                                     <select
@@ -2127,7 +2146,7 @@ export default function LeaveEntitlementsPage() {
                                                         onChange={(e) =>
                                                             setLeaveRequest({ ...leaveRequest, pr_status: e.target.value })
                                                         }
-                                                        className="w-full px-4 py-3 bg-white border border-gray-300 rounded-xl text-sm font-medium focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+                                                        className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-sm font-medium focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none h-[38px]"
                                                     >
                                                         <option value="PENDING">Pending</option>
                                                         <option value="APPROVED">Approved</option>
@@ -2135,39 +2154,38 @@ export default function LeaveEntitlementsPage() {
                                                     </select>
                                                 </div>
                                             )}
-
-                                            {/* 5️⃣ Apply Button */}
-                                            <div className="flex flex-col justify-end">
-                                                {hasPermission('LEAVE_ENTITLEMENT', 'create') ? (
-                                                    <button
-                                                        onClick={handleApplyLeave}
-                                                        disabled={
-                                                            loading ||
-                                                            !leaveRequest.pr_leave_type_id ||
-                                                            !leaveRequest.pr_from_date ||
-                                                            !leaveRequest.pr_to_date
-                                                        }
-                                                        className="w-full px-6 py-3 bg-gradient-to-r from-blue-600 to-indigo-600 text-white rounded-xl font-semibold text-sm hover:from-blue-700 hover:to-indigo-700 transition-all disabled:opacity-50 disabled:cursor-not-allowed shadow-md hover:shadow-lg"
-                                                    >
-                                                        {loading ? 'Processing...' : 'Apply'}
-                                                    </button>
-                                                ) : (
-                                                    <div className="text-center p-2 text-red-500 font-bold text-[10px] bg-red-50 rounded-lg">
-                                                        NO PERMISSION
-                                                    </div>
-                                                )}
-                                            </div>
                                         </div>
 
-                                        {/* 🔹 Footer */}
-                                        <div className="mt-4 flex items-center gap-2">
-                                            <div className="px-3 py-1.5 bg-blue-100 text-blue-700 rounded-lg">
-                                                <span className="text-lg font-bold">
-                                                    {leaveRequest.pr_total_days}
-                                                </span>
-                                                <span className="text-xs font-semibold ml-1">days</span>
+                                        {/* Footer bar with duration + Apply button */}
+                                        <div className="mt-3.5 pt-3 border-t border-blue-100/80 flex flex-wrap items-center justify-between gap-3">
+                                            <div className="flex items-center gap-2">
+                                                <div className="px-2.5 py-1 bg-blue-100 text-blue-700 rounded-md">
+                                                    <span className="text-sm font-bold">
+                                                        {leaveRequest.pr_total_days}
+                                                    </span>
+                                                    <span className="text-xs font-semibold ml-1">days</span>
+                                                </div>
+                                                <span className="text-xs font-medium text-gray-600">Total duration</span>
                                             </div>
-                                            <span className="text-sm text-gray-600">Total duration</span>
+
+                                            {hasPermission('LEAVE_APPLY', 'create') ? (
+                                                <button
+                                                    onClick={handleApplyLeave}
+                                                    disabled={
+                                                        loading ||
+                                                        !leaveRequest.pr_leave_type_id ||
+                                                        !leaveRequest.pr_from_date ||
+                                                        !leaveRequest.pr_to_date
+                                                    }
+                                                    className="px-6 py-2 bg-gradient-to-r from-blue-600 to-indigo-600 text-white rounded-lg font-semibold text-sm hover:from-blue-700 hover:to-indigo-700 transition-all disabled:opacity-50 disabled:cursor-not-allowed shadow-xs cursor-pointer"
+                                                >
+                                                    {isApplyingLeave ? 'Processing...' : 'Apply Leave'}
+                                                </button>
+                                            ) : (
+                                                <div className="text-center px-3 py-1.5 text-red-500 font-bold text-[10px] bg-red-50 rounded-lg">
+                                                    NO PERMISSION
+                                                </div>
+                                            )}
                                         </div>
                                     </div>
 
@@ -2242,20 +2260,14 @@ export default function LeaveEntitlementsPage() {
                                                             </button>
                                                         </div>
 
-                                                        <div className="grid grid-cols-3 gap-3 mb-4">
+                                                        <div className="grid grid-cols-3 gap-3">
                                                             <div className="bg-blue-50 rounded-lg p-3">
                                                                 <p className="text-xs text-gray-600 font-medium mb-1">Allocated</p>
                                                                 <p className="text-xl font-bold text-blue-700">{ent.pr_total_allocated}</p>
                                                             </div>
                                                             <div className="bg-amber-50 rounded-lg p-3">
                                                                 <p className="text-xs text-gray-600 font-medium mb-1">Used</p>
-                                                                <input
-                                                                    type="number"
-                                                                    min="0"
-                                                                    value={ent.pr_used}
-                                                                    onChange={(e) => handleUpdateLeaveEntitlement(idx, 'pr_used', e.target.value)}
-                                                                    className="w-full bg-transparent border-none text-xl font-bold text-amber-700 focus:outline-none"
-                                                                />
+                                                                <p className="text-xl font-bold text-amber-700">{ent.pr_used}</p>
                                                             </div>
                                                             <div className={`rounded-lg p-3 ${ent.pr_balance < 0 ? 'bg-red-50' : 'bg-emerald-50'}`}>
                                                                 <p className="text-xs text-gray-600 font-medium mb-1">Balance</p>
@@ -2267,46 +2279,6 @@ export default function LeaveEntitlementsPage() {
                                                     </div>
                                                 ))}
                                             </div>
-
-                                            {updatedEntitlements.length > 0 && (
-                                                <div className="bg-gray-50 rounded-xl border border-gray-200 p-5">
-                                                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                                                        <div>
-                                                            <p className="font-medium text-gray-700">Manual adjustments made</p>
-                                                            <p className="text-sm text-gray-500">Click save to update the database</p>
-                                                        </div>
-                                                        <div className="flex gap-3">
-                                                            <button
-                                                                onClick={() => handleSelectEmployee(selectedEmployee)}
-                                                                className="px-5 py-2.5 border border-gray-300 text-gray-700 rounded-lg font-medium hover:bg-gray-50 transition-colors"
-                                                            >
-                                                                Cancel
-                                                            </button>
-                                                            {hasPermission('LEAVE_ENTITLEMENT', 'edit') ? (
-                                                                <button
-                                                                    onClick={handleSaveChanges}
-                                                                    disabled={isSaving}
-                                                                    className="px-5 py-2.5 bg-gradient-to-r from-blue-600 to-indigo-600 text-white rounded-lg font-medium hover:from-blue-700 hover:to-indigo-700 transition-all disabled:opacity-50 flex items-center gap-2"
-                                                                >
-                                                                    {isSaving ? (
-                                                                        <>
-                                                                            <svg className="animate-spin h-4 w-4 text-white" fill="none" viewBox="0 0 24 24">
-                                                                                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                                                                                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
-                                                                            </svg>
-                                                                            Saving...
-                                                                        </>
-                                                                    ) : 'Save Changes'}
-                                                                </button>
-                                                            ) : (
-                                                                <div className="px-5 py-2.5 bg-red-50 text-red-600 border border-red-100 font-bold text-sm rounded-lg flex items-center">
-                                                                    READ ONLY
-                                                                </div>
-                                                            )}
-                                                        </div>
-                                                    </div>
-                                                </div>
-                                            )}
                                         </div>
                                     ) : (
                                         <div className="bg-white border border-gray-200 rounded-xl overflow-hidden">
@@ -2356,7 +2328,7 @@ export default function LeaveEntitlementsPage() {
                                                                 </td>
                                                                 <td className="px-5 py-4 text-center">
                                                                     <div className="flex items-center justify-center gap-2">
-                                                                        {hasPermission('LEAVE_ENTITLEMENT', 'edit') && (
+                                                                        {hasPermission('LEAVE_APPLY', 'edit') && (
                                                                             <button
                                                                                 onClick={() => handleEditLeave(l)}
                                                                                 className="p-1.5 rounded-lg text-blue-600 hover:bg-blue-100 transition duration-200"
@@ -2367,7 +2339,7 @@ export default function LeaveEntitlementsPage() {
                                                                                 </svg>
                                                                             </button>
                                                                         )}
-                                                                        {hasPermission('LEAVE_ENTITLEMENT', 'delete') && (
+                                                                        {hasPermission('LEAVE_APPLY', 'delete') && (
                                                                             <button
                                                                                 onClick={() => handleDeleteLeave(l.pr_leave_request_id, l.pr_leave_name)}
                                                                                 className="p-1.5 rounded-lg text-red-600 hover:bg-red-100 transition duration-200"
@@ -2378,7 +2350,7 @@ export default function LeaveEntitlementsPage() {
                                                                                 </svg>
                                                                             </button>
                                                                         )}
-                                                                        {!hasPermission('LEAVE_ENTITLEMENT', 'edit') && !hasPermission('LEAVE_ENTITLEMENT', 'delete') && (
+                                                                        {!hasPermission('LEAVE_APPLY', 'edit') && !hasPermission('LEAVE_APPLY', 'delete') && (
                                                                             <span className="text-gray-400 text-[10px] font-bold">READ ONLY</span>
                                                                         )}
                                                                     </div>

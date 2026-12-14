@@ -1,8 +1,8 @@
 import { spawn } from 'child_process';
-import path from 'path';
 import fs from 'fs';
 import { resolvePowerShellExe } from '@/lib/zkemkeeper-bridge';
 import type { ZkemkeeperLog } from '@/lib/zkemkeeper-bridge';
+import { resolveDateSyncScriptPath } from '@/lib/zkemkeeper-bridge/sdk-paths';
 
 export interface DateRangeSyncOptions {
   ip: string;
@@ -56,7 +56,7 @@ export async function getAttendanceForDateViaSDK(
     compareWithPullAll = false,
   } = options;
 
-  const scriptPath = path.join(__dirname, 'fetch-attendance-date.ps1');
+  const scriptPath = resolveDateSyncScriptPath('fetch-attendance-date.ps1');
   if (!fs.existsSync(scriptPath)) {
     throw new Error(`Date sync helper script not found at ${scriptPath}`);
   }

@@ -1451,14 +1451,12 @@ export default function AddEmployeePage() {
                     }
                 }
 
-                // 6b. PAN Number (required)
+                  // 6b. PAN Number (optional, validate format if provided)
                 const panVal = (employee.pr_pan_number || '').trim().toUpperCase();
-                if (!panVal) {
-                    errs.push({ field: 'pr_pan_number', message: 'PAN Number is required' });
-                } else if (!/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(panVal)) {
+                if (panVal && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(panVal)) {
                     errs.push({ field: 'pr_pan_number', message: 'Invalid PAN Number format (e.g., ABCDE1234F)' });
                 }
-
+                
                 // 7. Email (optional, validate format if provided)
                 if (employee.pr_email && employee.pr_email.trim()) {
                     const emailResult = validateEmail(employee.pr_email);
@@ -1823,17 +1821,15 @@ export default function AddEmployeePage() {
                 // Automatically navigate to the first failing step
                 setCurrentStep(stepIdx);
 
-                if (stepIdx !== 6) {
-                    let warningMessage = '';
-                    if (stepErrors.length === 1) {
-                        warningMessage = `In "${stepName}" step: ${stepErrors[0].message}`;
-                    } else {
-                        warningMessage = `In "${stepName}" step, the following required fields are not filled:\n\n` +
-                            stepErrors.map(e => `• ${e.message}`).join('\n');
-                    }
-
-                    await showAlert(warningMessage, 'warning', `Validation Warning - ${stepName}`);
+                let warningMessage = '';
+                if (stepErrors.length === 1) {
+                    warningMessage = `In "${stepName}" step: ${stepErrors[0].message}`;
+                } else {
+                    warningMessage = `In "${stepName}" step, the following required fields are not filled:\n\n` +
+                        stepErrors.map(e => `• ${e.message}`).join('\n');
                 }
+
+                await showAlert(warningMessage, 'warning', `Validation Warning - ${stepName}`);
 
                 setTimeout(() => {
                     const firstField = stepErrors[0].field;
@@ -1858,6 +1854,26 @@ export default function AddEmployeePage() {
             const isFormValid = await validateEmployeeForm();
             if (!isFormValid) {
                 return false;
+            }
+            const isDriverEmp = employee.pr_employee_type === 'DRIVER' || employee.pr_salary_type === 'TRIP';
+            if (!isDriverEmp && employee.pr_salary_type && !salaryStructureRef.current?.hasSalaryData()) {
+                const goToSalary = await showConfirm(
+                    'Salary amount (CTC / Rate) is not entered in Step 7 (Salary Details).\n\nWithout a salary amount, this employee will not appear in Salary Calculation.\n\nWould you like to enter Salary Details now?',
+                    'Salary Details Not Entered',
+                    'Enter Salary Now',
+                    'Save Without Salary'
+                );
+                if (goToSalary) {
+                    setCurrentStep(6);
+                    setTimeout(() => {
+                        const el = document.querySelector('[name="ctc"]') as HTMLElement;
+                        if (el) {
+                            el.focus();
+                            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        }
+                    }, 150);
+                    return false;
+                }
             }
         }
 
@@ -1980,6 +1996,9 @@ export default function AddEmployeePage() {
                             setSavedSalarySignature(sig);
                         } else {
                             console.error('Failed to save salary structure:', salaryResult.message);
+                            await showAlert('Employee saved, but failed to save salary structure: ' + (salaryResult.message || 'Unknown error'), 'error');
+                            setLoading(false);
+                            return false;
                         }
                     }
                 }
@@ -2442,7 +2461,7 @@ export default function AddEmployeePage() {
 
                                 <div>
                                     <label className="block text-xs font-bold text-gray-800 mb-1">
-                                        PAN Number <span className="text-red-500">*</span>
+                                        PAN Number
                                     </label>
                                     <input
                                         type="text"
@@ -2452,7 +2471,6 @@ export default function AddEmployeePage() {
                                             ...e,
                                             target: { ...e.target, name: 'pr_pan_number', value: e.target.value.toUpperCase() }
                                         } as React.ChangeEvent<HTMLInputElement>)}
-                                        required
                                         maxLength={10}
                                         placeholder="ABCDE1234F"
                                         className={`w-full px-3 py-1.5 border rounded bg-gray-50/80 focus:bg-white text-gray-900 font-semibold font-mono uppercase text-sm h-[34px] shadow-sm focus:ring-2 focus:ring-purple-500 focus:border-transparent ${errors.pr_pan_number ? 'border-red-500 bg-red-50' : 'border-gray-300'}`}
@@ -2470,7 +2488,6 @@ export default function AddEmployeePage() {
                                         name="pr_phone"
                                         value={employee.pr_phone}
                                         onChange={handleEmployeeChange}
-                                        required
                                         maxLength={10}
                                         placeholder="1234567890"
                                         className={`w-full px-3 py-1.5 border rounded bg-gray-50/80 focus:bg-white text-gray-900 font-semibold text-sm h-[34px] shadow-sm focus:ring-2 focus:ring-purple-500 focus:border-transparent ${errors.pr_phone ? 'border-red-500 bg-red-50' : 'border-gray-300'}`}

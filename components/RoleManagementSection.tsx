@@ -8,11 +8,11 @@ import { useModal } from "@/components/ModalProvider";
 
 const MODULE_GROUP_MAPPING: Record<string, string[]> = {
   'Master': ['EMPLOYEE', 'COMPANY', 'LEAVE_TYPE', 'DESIGNATION', 'SHIFT_MANAGEMENT', 'DEPARTMENT', 'SUB_DEPARTMENT', 'PERMISSION_MASTER', 'IMPORT'],
-  'Settings': ['LEAVE_ALLOCATION', 'ROLE_PERMISSION', 'USERS', 'RULES', 'BACKUP_RESTORE', 'LICENSE'],
-  'Process - Entry': ['BIOMETRIC', 'MANUAL_ATTENDANCE', 'SHIFT_ASSIGNMENT', 'OVERTIME_HOURS', 'ADVANCE_DEDUCTION', 'LEAVE_ENTITLEMENT', 'LEAVE_REQUEST', 'MY_LEAVE', 'MESS_WHATSAPP', 'TRANSFER_EMPLOYEE', 'PERMISSIONS', 'DRIVER_TRIPS'],
+  'Settings': ['LEAVE_ALLOCATION', 'ROLE_PERMISSION', 'USERS', 'RULES', 'OT_RULES', 'BACKUP_RESTORE', 'LICENSE'],
+  'Process - Entry': ['BIOMETRIC', 'MANUAL_ATTENDANCE', 'SHIFT_ASSIGNMENT', 'OVERTIME_HOURS', 'ADVANCE_DEDUCTION', 'LEAVE_APPLY', 'EMPLOYEE_LEAVE_ALLOCATION', 'LEAVE_REQUEST', 'MY_LEAVE', 'ITD', 'MESS_WHATSAPP', 'TRANSFER_EMPLOYEE', 'PERMISSIONS', 'DRIVER_TRIPS'],
   'Salary Process': ['SALARY_STRUCTURE', 'PAYROLL', 'SALARY_CALCULATION', 'CALCULATE_PAYROLL', 'CALCULATE_WEEKLY', 'CALCULATE_DAILY', 'CALCULATE_HOURLY', 'CONSOLIDATED_SALARY_SLIP'],
-  'Enquiry / Reports': ['OT_AMOUNT', 'ADVANCE_REPORT', 'PF_REPORT', 'SPLIT_AMOUNT', 'TRANSFER_HISTORY', 'DEPARTMENT_HISTORY', 'ATTENDANCE_RECORDS'],
-  'Mobile Application Access': ['MOBILE_ACCESS', 'MOBILE_REGISTRATION'],
+  'Enquiry / Reports': ['OT_AMOUNT', 'ADVANCE_REPORT', 'PF_REPORT', 'TDS_REPORT', 'SPLIT_AMOUNT', 'TRANSFER_HISTORY', 'DEPARTMENT_HISTORY', 'ATTENDANCE_RECORDS'],
+  'Mobile Application Access': ['MOBILE_ACCESS'],
   'Reports & Dashboard': ['DASHBOARD', 'REPORTS'],
   'Other': []
 };
@@ -32,6 +32,7 @@ const MODULE_DISPLAY_LABELS: Record<string, string> = {
   ROLE_PERMISSION: 'Role Management',
   USER_MANAGEMENT: 'User Management',
   RULES: 'Late Penalty Rule',
+  OT_RULES: 'OT Rule',
   BACKUP_RESTORE: 'Backup and Restore',
   ATTENDANCE: 'Attendance',
   BIOMETRIC: 'Bio-metric Sync',
@@ -39,9 +40,11 @@ const MODULE_DISPLAY_LABELS: Record<string, string> = {
   SHIFT_ASSIGNMENT: 'Shift Change / Assignment',
   OVERTIME_HOURS: 'OT Entry',
   ADVANCE_DEDUCTION: 'Advance & Deduction',
-  LEAVE_ENTITLEMENT: 'Leave Updates',
+  LEAVE_APPLY: 'Leave Apply',
+  EMPLOYEE_LEAVE_ALLOCATION: 'Leave Allocation',
   LEAVE_REQUEST: 'Leave Approval (Team)',
   MY_LEAVE: 'Personal Leave (My Leave)',
+  ITD: 'Income Tax Declarations',
   MESS_WHATSAPP: 'Mess Whatsapp Alert',
   TRANSFER_EMPLOYEE: 'Employee Transfers',
   PERMISSIONS: 'Permission Management',
@@ -57,6 +60,7 @@ const MODULE_DISPLAY_LABELS: Record<string, string> = {
   OT_AMOUNT: 'OT Report',
   ADVANCE_REPORT: 'Advance Report',
   PF_REPORT: 'PF Report',
+  TDS_REPORT: 'TDS Report',
   SPLIT_AMOUNT: 'Split Amount',
   TRANSFER_HISTORY: 'Transfer History',
   DEPARTMENT_HISTORY: 'Department History',
@@ -120,7 +124,7 @@ export default function RoleManagementSection({
   }, []);
 
   const modulesGrouped = useMemo(() => {
-    const DEPRECATED_MODULES = new Set(['ADD_EMPLOYEE', 'OT_RULES', 'INCENTIVE', 'ATTENDANCE', 'OT_MANAGEMENT', 'ITD', 'PERMISSION_REPORT', 'SHIFT_DETAILS', 'DEVICE_SETUP', 'LEAVE', 'TRIP']);
+    const DEPRECATED_MODULES = new Set(['ADD_EMPLOYEE', 'INCENTIVE', 'ATTENDANCE', 'OT_MANAGEMENT', 'PERMISSION_REPORT', 'SHIFT_DETAILS', 'DEVICE_SETUP', 'LEAVE', 'TRIP']);
     const groups: { [key: string]: any[] } = {};
     
     Object.keys(MODULE_GROUP_MAPPING).forEach(key => {

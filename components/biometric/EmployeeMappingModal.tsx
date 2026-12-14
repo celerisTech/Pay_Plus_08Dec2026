@@ -197,12 +197,11 @@ export default function EmployeeMappingModal({
 
       if (!q) return true;
       const matchName = emp.name.toLowerCase().includes(q);
-      const matchCode = emp.employeeCode.toLowerCase().includes(q);
       const matchId = String(emp.employeeId).includes(q);
       const bioId = draftMappings[emp.employeeId];
       const matchBioId = bioId ? bioId.toLowerCase().includes(q) : false;
 
-      return matchName || matchCode || matchId || matchBioId;
+      return matchName || matchId || matchBioId;
     });
   }, [employees, employeeStatusMap, filterStatus, searchQuery, draftMappings]);
 
@@ -502,7 +501,7 @@ export default function EmployeeMappingModal({
                             <div className="min-w-0 flex-1">
                               <div className="font-bold text-slate-900 truncate" title={emp.name}>{emp.name}</div>
                               <div className="text-[11px] text-slate-500 font-mono mt-0.5 truncate">
-                                Code: <span className="font-semibold text-slate-700">{emp.employeeCode}</span> • PayPlus ID: <span className="font-semibold text-slate-700">#{emp.employeeId}</span>
+                                PayPlus ID: <span className="font-semibold text-slate-700">#{emp.employeeId}</span>
                               </div>
                             </div>
                             <div className="shrink-0 text-right">
@@ -1024,7 +1023,7 @@ export default function EmployeeMappingModal({
                   <thead className="bg-gray-50 text-xs text-gray-600 font-bold uppercase sticky top-0 border-b border-gray-200">
                     <tr>
                       <th className="p-3 text-left">PayPlus Employee</th>
-                      <th className="p-3 text-left">Code</th>
+                      <th className="p-3 text-left">Employee ID</th>
                       <th className="p-3 text-left">Saved ID</th>
                       <th className="p-3 text-left">New Target ID</th>
                       <th className="p-3 text-left">Device Name</th>
@@ -1040,7 +1039,7 @@ export default function EmployeeMappingModal({
                       return (
                         <tr key={emp.employeeId} className={hasChanged ? 'bg-amber-50/60 font-semibold' : ''}>
                           <td className="p-3">#{emp.employeeId} · {emp.name}</td>
-                          <td className="p-3 font-mono text-gray-600">{emp.employeeCode}</td>
+                          <td className="p-3 font-mono text-gray-600">#{emp.employeeId}</td>
                           <td className="p-3 font-mono text-gray-400">{oldId || '—'}</td>
                           <td className="p-3 font-mono">
                             {newId ? (

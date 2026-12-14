@@ -6,6 +6,7 @@ import { RowDataPacket } from 'mysql2';
 import { formatEmployeeName } from '@/lib/utils/employeeFilter';
 import { sqlEmployeeJoinOn } from '@/lib/utils/employeeSql';
 import { verifyAuth, checkPermission } from '../../../utils/auth';
+import { applyNetPayableRounding } from '@/lib/payroll-calculator';
 
 export const dynamic = 'force-dynamic';
 
@@ -197,7 +198,7 @@ export async function POST(request: NextRequest) {
             if (!includeAdvanceGiven) {
                 rawGross = Math.max(0, rawGross - (parseFloat(emp.pr_advance_payment) || 0));
             }
-            const grossWages = Math.round(rawGross);
+            const grossWages = applyNetPayableRounding(rawGross, emp.pr_net_payable_rounding ?? data.company?.pr_net_payable_rounding);
 
             const pf = Math.round(parseFloat(emp.pr_pf_employee) || 0);
             const esi = Math.round(parseFloat(emp.pr_esi_employee) || 0);
@@ -218,12 +219,12 @@ export async function POST(request: NextRequest) {
                     rawDeductions - (parseFloat(emp.pr_advance_deduction) || 0) - (parseFloat(emp.pr_mess_fees) || 0)
                 );
             }
-            const deductions = Math.round(rawDeductions);
+            const deductions = Math.round(rawDeductions * 100) / 100;
 
             const allOptionsDefault = includeOT && includeAdvanceGiven && includeAdvanceDeduction;
             const net = allOptionsDefault && emp.pr_net_salary !== undefined && emp.pr_net_salary !== null
-                ? Math.round(parseFloat(emp.pr_net_salary) || 0)
-                : Math.max(0, grossWages - deductions);
+                ? Math.round((parseFloat(emp.pr_net_salary) || 0) * 100) / 100
+                : applyNetPayableRounding(Math.max(0, rawGross - rawDeductions), emp.pr_net_payable_rounding ?? data.company?.pr_net_payable_rounding);
 
             // Dynamic balance advance (Outstanding Balance)
             let balanceAdvance = 0;
@@ -694,27 +695,27 @@ export async function POST(request: NextRequest) {
 
         // Column widths tuned so no header word breaks mid-word
         ws['!cols'] = [
-            { wch: 7 },     // A: Sl.No
-            { wch: 35 },    // B: Name of the Employee
-            { wch: 20.5 },  // C: PF UAN NUMBER
-            { wch: 34 },    // D: PF NUMBER
-            { wch: 16 },    // E: ESI NUMBER
-            { wch: 13 },    // F: No.of Days Worked
-            { wch: 15 },    // G: Monthly Rate of Wages
-            { wch: 12 },    // H: daily rate
-            { wch: 13 },    // I: Basic Wages
-            { wch: 15 },    // J: Dearness Allowance
-            { wch: 14 },    // K: Basic + D.A
-            { wch: 5.2 },   // L: Spacer
-            { wch: 14 },    // M: TOTAL WAGES
-            { wch: 14 },    // N: Provident Fund
-            { wch: 9 },     // O: E.S.I
-            { wch: 10 },    // P: Debit note
-            { wch: 13 },    // Q: Advance Loan
-            { wch: 15 },    // R: Total Deductions
-            { wch: 14 },    // S: BALANCE ADVANCE
-            { wch: 15 },    // T: Net Wages Paid
-            { wch: 15 },    // U: Signature of the Employee
+            { wch: 7 },                   // A: Sl.No
+            { wch: 35 },                  // B: Name of the Employee
+            { wch: 20.5, hidden: true },  // C: PF UAN NUMBER
+            { wch: 34, hidden: true },    // D: PF NUMBER
+            { wch: 16, hidden: true },    // E: ESI NUMBER
+            { wch: 13 },                  // F: No.of Days Worked
+            { wch: 15 },                  // G: Monthly Rate of Wages
+            { wch: 12 },                  // H: daily rate
+            { wch: 13 },                  // I: Basic Wages
+            { wch: 15 },                  // J: Dearness Allowance
+            { wch: 14 },                  // K: Basic + D.A
+            { wch: 5.2, hidden: true },   // L: Spacer
+            { wch: 14 },                  // M: TOTAL WAGES
+            { wch: 14 },                  // N: Provident Fund
+            { wch: 9 },                   // O: E.S.I
+            { wch: 10, hidden: true },    // P: Debit note
+            { wch: 13 },                  // Q: Advance Loan
+            { wch: 15 },                  // R: Total Deductions
+            { wch: 14 },                  // S: BALANCE ADVANCE
+            { wch: 15 },                  // T: Net Wages Paid
+            { wch: 15 },                  // U: Signature of the Employee
         ];
 
         // Row heights

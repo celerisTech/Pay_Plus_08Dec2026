@@ -10,6 +10,7 @@ import { authenticatedFetch } from "@/app/utils/authHelper";
 import { matchesEmployeeFilter, getEmployeeDisplayName } from "@/lib/utils/employeeFilter";
 import { EMPLOYEE_TEMPLATE_HEADERS } from "@/lib/utils/excelEmployeeParser";
 import { loadJsPdf, loadStyledXlsx } from "@/lib/lazy-export-libs";
+import { useModal } from "@/components/ModalProvider";
 
 function getStoredCompanyId(): string {
     if (typeof window === 'undefined') return '';
@@ -160,6 +161,10 @@ export default function EmployeeMasterView({
 }: EmployeeMasterViewProps) {
     const router = useRouter();
     const { hasPermission } = usePermissions();
+    const { showAlert, showConfirm } = useModal();
+    const canDeleteEmployees = hasPermission('EMPLOYEE', 'delete');
+    const [selectedEmployeeIds, setSelectedEmployeeIds] = useState<Set<number>>(new Set());
+    const [bulkDeleting, setBulkDeleting] = useState(false);
     const [deletePopup, setDeletePopup] = useState<{
         employee: Employee;
         phase: 'confirm' | 'deleting' | 'success' | 'error';
@@ -566,6 +571,7 @@ export default function EmployeeMasterView({
         setSelectedDepartmentId('');
         setSelectedSubdepartmentId('');
         setSelectedDesignationId('');
+        setSelectedEmployeeIds(new Set());
         setSelectedStatus('ACTIVE');
         setSearchQuery('');
     };
@@ -668,6 +674,78 @@ export default function EmployeeMasterView({
     const paginatedEmployees = useMemo(() => {
         return filteredEmployees.slice(startIndex, endIndex);
     }, [filteredEmployees, startIndex, endIndex]);
+
+    const pageEmployeeIds = useMemo(
+        () => paginatedEmployees.map(emp => emp.id).filter((id): id is number => Boolean(id)),
+        [paginatedEmployees]
+    );
+    const allPageSelected = pageEmployeeIds.length > 0 && pageEmployeeIds.every(id => selectedEmployeeIds.has(id));
+    const somePageSelected = !allPageSelected && pageEmployeeIds.some(id => selectedEmployeeIds.has(id));
+
+    const toggleSelectEmployee = useCallback((empId: number) => {
+        setSelectedEmployeeIds(prev => {
+            const next = new Set(prev);
+            if (next.has(empId)) next.delete(empId);
+            else next.add(empId);
+            return next;
+        });
+    }, []);
+
+    const toggleSelectPage = useCallback(() => {
+        setSelectedEmployeeIds(prev => {
+            const next = new Set(prev);
+            if (allPageSelected) {
+                for (const id of pageEmployeeIds) next.delete(id);
+            } else {
+                for (const id of pageEmployeeIds) next.add(id);
+            }
+            return next;
+        });
+    }, [allPageSelected, pageEmployeeIds]);
+
+    const selectAllFilteredEmployees = useCallback(() => {
+        setSelectedEmployeeIds(new Set(filteredEmployees.map(e => e.id).filter((id): id is number => Boolean(id))));
+    }, [filteredEmployees]);
+
+    const clearSelectedEmployees = useCallback(() => {
+        setSelectedEmployeeIds(new Set());
+    }, []);
+
+    const handleBulkDelete = async () => {
+        if (!canDeleteEmployees || selectedEmployeeIds.size === 0 || bulkDeleting) return;
+        const count = selectedEmployeeIds.size;
+        const confirmed = await showConfirm(
+            `Are you sure you want to permanently delete ${count} selected employee${count !== 1 ? 's' : ''}?\n\nThis will also remove their attendance, payroll, leave, and salary records. This action cannot be undone.`,
+            `Delete ${count} Employee${count !== 1 ? 's' : ''}`,
+            'Delete Selected',
+            'Cancel'
+        );
+        if (!confirmed) return;
+
+        setBulkDeleting(true);
+        try {
+            const ids = Array.from(selectedEmployeeIds);
+            const res = await authenticatedFetch('/api/employee/bulk-delete', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ids }),
+            });
+            const result = await res.json();
+            if (result.success) {
+                const deletedSet = new Set<number>(Array.isArray(result.deletedIds) ? result.deletedIds : ids);
+                setEmployees(prev => prev.filter(emp => !deletedSet.has(emp.id)));
+                setSelectedEmployeeIds(new Set());
+                clearApiCache('/api/employee');
+                await showAlert(result.message || `Deleted ${deletedSet.size} employee(s) successfully!`, 'success');
+            } else {
+                await showAlert(result.message || 'Failed to delete selected employees.', 'error');
+            }
+        } catch (err: any) {
+            await showAlert(err?.message || 'Error deleting selected employees.', 'error');
+        } finally {
+            setBulkDeleting(false);
+        }
+    };
 
     useEffect(() => {
         if (!showExportMenu) return;
@@ -925,9 +1003,25 @@ export default function EmployeeMasterView({
                 className={
                     deletingEmployeeId === emp.id
                         ? "bg-blue-50/80 opacity-50 pointer-events-none transition-all duration-300"
+                        : selectedEmployeeIds.has(emp.id)
+                        ? "bg-blue-50/70 hover:bg-blue-100/60 cursor-pointer transition-colors group"
                         : "hover:bg-blue-50/50 cursor-pointer transition-colors group"
                 }
             >
+                {canDeleteEmployees && (
+                    <td
+                        className="px-3 py-2 border-r border-gray-300 text-center w-10"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <input
+                            type="checkbox"
+                            aria-label={`Select ${emp.pr_first_name || ''} ${emp.pr_last_name || ''}`}
+                            checked={selectedEmployeeIds.has(emp.id)}
+                            onChange={() => toggleSelectEmployee(emp.id)}
+                            className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 cursor-pointer align-middle"
+                        />
+                    </td>
+                )}
                 <td className="px-3 py-2 border-r border-gray-300 text-sm font-medium text-gray-700 text-center">
                     {startIndex + index + 1}
                 </td>
@@ -1047,7 +1141,7 @@ export default function EmployeeMasterView({
                 </td>
             </tr>
         ));
-    }, [paginatedEmployees, startIndex, router, hasPermission, openDeleteModal, deletingEmployeeId]);
+    }, [paginatedEmployees, startIndex, router, hasPermission, openDeleteModal, deletingEmployeeId, canDeleteEmployees, selectedEmployeeIds, toggleSelectEmployee]);
 
     if (!hasPermission('EMPLOYEE', 'view')) {
         return (
@@ -1134,6 +1228,29 @@ export default function EmployeeMasterView({
                             </div>
                         )}
                     </div>
+                    {canDeleteEmployees && selectedEmployeeIds.size > 0 && (
+                        <div className="flex items-center gap-1.5">
+                            <button
+                                type="button"
+                                onClick={handleBulkDelete}
+                                disabled={bulkDeleting}
+                                className="px-3 py-1.5 bg-red-600 hover:bg-red-700 disabled:bg-red-300 text-white text-xs sm:text-sm font-semibold rounded shadow-2xs transition-colors flex items-center gap-1.5 cursor-pointer"
+                            >
+                                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                                </svg>
+                                <span>{bulkDeleting ? 'Deleting...' : `Delete Selected (${selectedEmployeeIds.size})`}</span>
+                            </button>
+                            <button
+                                type="button"
+                                onClick={clearSelectedEmployees}
+                                disabled={bulkDeleting}
+                                className="px-2 py-1.5 bg-white hover:bg-gray-100 text-gray-700 border border-gray-300 text-xs font-semibold rounded shadow-2xs transition-colors cursor-pointer"
+                            >
+                                Clear
+                            </button>
+                        </div>
+                    )}
                     {hasPermission('EMPLOYEE', 'create') && (
                         <button
                             type="button"
@@ -1305,11 +1422,39 @@ export default function EmployeeMasterView({
                             Showing {totalItems > 0 ? startIndex + 1 : 0}–{endIndex} of {totalItems}
                         </span>
                     </div>
+                    {canDeleteEmployees && allPageSelected && filteredEmployees.length > pageEmployeeIds.length && selectedEmployeeIds.size < filteredEmployees.length && (
+                        <div className="bg-blue-50 border-b border-blue-200 px-3.5 py-1.5 flex items-center justify-between text-xs text-blue-900">
+                            <span>
+                                All {pageEmployeeIds.length} employees on this page are selected.
+                            </span>
+                            <button
+                                type="button"
+                                onClick={selectAllFilteredEmployees}
+                                className="font-bold text-blue-700 hover:underline cursor-pointer"
+                            >
+                                Select all {filteredEmployees.length} matching employees
+                            </button>
+                        </div>
+                    )}
                     {/* Desktop Table View (>= 768px) */}
                     <div className="overflow-x-auto hidden md:block">
                         <table className="w-full text-left border-collapse">
                             <thead className="bg-gray-100 border-b border-gray-300">
                                 <tr>
+                                    {canDeleteEmployees && (
+                                        <th className="px-3 py-2 border-r border-gray-300 text-center w-10">
+                                            <input
+                                                type="checkbox"
+                                                aria-label="Select all employees on this page"
+                                                checked={allPageSelected}
+                                                ref={(el) => {
+                                                    if (el) el.indeterminate = somePageSelected;
+                                                }}
+                                                onChange={toggleSelectPage}
+                                                className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 cursor-pointer align-middle"
+                                            />
+                                        </th>
+                                    )}
                                     <th className="px-3 py-2 text-xs font-bold text-blue-700 uppercase tracking-wider border-r border-gray-300 text-center">S.NO</th>
                                     <th className="px-3 py-2 text-xs font-bold text-blue-700 uppercase tracking-wider border-r border-gray-300">EMP ID</th>
                                     <th className="px-3 py-2 text-xs font-bold text-blue-700 uppercase tracking-wider border-r border-gray-300">NAME</th>
@@ -1335,12 +1480,23 @@ export default function EmployeeMasterView({
                         {paginatedEmployees.map(emp => (
                             <div key={emp.id} className="p-4 space-y-2.5 bg-white hover:bg-gray-50 transition-colors">
                                 <div className="flex items-center justify-between">
-                                    <div>
-                                        <div className="text-sm font-bold text-gray-900">
-                                            {emp.pr_first_name} {emp.pr_middle_name || ''} {emp.pr_last_name}
-                                        </div>
-                                        <div className="text-xs text-blue-600 font-semibold">
-                                            ID: {emp.pr_employee_id}
+                                    <div className="flex items-center gap-2.5">
+                                        {canDeleteEmployees && (
+                                            <input
+                                                type="checkbox"
+                                                aria-label={`Select ${emp.pr_first_name || ''} ${emp.pr_last_name || ''}`}
+                                                checked={selectedEmployeeIds.has(emp.id)}
+                                                onChange={() => toggleSelectEmployee(emp.id)}
+                                                className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0"
+                                            />
+                                        )}
+                                        <div>
+                                            <div className="text-sm font-bold text-gray-900">
+                                                {emp.pr_first_name} {emp.pr_middle_name || ''} {emp.pr_last_name}
+                                            </div>
+                                            <div className="text-xs text-blue-600 font-semibold">
+                                                ID: {emp.pr_employee_id}
+                                            </div>
                                         </div>
                                     </div>
                                     {(() => {

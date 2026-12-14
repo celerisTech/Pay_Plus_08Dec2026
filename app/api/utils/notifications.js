@@ -54,14 +54,14 @@ export async function createNotification({
     try {
         await ensureNotificationsTable();
 
-        // Prevent duplicate delivery for exact same event within short window
+        // Prevent duplicate delivery for exact same event (same title & message)
         if (relatedId) {
             const userCond = userId ? 'pr_user_id = ?' : 'pr_user_id IS NULL';
             const empCond = employeeId ? 'pr_employee_id = ?' : 'pr_employee_id IS NULL';
             const queryParams = [];
             if (userId) queryParams.push(userId);
             if (employeeId) queryParams.push(employeeId);
-            queryParams.push(companyId, category, title, relatedId);
+            queryParams.push(companyId, category, title, message, relatedId);
 
             const existing = await executeQuery(`
                 SELECT pr_notification_id FROM pr_notifications
@@ -69,6 +69,7 @@ export async function createNotification({
                   AND (pr_company_id = ? OR pr_company_id IS NULL)
                   AND pr_category = ?
                   AND pr_title = ?
+                  AND pr_message = ?
                   AND pr_related_id = ?
                   AND pr_is_deleted = 0
                 LIMIT 1

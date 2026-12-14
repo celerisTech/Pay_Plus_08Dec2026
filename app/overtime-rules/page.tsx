@@ -71,6 +71,7 @@ interface Employee {
     pr_last_name?: string;
     pr_company_id?: number;
     pr_ot_applicable?: string;
+    pr_ot_date?: string | null;
     pr_is_active?: number;
     pr_employment_status?: string;
     pr_department_id?: number;
@@ -278,6 +279,26 @@ export default function OTRulesPage() {
     const [modalEmpSearchQuery, setModalEmpSearchQuery] = useState("");
     const [showHistoryModal, setShowHistoryModal] = useState(false);
     const [historyEmployeeTarget, setHistoryEmployeeTarget] = useState<{ id: number; name: string } | null>(null);
+    const [employeeActivityLogs, setEmployeeActivityLogs] = useState<Array<{ id?: number; pr_log_id?: number; action_type?: string; old_data?: string | null; new_data?: string | null; pr_new_value?: string | null; pr_created_at?: string; created_at?: string }>>([]);
+
+    useEffect(() => {
+        if (!showHistoryModal || !historyEmployeeTarget) {
+            setEmployeeActivityLogs([]);
+            return;
+        }
+        let cancelled = false;
+        authenticatedFetch(`/api/overtime-rules?companyId=${selectedCompanyId}&historyEmployeeId=${historyEmployeeTarget.id}`)
+            .then((r) => r.json())
+            .then((d) => {
+                if (!cancelled && d?.success && Array.isArray(d.activityLogs)) {
+                    setEmployeeActivityLogs(d.activityLogs);
+                }
+            })
+            .catch(() => {});
+        return () => {
+            cancelled = true;
+        };
+    }, [showHistoryModal, historyEmployeeTarget, selectedCompanyId]);
     const [displayDate, setDisplayDate] = useState("");
     const [calendarOpen, setCalendarOpen] = useState(false);
     const [calendarViewDate, setCalendarViewDate] = useState<{ year: number; month: number }>(() => {
@@ -402,7 +423,7 @@ export default function OTRulesPage() {
 
     const fetchEmployees = async (companyId: number) => {
         try {
-            const res = await authenticatedFetch(`/api/employee?companyId=${companyId}&exclude_photo=true`);
+            const res = await authenticatedFetch(`/api/employee?companyId=${companyId}&exclude_photo=true&limit=all&include_drivers=true`);
             const data = await res.json();
             if (data.success) {
                 setEmployees(data.data || []);
@@ -1039,10 +1060,26 @@ export default function OTRulesPage() {
 
     const selectedEmployeeHistoryRules = useMemo(() => {
         if (!historyEmployeeTarget) return [];
-        return sortRulesNewestFirst(
+        const empRules = sortRulesNewestFirst(
             rules.filter(r => String(r.pr_employee_id) === String(historyEmployeeTarget.id))
         );
-    }, [rules, historyEmployeeTarget]);
+        const hasActiveIndividual = empRules.some(r => isActiveRuleRow(r));
+        if (!hasActiveIndividual) {
+            const targetEmp = employees.find(e => String(e.pr_employee_id) === String(historyEmployeeTarget.id));
+            const isOtYes = String(targetEmp?.pr_ot_applicable || '').trim().toUpperCase() === 'YES';
+            const activeCompanyRule = rules.find(r => !r.pr_employee_id && isActiveRuleRow(r));
+            if (activeCompanyRule) {
+                const empEnabledDate = targetEmp?.pr_ot_date ? String(targetEmp.pr_ot_date).split('T')[0] : null;
+                const companyRuleForEmp = {
+                    ...activeCompanyRule,
+                    ...(empEnabledDate ? { pr_ot_date: empEnabledDate } : {}),
+                    ...(isOtYes ? {} : { pr_is_active: 0, pr_ot_applicable: 'NO' }),
+                };
+                return [companyRuleForEmp, ...empRules];
+            }
+        }
+        return empRules;
+    }, [rules, employees, historyEmployeeTarget]);
 
     const activeCompanyObj = companies.find(c => String(c.pr_company_id) === selectedCompanyId) || companies[0];
 
@@ -1617,6 +1654,40 @@ export default function OTRulesPage() {
                                     )}
                                 </tbody>
                             </table>
+
+                            {false && historyEmployeeTarget && employeeActivityLogs.length > 0 && (
+                                <div className="border-t border-slate-200 px-4 py-4 bg-slate-50/50">
+                                    <h4 className="text-xs font-bold text-slate-600 uppercase tracking-wider mb-2.5">
+                                        Enable / Disable Activity History
+                                    </h4>
+                                    <div className="space-y-1.5">
+                                        {employeeActivityLogs.map((log, idx) => {
+                                            let newVal: { pr_ot_applicable?: string; pr_ot_date?: string } = {};
+                                            try {
+                                                const rawNew = log.new_data ?? log.pr_new_value;
+                                                newVal = typeof rawNew === 'string' ? JSON.parse(rawNew) : (rawNew || {});
+                                            } catch {}
+                                            const isEnabled = String(newVal.pr_ot_applicable || '').toUpperCase() === 'YES';
+                                            const dateStr = newVal.pr_ot_date ? String(newVal.pr_ot_date).split('T')[0] : null;
+                                            const tsRaw = log.pr_created_at || log.created_at;
+                                            const ts = tsRaw ? new Date(tsRaw).toLocaleString() : '';
+                                            return (
+                                                <div key={log.id ?? log.pr_log_id ?? idx} className="flex items-center justify-between text-xs bg-white border border-slate-200 rounded-lg px-3 py-2">
+                                                    <div className="flex items-center gap-2">
+                                                        <span className={`px-2 py-0.5 rounded-full font-bold ${isEnabled ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>
+                                                            {isEnabled ? 'Active' : 'Inactive'}
+                                                        </span>
+                                                        {isEnabled && dateStr && (
+                                                            <span className="text-slate-600 font-mono">Effective: {dateStr}</span>
+                                                        )}
+                                                    </div>
+                                                    <span className="text-slate-400">{ts}</span>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            )}
                         </div>
 
                         {/* Mobile Card View for Company / Employee Rules */}
@@ -2009,17 +2080,33 @@ export default function OTRulesPage() {
                                                             )}
                                                         </td>
                                                         <td className="px-5 py-3.5 whitespace-nowrap text-right">
-                                                            {hasPermission('OT_RULES', 'create') && (
+                                                            <div className="inline-flex items-center justify-end gap-1.5">
                                                                 <button
                                                                     type="button"
-                                                                    onClick={() => handleOpenModalForEmployees([emp.pr_employee_id])}
-                                                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-bold text-blue-600 bg-blue-50 hover:bg-blue-100 border border-blue-100 rounded-lg transition-colors cursor-pointer"
-                                                                    title="Create individual rule for this employee"
+                                                                    onClick={() => {
+                                                                        setHistoryEmployeeTarget({
+                                                                            id: Number(emp.pr_employee_id),
+                                                                            name: getEmployeeDisplayName(emp),
+                                                                        });
+                                                                        setShowHistoryModal(true);
+                                                                    }}
+                                                                    className="p-1.5 text-slate-500 hover:text-slate-700 hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors cursor-pointer"
+                                                                    title="View OT Rules History"
                                                                 >
-                                                                    <Plus className="w-3.5 h-3.5" />
-                                                                    <span>Custom Rule</span>
+                                                                    <History className="w-3.5 h-3.5" />
                                                                 </button>
-                                                            )}
+                                                                {hasPermission('OT_RULES', 'create') && (
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => handleOpenModalForEmployees([emp.pr_employee_id])}
+                                                                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-bold text-blue-600 bg-blue-50 hover:bg-blue-100 border border-blue-100 rounded-lg transition-colors cursor-pointer"
+                                                                        title="Create individual rule for this employee"
+                                                                    >
+                                                                        <Plus className="w-3.5 h-3.5" />
+                                                                        <span>Custom Rule</span>
+                                                                    </button>
+                                                                )}
+                                                            </div>
                                                         </td>
                                                     </tr>
                                                 );
@@ -2081,7 +2168,7 @@ export default function OTRulesPage() {
                                                                 {getEmployeeDisplayName(emp)}
                                                             </p>
                                                             <p className="text-xs text-slate-500">
-                                                                ID: {emp.pr_employee_id}{emp.pr_employee_code ? ` • ${emp.pr_employee_code}` : ''}
+                                                                ID: {emp.pr_employee_id}
                                                             </p>
                                                         </div>
                                                     </div>
@@ -2889,17 +2976,19 @@ export default function OTRulesPage() {
                                 ? 'OT will be enabled for the selected employees. Employees without an active individual rule will follow the current Company OT Rule.'
                                 : 'OT will be disabled for the selected employees. Any active individual OT rules for these employees will be permanently stopped.'}
                         </p>
-                        <div className="mb-5 text-left">
-                            <label className="block text-xs font-bold text-slate-700 mb-1">
-                                Effective From Date <span className="text-rose-500">*</span>
-                            </label>
-                            <input
-                                type="date"
-                                value={bulkEffectiveDate}
-                                onChange={(e) => setBulkEffectiveDate(e.target.value)}
-                                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl text-slate-900 bg-white focus:border-blue-500 outline-none"
-                            />
-                        </div>
+                        {bulkConfirmModal.otApplicable === 'YES' && (
+                            <div className="mb-5 text-left">
+                                <label className="block text-xs font-bold text-slate-700 mb-1">
+                                    Effective From Date <span className="text-rose-500">*</span>
+                                </label>
+                                <input
+                                    type="date"
+                                    value={bulkEffectiveDate}
+                                    onChange={(e) => setBulkEffectiveDate(e.target.value)}
+                                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl text-slate-900 bg-white focus:border-blue-500 outline-none"
+                                />
+                            </div>
+                        )}
                         <div className="flex items-center justify-center gap-3">
                             <button
                                 type="button"
@@ -3020,8 +3109,9 @@ export default function OTRulesPage() {
                                 <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 z-10">
                                     <tr>
                                         <th className="px-4 py-3 text-xs font-bold text-slate-500 uppercase tracking-wider">Status</th>
-                                        <th className="px-4 py-3 text-xs font-bold text-slate-500 uppercase tracking-wider">Employee Name(s)</th>
-                                        <th className="px-4 py-3 text-xs font-bold text-slate-500 uppercase tracking-wider">Effective From</th>
+                                        <th className="px-4 py-3 text-xs font-bold text-slate-500 uppercase tracking-wider">
+                                            {historyEmployeeTarget ? 'Enabled Date' : 'Effective From'}
+                                        </th>
                                         <th className="px-4 py-3 text-xs font-bold text-slate-500 uppercase tracking-wider">Min Working</th>
                                         <th className="px-4 py-3 text-xs font-bold text-slate-500 uppercase tracking-wider">Max OT</th>
                                         <th className="px-4 py-3 text-xs font-bold text-slate-500 uppercase tracking-wider">OT Rate/Hr</th>
@@ -3055,34 +3145,6 @@ export default function OTRulesPage() {
                                                             {status}
                                                         </span>
                                                     </td>
-                                                    <td className="px-4 py-3 text-xs sm:text-sm text-slate-700 max-w-xs">
-                                                        {historyEmployeeTarget ? (
-                                                            <div className="flex items-center gap-1.5 flex-wrap">
-                                                                <span className="font-semibold text-slate-900">{empDisplayName}</span>
-                                                                {empDisplayId != null && (
-                                                                    <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
-                                                                        Emp ID: {empDisplayId}
-                                                                    </span>
-                                                                )}
-                                                            </div>
-                                                        ) : status === 'Inactive' ? (
-                                                            <span className="text-xs text-slate-400 italic">Company-Wide (Previous)</span>
-                                                        ) : companyCoveredEmployees.length === 0 ? (
-                                                            <span className="text-xs text-slate-400 italic">No employees covered (OT: NO or custom rule)</span>
-                                                        ) : (
-                                                            <div className="flex flex-wrap gap-1">
-                                                                {companyCoveredEmployees.map((emp) => (
-                                                                    <span
-                                                                        key={emp.pr_employee_id}
-                                                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-blue-50 text-blue-800 border border-blue-100"
-                                                                    >
-                                                                        <span>{getEmployeeDisplayName(emp)}</span>
-                                                                        <span className="text-blue-500 font-mono">(ID: {emp.pr_employee_id})</span>
-                                                                    </span>
-                                                                ))}
-                                                            </div>
-                                                        )}
-                                                    </td>
                                                     <td className="px-4 py-3 whitespace-nowrap text-xs sm:text-sm font-mono text-slate-700">
                                                         {rule.pr_ot_date ? String(rule.pr_ot_date).split('T')[0] : 'Baseline'}
                                                     </td>
@@ -3109,6 +3171,40 @@ export default function OTRulesPage() {
                                     )}
                                 </tbody>
                             </table>
+
+                            {false && historyEmployeeTarget && employeeActivityLogs.length > 0 && (
+                                <div className="border-t border-slate-200 px-4 py-4 bg-slate-50/50">
+                                    <h4 className="text-xs font-bold text-slate-600 uppercase tracking-wider mb-2.5">
+                                        Enable / Disable Activity History
+                                    </h4>
+                                    <div className="space-y-1.5">
+                                        {employeeActivityLogs.map((log, idx) => {
+                                            let newVal: { pr_ot_applicable?: string; pr_ot_date?: string } = {};
+                                            try {
+                                                const rawNew = log.new_data ?? log.pr_new_value;
+                                                newVal = typeof rawNew === 'string' ? JSON.parse(rawNew) : (rawNew || {});
+                                            } catch {}
+                                            const isEnabled = String(newVal.pr_ot_applicable || '').toUpperCase() === 'YES';
+                                            const dateStr = newVal.pr_ot_date ? String(newVal.pr_ot_date).split('T')[0] : null;
+                                            const tsRaw = log.pr_created_at || log.created_at;
+                                            const ts = tsRaw ? new Date(tsRaw).toLocaleString() : '';
+                                            return (
+                                                <div key={log.id ?? log.pr_log_id ?? idx} className="flex items-center justify-between text-xs bg-white border border-slate-200 rounded-lg px-3 py-2">
+                                                    <div className="flex items-center gap-2">
+                                                        <span className={`px-2 py-0.5 rounded-full font-bold ${isEnabled ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>
+                                                            {isEnabled ? 'Active' : 'Inactive'}
+                                                        </span>
+                                                        {isEnabled && dateStr && (
+                                                            <span className="text-slate-600 font-mono">Effective: {dateStr}</span>
+                                                        )}
+                                                    </div>
+                                                    <span className="text-slate-400">{ts}</span>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            )}
                         </div>
 
                         {/* Modal Footer */}

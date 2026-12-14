@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import pool, { RowDataPacket, ResultSetHeader } from '@/lib/db';
 import { verifyAuth, checkPermission } from '../utils/auth';
 import { sqlEmployeeJoinOn } from '@/lib/utils/employeeSql';
+import { logActivity } from '@/lib/activity-logger';
 
 export const dynamic = 'force-dynamic';
 
@@ -135,9 +136,16 @@ export async function POST(request: NextRequest) {
 
         // Check if entry exists for this employee and year
         const [existing] = await pool.query<RowDataPacket[]>(
-            'SELECT pr_itd_id FROM pr_employee_itd WHERE pr_employee_id = ? AND pr_financial_year = ?',
+            'SELECT * FROM pr_employee_itd WHERE pr_employee_id = ? AND pr_financial_year = ?',
             [pr_employee_id, pr_financial_year]
         );
+        const [empRows] = await pool.query<RowDataPacket[]>(
+            'SELECT id, pr_company_id FROM pr_employee_master WHERE pr_employee_id = ? OR id = ? LIMIT 1',
+            [pr_employee_id, pr_employee_id]
+        );
+        const empCompanyId = empRows?.[0]?.pr_company_id ?? null;
+        const empNumericId = empRows?.[0]?.id ?? (Number.isFinite(Number(pr_employee_id)) ? Number(pr_employee_id) : null);
+        const actor = user?.username || user?.userId || 'SYSTEM';
 
         if (existing.length > 0) {
             // Update existing
@@ -152,6 +160,28 @@ export async function POST(request: NextRequest) {
           pr_total_amount = ?
          WHERE pr_employee_id = ? AND pr_financial_year = ?`,
                 [pr_regime, num80c, num80d, numHra, numLta, numOther, totalAmount, pr_employee_id, pr_financial_year]
+            );
+
+            await logActivity(
+                empCompanyId,
+                'ITD',
+                'pr_employee_itd',
+                existing[0].pr_itd_id,
+                'UPDATE',
+                existing[0],
+                {
+                    ...existing[0],
+                    pr_regime,
+                    pr_80c_amount: num80c,
+                    pr_80d_amount: num80d,
+                    pr_hra_amount: numHra,
+                    pr_lta_amount: numLta,
+                    pr_other_deductions: numOther,
+                    pr_total_amount: totalAmount,
+                },
+                actor,
+                empNumericId,
+                'pr_employee_itd_activity_logs'
             );
 
             const res = NextResponse.json({
@@ -169,6 +199,30 @@ export async function POST(request: NextRequest) {
          (pr_employee_id, pr_financial_year, pr_regime, pr_80c_amount, pr_80d_amount, pr_hra_amount, pr_lta_amount, pr_other_deductions, pr_total_amount)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
                 [pr_employee_id, pr_financial_year, pr_regime, num80c, num80d, numHra, numLta, numOther, totalAmount]
+            );
+
+            await logActivity(
+                empCompanyId,
+                'ITD',
+                'pr_employee_itd',
+                result.insertId,
+                'INSERT',
+                null,
+                {
+                    pr_itd_id: result.insertId,
+                    pr_employee_id,
+                    pr_financial_year,
+                    pr_regime,
+                    pr_80c_amount: num80c,
+                    pr_80d_amount: num80d,
+                    pr_hra_amount: numHra,
+                    pr_lta_amount: numLta,
+                    pr_other_deductions: numOther,
+                    pr_total_amount: totalAmount,
+                },
+                actor,
+                empNumericId,
+                'pr_employee_itd_activity_logs'
             );
 
             const res = NextResponse.json({
@@ -218,7 +272,31 @@ export async function DELETE(request: NextRequest) {
             );
         }
 
+        const [oldItdRows] = await pool.query<RowDataPacket[]>(
+            'SELECT * FROM pr_employee_itd WHERE pr_itd_id = ? LIMIT 1',
+            [itdId]
+        );
         await pool.query('DELETE FROM pr_employee_itd WHERE pr_itd_id = ?', [itdId]);
+
+        if (oldItdRows.length > 0) {
+            const oldItd = oldItdRows[0];
+            const [empRows] = await pool.query<RowDataPacket[]>(
+                'SELECT id, pr_company_id FROM pr_employee_master WHERE pr_employee_id = ? OR id = ? LIMIT 1',
+                [oldItd.pr_employee_id, oldItd.pr_employee_id]
+            );
+            await logActivity(
+                empRows?.[0]?.pr_company_id ?? null,
+                'ITD',
+                'pr_employee_itd',
+                itdId,
+                'DELETE',
+                oldItd,
+                null,
+                user?.username || user?.userId || 'SYSTEM',
+                empRows?.[0]?.id ?? (Number.isFinite(Number(oldItd.pr_employee_id)) ? Number(oldItd.pr_employee_id) : null),
+                'pr_employee_itd_activity_logs'
+            );
+        }
 
         const res = NextResponse.json({
             success: true,

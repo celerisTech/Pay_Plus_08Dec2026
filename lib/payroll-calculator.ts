@@ -104,6 +104,7 @@ export function calculateComponentDivision(params: {
     medical?: number | string | null;
     da?: number | string | null;
     lta?: number | string | null;
+    otherAllowance?: number | string | null;
     specialAllowance?: number | string | null;
     grossSalary?: number | string | null;
 }): ComponentDivisionResult {
@@ -124,13 +125,14 @@ export function calculateComponentDivision(params: {
 
     const components: SalaryComponentItem[] = [
         { key: 'basic', label: 'Basic Salary', amount: Number(params.basicSalary) || 0 },
+        { key: 'da', label: 'Dearness Allowance (DA)', amount: Number(params.da) || 0 },
         { key: 'hra', label: 'HRA', amount: Number(params.hra) || 0 },
         { key: 'conveyance', label: 'Conveyance / Travel Allowance', amount: Number(params.conveyance) || 0 },
-        { key: 'medical', label: 'Medical / Other Allowance', amount: Number(params.medical) || 0 },
-        { key: 'da', label: 'DA', amount: Number(params.da) || 0 },
+        { key: 'medical', label: 'Medical Allowance', amount: Number(params.medical) || 0 },
         { key: 'lta', label: 'LTA', amount: Number(params.lta) || 0 },
+        { key: 'otherAllowance', label: 'Other Allowance', amount: Number(params.otherAllowance) || 0 },
         { key: 'specialAllowance', label: 'Special Allowance', amount: Number(params.specialAllowance) || 0 },
-    ];
+    ].filter((c) => c.key === 'basic' || c.amount > 0);
 
     return {
         isAssigned: true,

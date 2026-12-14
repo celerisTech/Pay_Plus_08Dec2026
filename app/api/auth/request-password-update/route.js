@@ -201,14 +201,24 @@ async function queueEmployeePasswordApproval(user, newPassword, pendingHash, ver
 
     // Send notification to both Admins and Managers
     try {
-        const adminManagers = await executeQuery(`
-            SELECT pr_user_id, pr_employee_id, pr_role 
-            FROM pr_users 
-            WHERE (
-                LOWER(pr_role) IN ('admin', 'owner', 'master', 'superadmin', 'manager', 'hr')
-                OR pr_role LIKE '%MANAGER%'
-            ) AND pr_user_id != ? AND pr_is_active = 1
-        `, [user.pr_user_id]);
+        const adminManagers = user.pr_company_id
+            ? await executeQuery(`
+                SELECT pr_user_id, pr_employee_id, pr_role 
+                FROM pr_users 
+                WHERE (
+                    LOWER(pr_role) IN ('admin', 'owner', 'master', 'superadmin', 'manager', 'hr')
+                    OR pr_role LIKE '%MANAGER%'
+                ) AND pr_user_id != ? AND pr_is_active = 1
+                  AND (pr_company_id = ? OR pr_company_id IS NULL)
+            `, [user.pr_user_id, user.pr_company_id])
+            : await executeQuery(`
+                SELECT pr_user_id, pr_employee_id, pr_role 
+                FROM pr_users 
+                WHERE (
+                    LOWER(pr_role) IN ('admin', 'owner', 'master', 'superadmin', 'manager', 'hr')
+                    OR pr_role LIKE '%MANAGER%'
+                ) AND pr_user_id != ? AND pr_is_active = 1
+            `, [user.pr_user_id]);
 
         const empName = formatEmployeeName(user.pr_first_name, user.pr_middle_name, user.pr_last_name) || user.pr_username;
         const empCode = user.pr_employee_code || user.pr_username;
@@ -426,11 +436,25 @@ export async function GET(request) {
 export async function POST(request) {
     try {
         const body = await request.json();
-        const { username, currentPassword, newPassword, isForgotPassword, selectedDbName, dbName } = body;
+        const {
+            username,
+            currentPassword,
+            newPassword,
+            isForgotPassword,
+            selectedDbName,
+            dbName,
+            selectedCompanyId,
+            companyId,
+            pr_company_id,
+        } = body;
         const targetDb = request.headers.get('x-database-name')?.trim()
             || (typeof selectedDbName === 'string' ? selectedDbName.trim() : '')
             || (typeof dbName === 'string' ? dbName.trim() : '')
             || '';
+        const rawCompanyId = selectedCompanyId ?? companyId ?? pr_company_id ?? request.headers.get('x-company-id') ?? null;
+        const targetCompanyId = rawCompanyId !== null && rawCompanyId !== '' && Number.isFinite(Number(rawCompanyId))
+            ? Number(rawCompanyId)
+            : null;
 
         if (!username || !newPassword) {
             return NextResponse.json({
@@ -449,7 +473,17 @@ export async function POST(request) {
         const trimmedIdentifier = String(username).trim();
         const { phone10, matchedTargets } = await resolveCandidatePasswordTargets(trimmedIdentifier, targetDb);
 
-        if (matchedTargets.length === 0) {
+        let scopedTargets = matchedTargets;
+        if (targetCompanyId !== null) {
+            const companyFiltered = matchedTargets.filter(
+                (t) => Number(t.user?.pr_company_id) === targetCompanyId
+            );
+            if (companyFiltered.length > 0) {
+                scopedTargets = companyFiltered;
+            }
+        }
+
+        if (scopedTargets.length === 0) {
             return NextResponse.json({
                 success: false,
                 message: 'Account not found with this Username, Mobile number, or Employee code'
@@ -457,7 +491,7 @@ export async function POST(request) {
         }
 
         // If NOT forgot-password, verify current password
-        let targetsToProcess = matchedTargets;
+        let targetsToProcess = scopedTargets;
         if (!isForgotPassword) {
             if (!currentPassword) {
                 return NextResponse.json({
@@ -546,6 +580,7 @@ export async function POST(request) {
                 employeeCode: primary.user.pr_employee_code || primary.user.pr_username,
                 role: primary.user.pr_role || (hasImmediate ? 'Owner' : 'EMPLOYEE'),
                 status: hasQueued ? 'PENDING' : 'UPDATED',
+                companyId: primary.user.pr_company_id || targetCompanyId || null,
                 dbName: primary.ctx.database,
             }
         });

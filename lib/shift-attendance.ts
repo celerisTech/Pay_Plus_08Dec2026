@@ -298,6 +298,229 @@ export function timeToMinutes(timeStr: string): number {
     return hours * 60 + minutes;
 }
 
+export interface ShiftTimingLike {
+    pr_start_time?: string | null;
+    pr_end_time?: string | null;
+    pr_regular_end_time?: string | null;
+    pr_break_minutes?: number | null;
+    pr_grace_in_minutes?: number | null;
+    pr_grace_out_minutes?: number | null;
+    pr_shift_grace_in_minutes?: number | null;
+    pr_shift_grace_out_minutes?: number | null;
+    pr_is_night_shift?: boolean | number | null;
+    pr_is_saturday_short_day?: boolean | number | null;
+}
+
+/** Returns true when a shift explicitly flags night shift or crosses midnight. */
+export function isShiftNightShift(shift: ShiftTimingLike | null | undefined): boolean {
+    if (!shift) return false;
+    if (Boolean(shift.pr_is_night_shift)) return true;
+    if (shift.pr_start_time && shift.pr_end_time) {
+        return timeToMinutes(shift.pr_end_time) < timeToMinutes(shift.pr_start_time);
+    }
+    return false;
+}
+
+/**
+ * Returns the midpoint cutoff minute (0-1439) partitioning previous-night check-outs
+ * (< cutoff, dayOffset=1) from current-night check-ins (>= cutoff, dayOffset=0).
+ * Returns null for non-night shifts.
+ */
+export function getShiftNightCutoffMinutes(shift: ShiftTimingLike | null | undefined): number | null {
+    if (!isShiftNightShift(shift)) return null;
+    if (shift?.pr_start_time && shift?.pr_end_time) {
+        const sM = timeToMinutes(shift.pr_start_time);
+        const eM = timeToMinutes(shift.pr_end_time);
+        if (eM < sM) {
+            return Math.floor((sM + eM) / 2);
+        }
+    }
+    return 720;
+}
+
+/** Calculates shift duration in hours, wrapping across midnight for night shifts. */
+export function getShiftDurationHours(
+    shift: ShiftTimingLike | null | undefined,
+    options: { useRegularEnd?: boolean; subtractBreak?: boolean } = {}
+): number {
+    if (!shift?.pr_start_time) return 0;
+    const endTimeStr =
+        options.useRegularEnd && shift.pr_is_saturday_short_day && shift.pr_regular_end_time
+            ? shift.pr_regular_end_time
+            : shift.pr_end_time;
+    if (!endTimeStr) return 0;
+
+    const sM = timeToMinutes(shift.pr_start_time);
+    let eM = timeToMinutes(endTimeStr);
+    if (eM < sM || Boolean(shift.pr_is_night_shift)) {
+        if (eM < sM || (Boolean(shift.pr_is_night_shift) && eM === sM)) {
+            eM += 1440;
+        }
+    }
+    let hours = Math.max(0, (eM - sM) / 60);
+    if (options.subtractBreak && shift.pr_break_minutes) {
+        hours = Math.max(0, hours - (Number(shift.pr_break_minutes) || 0) / 60);
+    }
+    return hours;
+}
+
+/** Calculates permission duration in hours, wrapping across midnight when toTime < fromTime. */
+export function getPermissionDurationHours(
+    fromTime: string | null | undefined,
+    toTime: string | null | undefined
+): number {
+    if (!fromTime || !toTime) return 0;
+    const t1 = timeToMinutes(fromTime);
+    let t2 = timeToMinutes(toTime);
+    if (t2 < t1) t2 += 1440;
+    return Math.max(0, (t2 - t1) / 60);
+}
+
+/** Evaluates late and early-exit permission waivers cleanly across midnight for night shifts. */
+export function evaluatePermissionWaiver(params: {
+    checkInTime?: string | null;
+    checkOutTime?: string | null;
+    permFromTime?: string | null;
+    permToTime?: string | null;
+    shift?: ShiftTimingLike | null;
+    isLateOrPenalty: boolean;
+    isEarlyOrPenalty: boolean;
+    strictBoundary?: boolean;
+}): { lateWaived: boolean; lateExceededPermission: boolean; earlyWaived: boolean } {
+    const {
+        checkInTime,
+        checkOutTime,
+        permFromTime,
+        permToTime,
+        shift,
+        isLateOrPenalty,
+        isEarlyOrPenalty,
+        strictBoundary = false,
+    } = params;
+
+    if (!permFromTime || !permToTime) {
+        return { lateWaived: false, lateExceededPermission: false, earlyWaived: false };
+    }
+
+    const cutoffMins = getShiftNightCutoffMinutes(shift);
+    const isNight = cutoffMins !== null;
+    const toAbs = (mins: number) => (isNight && mins < cutoffMins ? mins + 1440 : mins);
+
+    const permStartAbs = toAbs(timeToMinutes(permFromTime));
+    let permEndAbs = toAbs(timeToMinutes(permToTime));
+    if (permEndAbs < permStartAbs) permEndAbs += 1440;
+
+    const shiftStartAbs = shift?.pr_start_time ? toAbs(timeToMinutes(shift.pr_start_time)) : null;
+    let shiftEndAbs = shift?.pr_end_time ? toAbs(timeToMinutes(shift.pr_end_time)) : null;
+    if (shiftStartAbs !== null && shiftEndAbs !== null && shiftEndAbs < shiftStartAbs) {
+        shiftEndAbs += 1440;
+    }
+
+    const graceIn = shift?.pr_shift_grace_in_minutes ?? shift?.pr_grace_in_minutes ?? 0;
+    const graceOut = shift?.pr_shift_grace_out_minutes ?? shift?.pr_grace_out_minutes ?? 0;
+
+    let lateWaived = false;
+    let lateExceededPermission = false;
+    if (isLateOrPenalty && checkInTime) {
+        const inAbs = toAbs(timeToMinutes(checkInTime));
+        const withinBoundary =
+            !strictBoundary || shiftStartAbs === null || permStartAbs <= shiftStartAbs + graceIn;
+        if (withinBoundary && inAbs >= permStartAbs && inAbs <= permEndAbs + graceIn) {
+            lateWaived = true;
+        } else {
+            lateExceededPermission = true;
+        }
+    }
+
+    let earlyWaived = false;
+    if (isEarlyOrPenalty && checkOutTime) {
+        const outAbs = toAbs(timeToMinutes(checkOutTime));
+        if (strictBoundary) {
+            const matchesShiftEnd = shiftEndAbs === null || permEndAbs >= shiftEndAbs - graceOut;
+            if (outAbs <= permEndAbs && outAbs >= permStartAbs - graceOut && matchesShiftEnd) {
+                earlyWaived = true;
+            }
+        } else if (outAbs >= permStartAbs) {
+            earlyWaived = true;
+        }
+    }
+
+    return { lateWaived, lateExceededPermission, earlyWaived };
+}
+
+export interface ShiftScheduleRowLike extends ShiftTimingLike {
+    pr_short_days?: string | null;
+    pr_saturday_start_time?: string | null;
+    pr_saturday_end_time?: string | null;
+}
+
+/** Shifts a YYYY-MM-DD calendar date by deltaDays without local-timezone drift. */
+export function shiftYMD(dateStr: string, deltaDays: number): string {
+    const clean = String(dateStr || '').split('T')[0].split(' ')[0].trim();
+    const parts = clean.split('-').map(Number);
+    if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) return clean;
+    const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + deltaDays));
+    const y = dt.getUTCFullYear();
+    const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(dt.getUTCDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+}
+
+/** Normalizes a shift assignment row for a specific date (resolving short-day overrides). */
+export function toEffectiveShiftTiming(
+    shift: ShiftScheduleRowLike | null | undefined,
+    dateStr: string
+): ShiftTimingLike | null {
+    if (!shift) return null;
+    const isShortDay =
+        shift.pr_is_saturday_short_day !== 0 &&
+        isDateMatchingShortDay(dateStr, shift.pr_short_days, shift.pr_is_saturday_short_day);
+    return {
+        ...shift,
+        pr_start_time: isShortDay ? (shift.pr_saturday_start_time || shift.pr_start_time) : shift.pr_start_time,
+        pr_end_time: isShortDay ? (shift.pr_saturday_end_time || shift.pr_end_time) : shift.pr_end_time,
+        pr_is_night_shift: Boolean(shift.pr_is_night_shift) && !isShortDay,
+        pr_is_saturday_short_day: isShortDay,
+    };
+}
+
+/**
+ * Resolves whether an early-morning biometric punch belongs to the previous calendar date's
+ * overnight night shift (`dayOffset = 1`) or the punch's own calendar date (`dayOffset = 0`).
+ */
+export function resolveBiometricPunchLogicalShift(params: {
+    punchDate: string;
+    punchTime: string;
+    getShiftForDate: (dateStr: string) => ShiftScheduleRowLike | null | undefined;
+}): { attendanceDate: string; dayOffset: number; isSpilloverFromPrevNight: boolean } {
+    const { punchDate, punchTime, getShiftForDate } = params;
+    const prevDate = shiftYMD(punchDate, -1);
+    const prevRawShift = getShiftForDate(prevDate);
+    const prevShift = toEffectiveShiftTiming(prevRawShift, prevDate);
+    const prevCutoff = getShiftNightCutoffMinutes(prevShift);
+
+    if (prevCutoff === null) {
+        return { attendanceDate: punchDate, dayOffset: 0, isSpilloverFromPrevNight: false };
+    }
+
+    const currShift = toEffectiveShiftTiming(getShiftForDate(punchDate), punchDate);
+    const currCutoff = getShiftNightCutoffMinutes(currShift);
+    let effectiveCutoff = prevCutoff;
+    if (currCutoff === null && currShift?.pr_start_time && prevShift?.pr_end_time) {
+        const prevEndM = timeToMinutes(prevShift.pr_end_time);
+        const currStartM = timeToMinutes(currShift.pr_start_time);
+        if (currStartM > prevEndM) {
+            effectiveCutoff = Math.min(prevCutoff, Math.floor((prevEndM + currStartM) / 2));
+        }
+    }
+
+    const punchMins = timeToMinutes(punchTime);
+    if (punchMins < effectiveCutoff) {
+        return { attendanceDate: prevDate, dayOffset: 1, isSpilloverFromPrevNight: true };
+    }
+    return { attendanceDate: punchDate, dayOffset: 0, isSpilloverFromPrevNight: false };
+}
+
 /**
  * Format decimal hours to human readable string (e.g. 3.5 -> "3h 30m")
  */
@@ -504,7 +727,10 @@ export function determineAttendanceStatus(
 
     // 1. Determine status by duration (or Employee Custom Total Hours with Incremental Step Interval)
     if (customRules?.enableCustomHours && checkInTime && checkOutTime) {
-        const rawMins = Math.max(0, timeToMinutes(checkOutTime) - timeToMinutes(checkInTime));
+        const inMinsCustom = timeToMinutes(checkInTime);
+        let outMinsCustom = timeToMinutes(checkOutTime);
+        if (outMinsCustom < inMinsCustom) outMinsCustom += 1440;
+        const rawMins = Math.max(0, outMinsCustom - inMinsCustom);
         const minWorkMins = (customRules.minWorkHours && customRules.minWorkHours > 0)
             ? (customRules.minWorkHours * 60)
             : 60; // Initial Minimum Work Hours threshold (e.g. 1 hour)
@@ -621,8 +847,10 @@ export function calculateWorkHours(
 
     let applicableBreak = shift.pr_break_minutes || 0;
     if (shift.pr_is_saturday_short_day) {
-        const regEndM = shift.pr_regular_end_time ? timeToMinutes(shift.pr_regular_end_time) : 1110;
-        if (checkOutMins >= (regEndM - 30)) {
+        let regEndM = shift.pr_regular_end_time ? timeToMinutes(shift.pr_regular_end_time) : 1110;
+        if (isNightShift && regEndM < startMins) regEndM += 1440;
+        const effOutM = isNightShift && checkOutMins < checkInMins ? checkOutMins + 1440 : checkOutMins;
+        if (effOutM >= (regEndM - 30)) {
             applicableBreak = shift.pr_regular_break_minutes !== undefined ? shift.pr_regular_break_minutes : (shift.pr_break_minutes || 0);
         } else {
             applicableBreak = shift.pr_saturday_break_minutes !== undefined ? shift.pr_saturday_break_minutes : 30;
@@ -643,21 +871,197 @@ export function calculateWorkHours(
  * 
  * Returns: { workHours, firstIn, lastOut, otHours, sessionCount }
  */
-export async function calculateActualWorkFromBiometricLogs(
-    biometricEmployeeId: string | number,
-    attendanceDate: string,
-    companyId: number,
-    shift: EmployeeShiftAssignment | null = null,
-    includePreShiftOt: boolean = false
-): Promise<{
+export interface ActualWorkSummaryResult {
     workHours: number;
     firstIn: string | null;
     lastOut: string | null;
     firstInMins: number | null;
     lastOutMins: number | null;
     otHours: number;
-    sessionCount: number
-}> {
+    sessionCount: number;
+    hadRawLogs?: boolean;
+}
+
+function finalizeActualWorkSummary(params: {
+    totalRegularMinutes: number;
+    totalOTMinutes: number;
+    firstIn: string | null;
+    lastOut: string | null;
+    absoluteLastMins: number | null;
+    sessionCount: number;
+    sStart: number | null;
+    sEnd: number | null;
+    shift: EmployeeShiftAssignment | null;
+}): ActualWorkSummaryResult {
+    const { firstIn, lastOut, absoluteLastMins, sessionCount, sStart, sEnd, shift } = params;
+    let totalOTMinutes = params.totalOTMinutes;
+    let workMinutes = params.totalRegularMinutes;
+
+    // Deduct break duration ONLY if worked duration exceeds half of the assigned shift duration
+    const halfShiftMins = (sStart !== null && sEnd !== null)
+        ? ((sEnd - sStart) / 2)
+        : ((shift?.pr_start_time && shift?.pr_end_time)
+            ? (Math.abs(timeToMinutes(shift.pr_end_time) - timeToMinutes(shift.pr_start_time)) / 2)
+            : 240);
+
+    if (sessionCount === 1 && shift) {
+        let applicableBreak = shift.pr_break_minutes || 0;
+        if (shift.pr_is_saturday_short_day) {
+            let regEndM = shift.pr_regular_end_time ? timeToMinutes(shift.pr_regular_end_time) : 1110;
+            const isNight = isShiftNightShift(shift);
+            if (isNight && sStart !== null && regEndM < sStart) regEndM += 1440;
+            const rawOutM = lastOut ? timeToMinutes(lastOut) : absoluteLastMins;
+            const outMinutes = rawOutM !== null && isNight && sStart !== null && rawOutM < sStart ? rawOutM + 1440 : rawOutM;
+            if (outMinutes !== null && outMinutes >= (regEndM - 30)) {
+                applicableBreak = shift.pr_regular_break_minutes !== undefined ? shift.pr_regular_break_minutes : (shift.pr_break_minutes || 0);
+            } else {
+                applicableBreak = shift.pr_saturday_break_minutes !== undefined ? shift.pr_saturday_break_minutes : 30;
+            }
+        }
+
+        if (applicableBreak > 0 && workMinutes > halfShiftMins) {
+            workMinutes = Math.max(0, workMinutes - applicableBreak);
+        }
+    }
+
+    const workHours = Math.round((workMinutes / 60) * 100) / 100;
+
+    const isOtApplicable = (shift as any)?.pr_ot_applicable === 'YES';
+    const fullDayTarget = Number(shift?.pr_full_day_hours || 0);
+    const shiftDurationMins = (sStart !== null && sEnd !== null)
+        ? (sEnd >= sStart ? (sEnd - sStart) : (1440 + sEnd - sStart))
+        : (fullDayTarget > 0 ? fullDayTarget * 60 : 480);
+    const shiftDurationH = shiftDurationMins / 60;
+    const requiredHours = fullDayTarget > 0 ? fullDayTarget : shiftDurationH;
+
+    let otHoursVal = totalOTMinutes / 60;
+
+    if (shift && shift.pr_ot_interval_minutes && Number(shift.pr_ot_interval_minutes) > 0) {
+        const interval = Number(shift.pr_ot_interval_minutes);
+        totalOTMinutes = Math.floor(totalOTMinutes / interval) * interval;
+        otHoursVal = totalOTMinutes / 60;
+    }
+
+    if (!isOtApplicable || !lastOut || sessionCount === 0 || workHours < requiredHours) {
+        otHoursVal = 0;
+    }
+
+    if (shift && shift.pr_min_working_hours !== null && shift.pr_min_working_hours > 0) {
+        if (otHoursVal < shift.pr_min_working_hours) {
+            otHoursVal = 0;
+        }
+    }
+
+    if (shift && shift.pr_max_ot_hours !== null && shift.pr_max_ot_hours > 0) {
+        otHoursVal = Math.min(otHoursVal, shift.pr_max_ot_hours);
+    }
+
+    const otHours = Math.round(otHoursVal * 100) / 100;
+
+    return {
+        workHours,
+        firstIn,
+        lastOut,
+        firstInMins: firstIn ? timeToMinutes(firstIn) : null,
+        lastOutMins: lastOut ? timeToMinutes(lastOut) : null,
+        otHours,
+        sessionCount,
+        hadRawLogs: true,
+    };
+}
+
+/**
+ * Shared directional-punch work & OT calculator used by both Biometric and Face Attendance pipelines.
+ */
+export function calculateActualWorkFromDirectionalPunches(
+    rawTagged: RawDirectionalPunch[],
+    shift: EmployeeShiftAssignment | null = null,
+    includePreShiftOt: boolean = false
+): ActualWorkSummaryResult {
+    if (!rawTagged || rawTagged.length === 0) {
+        return { workHours: 0, firstIn: null, lastOut: null, firstInMins: null, lastOutMins: null, otHours: 0, sessionCount: 0, hadRawLogs: false };
+    }
+
+    const startMins = shift ? timeToMinutes(shift.pr_start_time) : null;
+    const endMins = shift ? timeToMinutes(shift.pr_end_time) : null;
+    const crossesMidnight = (startMins !== null && endMins !== null && endMins < startMins);
+    const isNightShift = shift?.pr_is_night_shift === true || crossesMidnight;
+
+    let sStart = startMins;
+    let sEnd = endMins;
+    if (isNightShift && sStart !== null && sEnd !== null && sEnd < sStart) {
+        sEnd += 1440;
+    }
+
+    let regularEndMins = (shift?.pr_is_saturday_short_day && shift?.pr_regular_end_time)
+        ? timeToMinutes(shift.pr_regular_end_time)
+        : sEnd;
+    if (isNightShift && sStart !== null && regularEndMins !== null && regularEndMins < sStart) {
+        regularEndMins += 1440;
+    }
+    const effectiveRegularEnd = regularEndMins !== null ? regularEndMins : sEnd;
+    const effectiveOtThreshold = regularEndMins !== null ? regularEndMins : sEnd;
+
+    const normalized = normalizeDirectionalPunches(rawTagged, { isNight: isNightShift });
+    const firstIn = normalized.firstIn;
+    const lastOut = normalized.lastOut;
+    const absoluteLastMins = lastOut ? timeToMinutes(lastOut) : null;
+
+    let totalRegularMinutes = 0;
+    let totalOTMinutes = 0;
+    let sessionCount = 0;
+
+    for (const sess of normalized.sessions) {
+        const punchIn = Math.floor(sess.inSecs / 60);
+        const punchOut = Math.floor(sess.outSecs / 60);
+        if (sStart !== null && sEnd !== null) {
+            const regularStart = Math.max(punchIn, sStart);
+            const regularEnd = Math.min(punchOut, effectiveRegularEnd !== null ? effectiveRegularEnd : sEnd);
+            if (regularEnd > regularStart) {
+                totalRegularMinutes += (regularEnd - regularStart);
+            }
+            if (includePreShiftOt && punchIn < sStart) {
+                const otBeforeEnd = Math.min(punchOut, sStart);
+                if (otBeforeEnd > punchIn) {
+                    totalOTMinutes += (otBeforeEnd - punchIn);
+                }
+            }
+            const OT_CUTOFF_MINS = 720;
+            const otEndThreshold = effectiveOtThreshold !== null ? effectiveOtThreshold : sEnd;
+            const graceOut = shift?.pr_shift_grace_out_minutes ?? Math.max(0, (shift?.pr_grace_out_minutes || 0) - (shift?.pr_rule_grace_out || 0));
+            if (punchOut > (otEndThreshold + graceOut) && punchIn < (otEndThreshold + OT_CUTOFF_MINS)) {
+                const otAfterStart = Math.max(punchIn, otEndThreshold);
+                const otAfterEnd = Math.min(punchOut, otEndThreshold + OT_CUTOFF_MINS);
+                if (otAfterEnd > otAfterStart) {
+                    totalOTMinutes += (otAfterEnd - otAfterStart);
+                }
+            }
+        } else {
+            totalRegularMinutes += Math.max(0, punchOut - punchIn);
+        }
+        sessionCount++;
+    }
+
+    return finalizeActualWorkSummary({
+        totalRegularMinutes,
+        totalOTMinutes,
+        firstIn,
+        lastOut,
+        absoluteLastMins,
+        sessionCount,
+        sStart,
+        sEnd,
+        shift,
+    });
+}
+
+export async function calculateActualWorkFromBiometricLogs(
+    biometricEmployeeId: string | number,
+    attendanceDate: string,
+    companyId: number,
+    shift: EmployeeShiftAssignment | null = null,
+    includePreShiftOt: boolean = false
+): Promise<ActualWorkSummaryResult> {
     try {
         const startMins = shift ? timeToMinutes(shift.pr_start_time) : null;
         const endMins = shift ? timeToMinutes(shift.pr_end_time) : null;
@@ -682,11 +1086,35 @@ export async function calculateActualWorkFromBiometricLogs(
         const [logs] = await pool.query<RowDataPacket[]>(query, queryParams);
 
         if (logs.length === 0) {
-            return { workHours: 0, firstIn: null, lastOut: null, firstInMins: null, lastOutMins: null, otHours: 0, sessionCount: 0 };
+            return { workHours: 0, firstIn: null, lastOut: null, firstInMins: null, lastOutMins: null, otHours: 0, sessionCount: 0, hadRawLogs: false };
         }
 
         const shiftStartMins = shift ? timeToMinutes(shift.pr_start_time) : null;
         const shiftEndMins = shift ? timeToMinutes(shift.pr_end_time) : null;
+
+        // Partition overnight night-shift punches using the midpoint between shift end and shift start
+        // so previous night's morning checkout is not re-processed as today's IN (and vice versa).
+        const nightCutoffMins = (isNightShift && shiftStartMins !== null && shiftEndMins !== null && shiftEndMins < shiftStartMins)
+            ? Math.floor((shiftEndMins + shiftStartMins) / 2)
+            : null;
+        const effectiveLogs = nightCutoffMins !== null
+            ? logs.filter((log) => {
+                const logDate = new Date(log.log_time);
+                const logYear = logDate.getFullYear();
+                const logMonth = String(logDate.getMonth() + 1).padStart(2, '0');
+                const logDay = String(logDate.getDate()).padStart(2, '0');
+                const logDateStr = `${logYear}-${logMonth}-${logDay}`;
+                const rawMins = logDate.getHours() * 60 + logDate.getMinutes();
+                if (logDateStr === attendanceDate && rawMins < nightCutoffMins) return false;
+                if (logDateStr > attendanceDate && rawMins >= nightCutoffMins) return false;
+                return true;
+            })
+            : logs;
+
+        if (effectiveLogs.length === 0) {
+            return { workHours: 0, firstIn: null, lastOut: null, firstInMins: null, lastOutMins: null, otHours: 0, sessionCount: 0, hadRawLogs: true };
+        }
+
         let sStart = shiftStartMins;
         let sEnd = shiftEndMins;
 
@@ -701,9 +1129,12 @@ export async function calculateActualWorkFromBiometricLogs(
         // - However, if an employee stays and works regular evening shift (e.g. 18:30 / 6:30 PM),
         //   regular work hours must calculate up to the regular shift end time (shift.pr_regular_end_time),
         //   and overtime should ONLY start after that regular evening end time (NOT after 16:00).
-        const regularEndMins = (shift?.pr_is_saturday_short_day && shift?.pr_regular_end_time)
+        let regularEndMins = (shift?.pr_is_saturday_short_day && shift?.pr_regular_end_time)
             ? timeToMinutes(shift.pr_regular_end_time)
             : sEnd;
+        if (isNightShift && sStart !== null && regularEndMins !== null && regularEndMins < sStart) {
+            regularEndMins += 1440;
+        }
         const effectiveRegularEnd = regularEndMins !== null ? regularEndMins : sEnd;
         const effectiveOtThreshold = regularEndMins !== null ? regularEndMins : sEnd;
 
@@ -734,10 +1165,10 @@ export async function calculateActualWorkFromBiometricLogs(
             return c1 === 'IN' || c4 === '0' || (c1 === '' && c4 === '' && c2 === '0');
         };
 
-        const hasAnyExplicitTag = logs.some(l => isExplicitOut(l) || isExplicitIn(l));
+        const hasAnyExplicitTag = effectiveLogs.some(l => isExplicitOut(l) || isExplicitIn(l));
 
         if (hasAnyExplicitTag) {
-            const rawTagged: RawDirectionalPunch[] = logs.map((log) => {
+            const rawTagged: RawDirectionalPunch[] = effectiveLogs.map((log) => {
                 const logDate = new Date(log.log_time);
                 const logYear = logDate.getFullYear();
                 const logMonth = String(logDate.getMonth() + 1).padStart(2, '0');
@@ -748,51 +1179,18 @@ export async function calculateActualWorkFromBiometricLogs(
                 const dayOffset = (isNightShift && logDateStr > attendanceDate) ? 1 : 0;
                 return {
                     time: timeStr,
-                    tag: isExplicitOut(log) ? 'OUT' : 'IN',
+                    tag: isExplicitOut(log) ? 'OUT' : isExplicitIn(log) ? 'IN' : '',
                     dayOffset,
                     secs,
                     mins: logDate.getHours() * 60 + logDate.getMinutes(),
                 };
             });
 
-            const normalized = normalizeDirectionalPunches(rawTagged, { isNight: isNightShift });
-            firstIn = normalized.firstIn;
-            lastOut = normalized.lastOut;
-            absoluteLastMins = lastOut ? timeToMinutes(lastOut) : null;
-
-            for (const sess of normalized.sessions) {
-                const punchIn = Math.floor(sess.inSecs / 60);
-                const punchOut = Math.floor(sess.outSecs / 60);
-                if (sStart !== null && sEnd !== null) {
-                    const regularStart = Math.max(punchIn, sStart);
-                    const regularEnd = Math.min(punchOut, effectiveRegularEnd !== null ? effectiveRegularEnd : sEnd);
-                    if (regularEnd > regularStart) {
-                        totalRegularMinutes += (regularEnd - regularStart);
-                    }
-                    if (includePreShiftOt && punchIn < sStart) {
-                        const otBeforeEnd = Math.min(punchOut, sStart);
-                        if (otBeforeEnd > punchIn) {
-                            totalOTMinutes += (otBeforeEnd - punchIn);
-                        }
-                    }
-                    const OT_CUTOFF_MINS = 720;
-                    const otEndThreshold = effectiveOtThreshold !== null ? effectiveOtThreshold : sEnd;
-                    const graceOut = shift?.pr_shift_grace_out_minutes ?? Math.max(0, (shift?.pr_grace_out_minutes || 0) - (shift?.pr_rule_grace_out || 0));
-                    if (punchOut > (otEndThreshold + graceOut) && punchIn < (otEndThreshold + OT_CUTOFF_MINS)) {
-                        const otAfterStart = Math.max(punchIn, otEndThreshold);
-                        const otAfterEnd = Math.min(punchOut, otEndThreshold + OT_CUTOFF_MINS);
-                        if (otAfterEnd > otAfterStart) {
-                            totalOTMinutes += (otAfterEnd - otAfterStart);
-                        }
-                    }
-                } else {
-                    totalRegularMinutes += Math.max(0, punchOut - punchIn);
-                }
-                sessionCount++;
-            }
+            return calculateActualWorkFromDirectionalPunches(rawTagged, shift, includePreShiftOt);
         } else {
-            for (let logIdx = 0; logIdx < logs.length; logIdx++) {
-                const log = logs[logIdx];
+            const PUNCH_MIN_DIFF_MINUTES = 5;
+            const dedupedLogs: Array<{ timeStr: string; logMins: number }> = [];
+            for (const log of effectiveLogs) {
                 const logDate = new Date(log.log_time);
                 const logYear = logDate.getFullYear();
                 const logMonth = String(logDate.getMonth() + 1).padStart(2, '0');
@@ -805,11 +1203,19 @@ export async function calculateActualWorkFromBiometricLogs(
                     logMins += 1440;
                 }
 
+                // Filter duplicate AUTO punches (< 5 min burst) BEFORE alternating IN/OUT pairing, keeping the first punch.
+                if (dedupedLogs.length === 0 || (logMins - dedupedLogs[dedupedLogs.length - 1].logMins) >= PUNCH_MIN_DIFF_MINUTES) {
+                    dedupedLogs.push({ timeStr, logMins });
+                }
+            }
+
+            for (let logIdx = 0; logIdx < dedupedLogs.length; logIdx++) {
+                const { timeStr, logMins } = dedupedLogs[logIdx];
+
                 if (absoluteFirstMins === null) {
                     absoluteFirstMins = logMins;
                     absoluteFirstTimeStr = timeStr;
                 }
-                const PUNCH_MIN_DIFF_MINUTES = 5;
                 if (absoluteFirstMins !== null && (logMins - absoluteFirstMins) >= PUNCH_MIN_DIFF_MINUTES) {
                     absoluteLastMins = logMins;
                     absoluteLastTimeStr = timeStr;
@@ -894,7 +1300,7 @@ export async function calculateActualWorkFromBiometricLogs(
                 }
             } else {
                 firstIn = absoluteFirstTimeStr;
-                lastOut = (logs.length % 2 === 0) ? absoluteLastTimeStr : null;
+                lastOut = (dedupedLogs.length % 2 === 0) ? absoluteLastTimeStr : null;
             }
         }
 
@@ -973,11 +1379,12 @@ export async function calculateActualWorkFromBiometricLogs(
             firstInMins: firstIn ? timeToMinutes(firstIn) : null,
             lastOutMins: lastOut ? timeToMinutes(lastOut) : null,
             otHours,
-            sessionCount
+            sessionCount,
+            hadRawLogs: true,
         };
     } catch (error) {
         console.error('Error in professional calculation:', error);
-        return { workHours: 0, firstIn: null, lastOut: null, firstInMins: null, lastOutMins: null, otHours: 0, sessionCount: 0 };
+        return { workHours: 0, firstIn: null, lastOut: null, firstInMins: null, lastOutMins: null, otHours: 0, sessionCount: 0, hadRawLogs: false };
     }
 }
 

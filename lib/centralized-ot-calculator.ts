@@ -782,7 +782,20 @@ export function calculateCentralizedOvertime(input: CentralizedOTInput | any): C
     }
 
     // 5. Overnight Shift Evaluation
-    const isNightShift = Boolean(rawInput.isNightShift ?? ((shift?.pr_is_night_shift || shift?.isNightShift) && !isShortDayMatch) ?? endMins < startMins);
+    const explicitNightInput =
+        rawInput.isNightShift !== undefined && rawInput.isNightShift !== null
+            ? Boolean(rawInput.isNightShift)
+            : undefined;
+    const shiftNightFlag =
+        shift?.pr_is_night_shift !== undefined && shift?.pr_is_night_shift !== null
+            ? Boolean(shift.pr_is_night_shift)
+            : (shift?.isNightShift !== undefined && shift?.isNightShift !== null
+                ? Boolean(shift.isNightShift)
+                : undefined);
+    const isNightShift =
+        explicitNightInput !== undefined
+            ? explicitNightInput
+            : (!isShortDayMatch && (Boolean(shiftNightFlag) || endMins < startMins));
 
     let preShiftMins = 0;
     let postShiftMins = 0;
@@ -790,8 +803,9 @@ export function calculateCentralizedOvertime(input: CentralizedOTInput | any): C
     if (isNightShift && endMins < startMins) {
         // Shift crosses midnight, e.g. 21:00 to 06:00
         const endAbs = 1440 + endMins;
-        const outAbs = outMins < startMins ? 1440 + outMins : outMins;
-        const inAbs = inMins;
+        const nightCutoffMins = Math.floor((startMins + endMins) / 2);
+        const inAbs = inMins < nightCutoffMins ? 1440 + inMins : inMins;
+        const outAbs = outMins < startMins || outMins < nightCutoffMins ? 1440 + outMins : outMins;
 
         if (preShiftAllowed && inAbs < startMins) {
             preShiftMins = Math.max(0, startMins - inAbs);

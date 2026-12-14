@@ -11,6 +11,12 @@ import {
 } from './centralized-ot-calculator';
 import { enrichPayrollAttendanceRecords } from './payroll-attendance-enrichment';
 import { resolvePayrollLatePenaltySummary } from './late-penalty-calc';
+import {
+    SalaryOTDecision,
+    SalaryOTSyncItem,
+    getMonthsInDateRangeYM,
+    syncSalaryPeriodsOTLedger,
+} from './db-ot-ledger';
 import { AutoSundayCompanyLike, isHolidayAllCompany, doesHolidayApplyToDepartment } from './holiday-utils';
 import {
     PayrollCalculationData,
@@ -73,6 +79,7 @@ function computeWeeklyPayrollFromContext(params: {
     includeOT: boolean;
     includeAdvanceGiven: boolean;
     includeAdvanceDeduction: boolean;
+    otSalaryDecision?: SalaryOTDecision | null;
 }): PayrollCalculationData {
     const {
         empPk,
@@ -97,7 +104,8 @@ function computeWeeklyPayrollFromContext(params: {
         advancePaymentAmount,
         includeOT,
         includeAdvanceGiven,
-        includeAdvanceDeduction
+        includeAdvanceDeduction,
+        otSalaryDecision = null
     } = params;
 
     const totalWorkingDays = attendance.totalDays;
@@ -205,8 +213,9 @@ function computeWeeklyPayrollFromContext(params: {
         companyFullDayHours: compConfig?.pr_full_day_hours
     });
 
+    const effectiveIncludeOT = includeOT && otSalaryDecision?.decision !== 'skip';
     const otCalcRes = calculatePayrollOvertime({
-        isOtAssigned: includeOT ? undefined : false,
+        isOtAssigned: effectiveIncludeOT ? undefined : false,
         pr_ot_applicable: attendance.pr_ot_applicable,
         otRatePerHour: customRate,
         dailyOtEntries: validAttRows,
@@ -220,7 +229,7 @@ function computeWeeklyPayrollFromContext(params: {
     });
 
     const isEmpOtGiven = otCalcRes.isAssigned;
-    if (includeOT && isEmpOtGiven) {
+    if (effectiveIncludeOT && isEmpOtGiven) {
         eligibleOTHours = otCalcRes.hours;
         otRatePerHour = otCalcRes.ratePerHour;
         otAmount = otCalcRes.amount;
@@ -232,13 +241,15 @@ function computeWeeklyPayrollFromContext(params: {
         otAmount = 0;
         eligibleOTHours = 0;
         otRatePerHour = 0;
-        otMessage = includeOT ? OT_NOT_ASSIGNED_MESSAGE : 'Overtime excluded from calculation.';
-        otCalculationMethod = includeOT ? 'not_assigned' : 'excluded';
+        otMessage = effectiveIncludeOT
+            ? OT_NOT_ASSIGNED_MESSAGE
+            : (otSalaryDecision?.decision === 'skip' ? 'Overtime skipped via OT Payout decision.' : 'Overtime excluded from calculation.');
+        otCalculationMethod = effectiveIncludeOT ? 'not_assigned' : (otSalaryDecision?.decision === 'skip' ? 'skipped' : 'excluded');
     }
 
     let systemOtHours = 0;
     let systemOtAmount = 0;
-    if (includeOT) {
+    if (effectiveIncludeOT) {
         systemOtHours = eligibleOTHours > 0 ? Math.round(eligibleOTHours * 100) / 100 : 0;
         systemOtAmount = Math.round(otAmount * 100) / 100;
         if (isEmpOtGiven && eligibleOTHours === 0 && validAttRows.length === 0 && savedPayroll) {
@@ -246,6 +257,9 @@ function computeWeeklyPayrollFromContext(params: {
             const savedOtHrs = parseFloat(savedPayroll.pr_ot_hours);
             if (!isNaN(savedOtAmt) && savedOtAmt > 0) otAmount = savedOtAmt;
             if (!isNaN(savedOtHrs) && savedOtHrs > 0) eligibleOTHours = savedOtHrs;
+        }
+        if (isEmpOtGiven && otSalaryDecision?.decision === 'partial') {
+            otAmount = Math.max(0, Math.round(Number(otSalaryDecision.amount || 0) * 100) / 100);
         }
     } else {
         otAmount = 0;
@@ -493,6 +507,7 @@ function computeDailyPayrollFromContext(params: {
     includeAdvanceGiven: boolean;
     includeAdvanceDeduction: boolean;
     customDailyRate?: number;
+    otSalaryDecision?: SalaryOTDecision | null;
 }): PayrollCalculationData & Record<string, any> {
     const {
         empPk,
@@ -516,7 +531,8 @@ function computeDailyPayrollFromContext(params: {
         includeOT,
         includeAdvanceGiven,
         includeAdvanceDeduction,
-        customDailyRate
+        customDailyRate,
+        otSalaryDecision = null
     } = params;
 
     const totalWorkingDays = attendance.totalDays;
@@ -598,8 +614,9 @@ function computeDailyPayrollFromContext(params: {
         empMaster: empMasterForOt,
         companyFullDayHours: compConfig?.pr_full_day_hours
     });
+    const effectiveIncludeOT = includeOT && otSalaryDecision?.decision !== 'skip';
     const otCalc = calculatePayrollOvertime({
-        isOtAssigned: includeOT ? undefined : false,
+        isOtAssigned: effectiveIncludeOT ? undefined : false,
         pr_ot_applicable: attendance.pr_ot_applicable,
         otRatePerHour: customOtRate,
         dailyOtEntries: validAttRows,
@@ -620,16 +637,18 @@ function computeDailyPayrollFromContext(params: {
     let eligibleOTHours = 0;
     let otTotalHours = 0;
     let otMessage = '';
-    if (includeOT && isOtEligibleForSalary) {
-        otAmount = otCalc.amount;
+    if (effectiveIncludeOT && isOtEligibleForSalary) {
+        otAmount = otSalaryDecision?.decision === 'partial'
+            ? Math.max(0, Math.round(Number(otSalaryDecision.amount || 0) * 100) / 100)
+            : otCalc.amount;
         otRatePerHour = otCalc.ratePerHour;
         eligibleOTHours = otCalc.hours;
         otTotalHours = otCalc.totalHours || otCalc.hours;
         otMessage = otCalc.hours === 0 ? 'No overtime hours worked' : otCalc.summaryText;
     } else {
-        otRatePerHour = includeOT && isOtEligibleForSalary ? customOtRate : 0;
-        otMessage = !includeOT
-            ? 'Overtime excluded from calculation.'
+        otRatePerHour = effectiveIncludeOT && isOtEligibleForSalary ? customOtRate : 0;
+        otMessage = !effectiveIncludeOT
+            ? (otSalaryDecision?.decision === 'skip' ? 'Overtime skipped via OT Payout decision.' : 'Overtime excluded from calculation.')
             : (otCalc.notAssignedMessage || OT_NOT_ASSIGNED_MESSAGE);
     }
 
@@ -790,6 +809,8 @@ function computeHourlyPayrollFromContext(params: {
     includeAdvanceGiven: boolean;
     includeAdvanceDeduction: boolean;
     customHourlyRate?: number;
+    otMultiplier?: number;
+    otSalaryDecision?: SalaryOTDecision | null;
 }): PayrollCalculationData & Record<string, any> {
     const {
         empPk,
@@ -813,7 +834,9 @@ function computeHourlyPayrollFromContext(params: {
         includeOT,
         includeAdvanceGiven,
         includeAdvanceDeduction,
-        customHourlyRate
+        customHourlyRate,
+        otMultiplier = 1.0,
+        otSalaryDecision = null
     } = params;
 
     const standardWorkingDaysPerMonth = 30;
@@ -836,7 +859,8 @@ function computeHourlyPayrollFromContext(params: {
     const totalOvertimeHours = attendance.otEligibleHours ?? attendance.totalOvertimeHours;
     const regularWorkHours = Math.max(0, Math.round((totalClockedHours - totalOvertimeHours) * 100) / 100);
     const regularPay = Math.round(regularWorkHours * hourlyRateVal * 100) / 100;
-    const effectiveWorkHours = includeOT ? totalClockedHours : regularWorkHours;
+    const effectiveIncludeOT = includeOT && otSalaryDecision?.decision !== 'skip';
+    const effectiveWorkHours = effectiveIncludeOT ? totalClockedHours : regularWorkHours;
 
     const customOtRate = (otRule && otRule.pr_ot_rate_per_hour !== null && parseFloat(String(otRule.pr_ot_rate_per_hour)) > 0)
         ? parseFloat(String(otRule.pr_ot_rate_per_hour))
@@ -848,7 +872,7 @@ function computeHourlyPayrollFromContext(params: {
     });
 
     const otCalc = calculatePayrollOvertime({
-        isOtAssigned: includeOT ? undefined : false,
+        isOtAssigned: effectiveIncludeOT ? undefined : false,
         pr_ot_applicable: attendance.pr_ot_applicable,
         otRatePerHour: customOtRate,
         dailyOtEntries: validAttRows,
@@ -861,10 +885,16 @@ function computeHourlyPayrollFromContext(params: {
         periodEndDate: toDate
     });
 
-    const isEmpOtGiven = includeOT ? otCalc.isAssigned : Boolean(attendance.isOtAssigned);
-    const otRatePerHour = includeOT ? otCalc.ratePerHour : 0;
-    const otAmount = includeOT ? otCalc.amount : 0;
-    const otMessage = includeOT ? otCalc.summaryText : 'Overtime excluded from calculation.';
+    const safeOtMultiplier = otMultiplier && Number.isFinite(otMultiplier) && otMultiplier > 0 ? otMultiplier : 1.0;
+    const isEmpOtGiven = effectiveIncludeOT ? otCalc.isAssigned : Boolean(attendance.isOtAssigned);
+    const otRatePerHour = effectiveIncludeOT && isEmpOtGiven ? Math.round(otCalc.ratePerHour * safeOtMultiplier * 100) / 100 : 0;
+    const rawHourlyOtAmount = effectiveIncludeOT && isEmpOtGiven ? Math.round(otCalc.amount * safeOtMultiplier * 100) / 100 : 0;
+    const otAmount = effectiveIncludeOT && isEmpOtGiven && otSalaryDecision?.decision === 'partial'
+        ? Math.max(0, Math.round(Number(otSalaryDecision.amount || 0) * 100) / 100)
+        : rawHourlyOtAmount;
+    const otMessage = effectiveIncludeOT
+        ? otCalc.summaryText
+        : (otSalaryDecision?.decision === 'skip' ? 'Overtime skipped via OT Payout decision.' : 'Overtime excluded from calculation.');
 
     const effAdvDed = includeAdvanceDeduction ? advanceDeductionAmount : 0;
     const effMessDed = includeAdvanceDeduction ? messDeductionAmount : 0;
@@ -953,7 +983,7 @@ function computeHourlyPayrollFromContext(params: {
         otRatePerHour,
         otHours: otCalc.hours,
         otEligibleHours: otCalc.hours,
-        otTotalHours: includeOT && isEmpOtGiven ? (otCalc.totalHours || otCalc.hours) : 0,
+        otTotalHours: effectiveIncludeOT && isEmpOtGiven ? (otCalc.totalHours || otCalc.hours) : 0,
         isOtAssigned: isEmpOtGiven,
         otMessage,
         hasComponentsDivision: false,
@@ -1004,6 +1034,7 @@ export async function calculateRangePayrollBulk(params: RangeBulkPayrollParams):
         includeAdvanceGiven = true,
         includeAdvanceDeduction = true,
         customRate,
+        otMultiplier = 1.0,
         includeData = false
     } = params;
 
@@ -1118,7 +1149,8 @@ export async function calculateRangePayrollBulk(params: RangeBulkPayrollParams):
                 deductionsRes,
                 advDeductionsRes,
                 advPaymentsRes,
-                savedPayrollsRes
+                savedPayrollsRes,
+                otDecisionsRes
             ] = await Promise.all([
                 uncachedCompanyIds.length > 0
                     ? pool.query<RowDataPacket[]>('SELECT * FROM pr_company_master WHERE pr_company_id IN (?)', [uncachedCompanyIds])
@@ -1259,7 +1291,19 @@ export async function calculateRangePayrollBulk(params: RangeBulkPayrollParams):
                          WHERE pr_employee_id IN (?) AND pr_payroll_month = ?`,
                         [allLookupIds, payrollMonth]
                     ).catch(() => [[] as RowDataPacket[], null])
-                    : Promise.resolve([[] as RowDataPacket[], null])
+                    : Promise.resolve([[] as RowDataPacket[], null]),
+                (() => {
+                    const decisionMonths = getMonthsInDateRangeYM(fromDate, toDate);
+                    if (companyIds.length === 0 || decisionMonths.length === 0) {
+                        return Promise.resolve([[] as RowDataPacket[], null]);
+                    }
+                    return pool.query<RowDataPacket[]>(
+                        `SELECT pr_company_id, pr_employee_id, pr_salary_month, pr_decision, pr_amount
+                         FROM pr_ot_salary_decisions
+                         WHERE pr_company_id IN (?) AND pr_salary_month IN (?)`,
+                        [companyIds, decisionMonths]
+                    ).catch(() => [[] as RowDataPacket[], null]);
+                })()
             ]);
 
             if (uncachedCompanyIds.length > 0) {
@@ -1361,6 +1405,21 @@ export async function calculateRangePayrollBulk(params: RangeBulkPayrollParams):
             const savedPayrollMap = new Map<string, any>();
             for (const r of (savedPayrollsRes[0] || [])) {
                 savedPayrollMap.set(String(r.pr_employee_id), r);
+            }
+            const rangeMonths = getMonthsInDateRangeYM(fromDate, toDate);
+            const preferredDecMonth = rangeMonths[rangeMonths.length - 1] || toDate.slice(0, 7);
+            const otDecisionMap = new Map<string, SalaryOTDecision>();
+            for (const r of (otDecisionsRes?.[0] || [])) {
+                const key = `${Number(r.pr_company_id)}:${Number(r.pr_employee_id)}`;
+                const isPreferred = String(r.pr_salary_month) === preferredDecMonth;
+                if (!otDecisionMap.has(key) || isPreferred) {
+                    otDecisionMap.set(key, {
+                        employeeId: Number(r.pr_employee_id),
+                        decision: r.pr_decision,
+                        amount: Number(r.pr_amount || 0),
+                        remarks: null
+                    });
+                }
             }
 
             const chunkCalculated: PayrollCalculationData[] = [];
@@ -1510,6 +1569,12 @@ export async function calculateRangePayrollBulk(params: RangeBulkPayrollParams):
                     const incentiveAmount = incentivesMap.get(String(empPk)) ?? incentivesMap.get(String(empId)) ?? 0;
                     const customDeductionAmount = deductionsMap.get(String(empPk)) ?? deductionsMap.get(String(empId)) ?? 0;
 
+                    const ledgerEmpId = Number(empMaster.pr_employee_id || 0) || empPk;
+                    const otSalaryDecision =
+                        otDecisionMap.get(`${companyId}:${ledgerEmpId}`) ??
+                        otDecisionMap.get(`${companyId}:${empPk}`) ??
+                        null;
+
                     let payrollData: PayrollCalculationData;
                     if (mode === 'WEEKLY') {
                         const savedPayroll = savedPayrollMap.get(String(empPk)) || savedPayrollMap.get(String(empId)) || null;
@@ -1536,7 +1601,8 @@ export async function calculateRangePayrollBulk(params: RangeBulkPayrollParams):
                             advancePaymentAmount,
                             includeOT,
                             includeAdvanceGiven,
-                            includeAdvanceDeduction
+                            includeAdvanceDeduction,
+                            otSalaryDecision
                         });
                     } else if (mode === 'DAILY') {
                         payrollData = computeDailyPayrollFromContext({
@@ -1561,7 +1627,8 @@ export async function calculateRangePayrollBulk(params: RangeBulkPayrollParams):
                             includeOT,
                             includeAdvanceGiven,
                             includeAdvanceDeduction,
-                            customDailyRate: customRate
+                            customDailyRate: customRate,
+                            otSalaryDecision
                         });
                     } else {
                         payrollData = computeHourlyPayrollFromContext({
@@ -1586,7 +1653,9 @@ export async function calculateRangePayrollBulk(params: RangeBulkPayrollParams):
                             includeOT,
                             includeAdvanceGiven,
                             includeAdvanceDeduction,
-                            customHourlyRate: customRate
+                            customHourlyRate: customRate,
+                            otMultiplier,
+                            otSalaryDecision
                         });
                     }
 
@@ -1638,6 +1707,34 @@ export async function calculateRangePayrollBulk(params: RangeBulkPayrollParams):
                     );
 
                     await connection.commit();
+
+                    const ledgerSyncItems: SalaryOTSyncItem[] = chunkCalculated
+                        .map((p) => {
+                            const cId = Number(p.companyId ?? empByPk.get(p.employeeId)?.pr_company_id ?? 0);
+                            if (!cId) return null;
+                            const oldP = existingPayrollMap.get(String(p.employeeId));
+                            return {
+                                companyId: cId,
+                                rawEmployeeId: Number(p.employeeId),
+                                payrollType: mode,
+                                fromDate,
+                                toDate,
+                                prevPaidAmount: Number(oldP?.pr_ot_amount || 0),
+                                paidAmount: Number(p.otAmount || 0),
+                                earnedHoursInPeriod: Number(p.otEligibleHours ?? p.otHours ?? 0),
+                                earnedAmountInPeriod: Number(p.otAmount || 0),
+                                knownFullMonthEarned: false,
+                                remarks: `Paid via ${mode.charAt(0) + mode.slice(1).toLowerCase()} Bulk Salary (${payrollMonth})`
+                            };
+                        })
+                        .filter(Boolean) as SalaryOTSyncItem[];
+                    if (ledgerSyncItems.length > 0) {
+                        try {
+                            await syncSalaryPeriodsOTLedger(ledgerSyncItems);
+                        } catch (ledgerErr) {
+                            console.error(`Failed to sync OT ledger in ${mode} bulk save:`, ledgerErr);
+                        }
+                    }
 
                     const batchLogs: ActivityLogBatchItem[] = chunkCalculated
                         .map((p) => {

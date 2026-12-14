@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { executeQuery } from '../utils/db';
 import { ensureRbacTables, cleanupRemovedModules } from '../utils/rbac';
-import { clearPermissionCache, verifyAuth } from '../utils/auth';
+import { clearPermissionCache, verifyAuth, checkPermission } from '../utils/auth';
 import { enterDatabaseContext, resolveActiveCompanyId } from '@/lib/db';
 
 export const dynamic = 'force-dynamic';
@@ -21,7 +21,7 @@ export async function GET(req: Request) {
         const seedCompanyId = await resolveActiveCompanyId(user?.companyId);
 
         // Ensure all system modules exist in pr_module_master once per process
-        if (!(globalThis as any)._permissionsModulesEnsuredV12) {
+        if (!(globalThis as any)._permissionsModulesEnsuredV15) {
             const missingModules = [
                 ['SALARY_STRUCTURE', 'Salary Structure'],
                 ['IMPORT', 'Master Setup'],
@@ -30,7 +30,8 @@ export async function GET(req: Request) {
                 ['SHIFT_ASSIGNMENT', 'Shift Change / Assignment'],
                 ['OVERTIME_HOURS', 'OT Entry'],
                 ['ADVANCE_DEDUCTION', 'Advance & Deduction'],
-                ['LEAVE_ENTITLEMENT', 'Leave Updates'],
+                ['LEAVE_APPLY', 'Leave Apply'],
+                ['EMPLOYEE_LEAVE_ALLOCATION', 'Leave Allocation'],
                 ['LEAVE_REQUEST', 'Leave Approval'],
                 ['MY_LEAVE', 'Personal Leave (My Leave)'],
                 ['MESS_WHATSAPP', 'Mess Whatsapp Alert'],
@@ -45,6 +46,9 @@ export async function GET(req: Request) {
                 ['CALCULATE_HOURLY', 'Calculate Hourly'],
                 ['CONSOLIDATED_SALARY_SLIP', 'Consolidated Slips'],
                 ['OT_AMOUNT', 'OT Report'],
+                ['OT_RULES', 'OT Rule'],
+                ['ITD', 'Income Tax Declarations'],
+                ['TDS_REPORT', 'TDS Report'],
                 ['ADVANCE_REPORT', 'Advance Report'],
                 ['PF_REPORT', 'PF Report'],
                 ['SPLIT_AMOUNT', 'Split Amount'],
@@ -92,6 +96,10 @@ export async function GET(req: Request) {
                 ['CALCULATE_PAYROLL', 'CALCULATE_DAILY'],
                 ['CALCULATE_PAYROLL', 'CALCULATE_HOURLY'],
                 ['REPORTS', 'PF_REPORT'],
+                ['REPORTS', 'TDS_REPORT'],
+                ['PAYROLL', 'ITD'],
+                ['RULES', 'OT_RULES'],
+                ['LEAVE_APPLY', 'EMPLOYEE_LEAVE_ALLOCATION'],
                 ['ADVANCE_DEDUCTION', 'ADVANCE_REPORT'],
             ];
             for (const [srcCode, targetCode] of copyFullPairs) {
@@ -139,11 +147,10 @@ export async function GET(req: Request) {
             // Clean up removed modules if previously seeded
             await cleanupRemovedModules([
                 'ADD_EMPLOYEE',
-                'OT_RULES',
+                'LEAVE_ENTITLEMENT',
                 'INCENTIVE',
                 'ATTENDANCE',
                 'OT_MANAGEMENT',
-                'ITD',
                 'PERMISSION_REPORT',
                 'SHIFT_DETAILS',
                 'DEVICE_SETUP',
@@ -160,7 +167,7 @@ export async function GET(req: Request) {
             ]);
             clearPermissionCache();
 
-            (globalThis as any)._permissionsModulesEnsuredV12 = true;
+            (globalThis as any)._permissionsModulesEnsuredV15 = true;
         }
 
         const rows: any = await executeQuery(`
@@ -185,7 +192,13 @@ export async function POST(req: Request) {
     clearPermissionCache();
     try {
         setupTenantContext(req);
-        const { user } = verifyAuth(req);
+        const { authenticated, user } = verifyAuth(req);
+        if (!authenticated) {
+            return NextResponse.json({ success: false, message: 'Unauthorized' }, { status: 401 });
+        }
+        if (!(await checkPermission(user, 'ROLE_PERMISSION', 'create'))) {
+            return NextResponse.json({ success: false, message: 'Permission Denied' }, { status: 403 });
+        }
         await ensureRbacTables();
         const body = await req.json();
         const { module, name, pr_company_id, companyId: bodyCompanyId } = body || {};

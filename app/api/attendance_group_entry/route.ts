@@ -12,6 +12,9 @@ import {
     countMonthlyPermissionUsage,
     countMonthlyPermissionMinutes,
     countMonthlyTotalPermissionUsage,
+    evaluatePermissionWaiver,
+    getPermissionDurationHours,
+    getShiftDurationHours,
     timeToMinutes,
     formatHoursToHM
 } from '@/lib/shift-attendance';
@@ -298,17 +301,17 @@ async function processSingleAttendanceRecord(data: any) {
             // Calculate work hours and status if times are provided
             const shift = await getEmployeeShiftForDate(Number(employeeId), date);
             const fullDayThresh = Number(fullDayHours) || 0;
-            const shiftDuration = shift ? ((timeToMinutes(shift.pr_end_time) - timeToMinutes(shift.pr_start_time)) / 60) : 0;
+            const shiftDuration = getShiftDurationHours(shift);
             const target = fullDayThresh > 0 ? fullDayThresh : shiftDuration;
 
             if (shift) {
                 const permission = await getApprovedPermission(Number(employeeId), date);
-                let permissionHours = 0;
-                if (permission) {
-                    const pStart = permission.pr_from_time.length === 5 ? permission.pr_from_time + ':00' : permission.pr_from_time;
-                    const pEnd = permission.pr_to_time.length === 5 ? permission.pr_to_time + ':00' : permission.pr_to_time;
-                    permissionHours = Math.max(0, (timeToMinutes(pEnd) - timeToMinutes(pStart)) / 60);
-                }
+                const permissionHours = permission
+                    ? getPermissionDurationHours(
+                        permission.pr_from_time.length === 5 ? permission.pr_from_time + ':00' : permission.pr_from_time,
+                        permission.pr_to_time.length === 5 ? permission.pr_to_time + ':00' : permission.pr_to_time
+                      )
+                    : 0;
 
                 workHours = 0;
                 if (sessions && sessions.length > 0) {
@@ -404,22 +407,24 @@ async function processSingleAttendanceRecord(data: any) {
                 // --- Permission Waived Check ---
                 // Even with determineAttendanceStatus returning HALF_DAY, we can "waive" it if permission covers the gap
                 if ((isLate || isEarlyExit || statusResult.isPenaltyLate || statusResult.isPenaltyEarly) && permission) {
-                    const checkInMinsVal = timeToMinutes(checkIn);
-                    const checkOutMinsVal = timeToMinutes(checkOut);
-                    const permStartMins = timeToMinutes(permission.pr_from_time);
-                    const permEndMins = timeToMinutes(permission.pr_to_time);
-                    const startMinsVal = timeToMinutes(shift.pr_start_time);
-                    const endMinsVal = timeToMinutes(shift.pr_end_time);
-                    const shiftGraceInVal = shift.pr_shift_grace_in_minutes ?? shift.pr_grace_in_minutes ?? 0;
-                    const shiftGraceOutVal = shift.pr_shift_grace_out_minutes ?? shift.pr_grace_out_minutes ?? 0;
+                    const waiver = evaluatePermissionWaiver({
+                        checkInTime: checkIn,
+                        checkOutTime: checkOut,
+                        permFromTime: permission.pr_from_time,
+                        permToTime: permission.pr_to_time,
+                        shift,
+                        isLateOrPenalty: isLate || statusResult.isPenaltyLate,
+                        isEarlyOrPenalty: isEarlyExit || statusResult.isPenaltyEarly,
+                        strictBoundary: true,
+                    });
 
                     let waived = false;
-                    if ((isLate || statusResult.isPenaltyLate) && checkInMinsVal >= permStartMins && checkInMinsVal <= (permEndMins + shiftGraceInVal) && permStartMins <= (startMinsVal + shiftGraceInVal)) {
+                    if (waiver.lateWaived) {
                         isLate = false;
                         waived = true;
                         manualNotes += ' [Late Waived]';
                     }
-                    if ((isEarlyExit || statusResult.isPenaltyEarly) && checkOutMinsVal <= permEndMins && checkOutMinsVal >= (permStartMins - shiftGraceOutVal) && permEndMins >= (endMinsVal - shiftGraceOutVal)) {
+                    if (waiver.earlyWaived) {
                         isEarlyExit = false;
                         waived = true;
                         manualNotes += ' [Early Exit Waived]';

@@ -90,22 +90,17 @@ export default function BackupPage() {
     setTimeout(() => setError(null), 3000);
   };
 
-  // Prevent Escape key from navigating away (intercepting GlobalNavigation router.back())
+  // Cancel active export on Escape; otherwise allow GlobalNavigation router.back()
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && exporting) {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
-
-        // If currently exporting, Esc cancels the export safely
-        if (exporting) {
-          handleCancelExport();
-        }
+        handleCancelExport();
       }
     };
 
-    // Capture phase intercepts before GlobalNavigation's listener
     window.addEventListener('keydown', handleKeyDown, true);
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);

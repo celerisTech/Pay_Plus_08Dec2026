@@ -296,26 +296,10 @@ export default function ManualAttendanceEntryPage() {
     const [showCustomLeaveInput, setShowCustomLeaveInput] = useState<boolean>(false);
     const [customLeaveInputText, setCustomLeaveInputText] = useState<string>('');
 
-    const STANDARD_LEAVE_CATEGORIES = useMemo(() => [
-        'Casual Leave (CL)',
-        'Sick Leave (SL)',
-        'Earned Leave (EL)',
-        'Personal Leave (PL)',
-        'On Duty (OD)',
-        'Festivals',
-        'Saturday',
-        'Sunday',
-        'Weekend',
-        'General',
-        'Emergency',
-        'Comp Ops',
-        'Other'
-    ], []);
-
     const handleAddCustomLeaveType = () => {
         const val = customLeaveInputText.trim();
         if (!val) return;
-        if (!customLeaveTypeList.includes(val) && !STANDARD_LEAVE_CATEGORIES.includes(val)) {
+        if (!customLeaveTypeList.includes(val) && !leaveTypes.some(lt => lt.pr_leave_name === val)) {
             setCustomLeaveTypeList(prev => [...prev, val]);
         }
         setModalLeaveType(val);
@@ -377,7 +361,12 @@ export default function ManualAttendanceEntryPage() {
 
         const hasIn = Boolean(cellRecord?.checkIn && cellRecord.checkIn !== '-' && cellRecord.checkIn !== '00:00:00');
         const hasOut = Boolean(cellRecord?.checkOut && cellRecord.checkOut !== '-' && cellRecord.checkOut !== '00:00:00' && cellRecord.checkOut !== cellRecord?.checkIn);
-        const isMissedPunch = !['HOLIDAY', 'WEEK_OFF', 'WO', 'WEEKOFF', 'LEAVE'].includes(rawStatus || '') && (
+        const upperRaw = (rawStatus || '').toUpperCase().trim();
+        const isLeaveStatus =
+            upperRaw === 'LEAVE' ||
+            String(cellRecord?.leaveType || '').startsWith('On Leave:') ||
+            !['', 'P', 'PRESENT', 'A', 'ABSENT', 'HD', 'HALF_DAY', 'OD', 'ON_DUTY', 'HOLIDAY', 'H', 'WEEK_OFF', 'WO', 'WEEKOFF', 'MISSING', 'NOT_RECORDED', 'UPCOMING'].includes(upperRaw);
+        const isMissedPunch = !isLeaveStatus && !['HOLIDAY', 'WEEK_OFF', 'WO', 'WEEKOFF', 'LEAVE'].includes(upperRaw) && (
             (hasIn && !hasOut) || (!hasIn && hasOut)
         );
 
@@ -392,18 +381,6 @@ export default function ManualAttendanceEntryPage() {
                 if (diffH >= 24) {
                     rawStatus = 'ABSENT';
                 }
-            }
-        }
-
-        if (hasIn && hasOut && !isMissedPunch && !['HOLIDAY', 'WEEK_OFF', 'WO', 'WEEKOFF', 'LEAVE', 'OD', 'ON_DUTY'].includes(rawStatus || '')) {
-            const workedH = parseFloat(String((cellRecord as any)?.workHours || 0)) || 0;
-            const fullTarget = parseFloat(String((cellRecord as any)?.pr_full_day_hours ));
-            if (workedH >= (fullTarget * 0.65) || workedH >= (fullTarget - 0.5)) {
-                rawStatus = 'PRESENT';
-            } else if (workedH >= (fullTarget * 0.5) || workedH > 0) {
-                rawStatus = 'HALF_DAY';
-            } else {
-                rawStatus = 'PRESENT';
             }
         }
 
@@ -843,8 +820,8 @@ export default function ManualAttendanceEntryPage() {
 
             return matchesSearch && matchesDepartment && matchesSubdepartment && matchesDesignation;
         }).sort((a, b) => {
-            const idA = String(a.pr_employee_id ?? a.pr_employee_code ?? a.id ?? '').trim();
-            const idB = String(b.pr_employee_id ?? b.pr_employee_code ?? b.id ?? '').trim();
+            const idA = String(a.pr_employee_id ?? a.id ?? '').trim();
+            const idB = String(b.pr_employee_id ?? b.id ?? '').trim();
             const comp = idA.localeCompare(idB, undefined, { numeric: true, sensitivity: 'base' });
             if (comp !== 0) return comp;
             return getEmployeeDisplayName(a).localeCompare(getEmployeeDisplayName(b));
@@ -1008,8 +985,7 @@ export default function ManualAttendanceEntryPage() {
             const targetId = selectedEmployeeIds[0];
             const emp = employees.find(e =>
                 String(e.id) === String(targetId) ||
-                String(e.pr_employee_id) === String(targetId) ||
-                String(e.pr_employee_code) === String(targetId)
+                String(e.pr_employee_id) === String(targetId)
             );
             if (emp) {
                 const empNameStr = `${getEmployeeDisplayName(emp)} (Emp ID: ${emp.pr_employee_id || ''})`;
@@ -1223,7 +1199,7 @@ export default function ManualAttendanceEntryPage() {
         return { year, month, daysInMonth, days };
     };
 
-    const fetchGroupMonthlyAttendance = useCallback(async () => {
+    const fetchGroupMonthlyAttendance = useCallback(async (silent: boolean = false) => {
         if (!selectedCompanyId || !selectedGroupMonth) return;
         const [yearStr, monthStr] = selectedGroupMonth.split('-');
         const year = parseInt(yearStr, 10);
@@ -1233,15 +1209,15 @@ export default function ManualAttendanceEntryPage() {
         const endDate = `${selectedGroupMonth}-${String(daysInMonth).padStart(2, '0')}`;
 
         try {
-            setLoadingGroupAttendance(true);
+            if (!silent) setLoadingGroupAttendance(true);
             const params = new URLSearchParams();
             params.append('companyId', selectedCompanyId);
             params.append('startDate', startDate);
             params.append('endDate', endDate);
 
             const [res, holRes, toggleRes] = await Promise.all([
-                authenticatedFetch(`/api/attendance?${params.toString()}`),
-                authenticatedFetch(`/api/holiday?companyId=${selectedCompanyId}&year=${year}`),
+                authenticatedFetch(`/api/attendance?${params.toString()}`, { cache: 'no-store' }),
+                authenticatedFetch(`/api/holiday?companyId=${selectedCompanyId}&year=${year}`, { cache: 'no-store' }),
                 authenticatedFetch(`/api/company/week-off-toggle?companyId=${selectedCompanyId}`, { cache: 'no-store' })
             ]);
 
@@ -1305,7 +1281,7 @@ export default function ManualAttendanceEntryPage() {
         } catch (err) {
             console.error('Failed to fetch group monthly attendance:', err);
         } finally {
-            setLoadingGroupAttendance(false);
+            if (!silent) setLoadingGroupAttendance(false);
         }
     }, [selectedCompanyId, selectedGroupMonth]);
 
@@ -1314,6 +1290,44 @@ export default function ManualAttendanceEntryPage() {
             fetchGroupMonthlyAttendance();
         }
     }, [activeManualTab, selectedCompanyId, selectedGroupMonth, fetchGroupMonthlyAttendance]);
+
+    useEffect(() => {
+        if (activeManualTab !== 'group' || !selectedCompanyId) return;
+
+        const handleSilentRefresh = () => {
+            if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+            fetchGroupMonthlyAttendance(true);
+        };
+
+        const intervalId = setInterval(handleSilentRefresh, 10000);
+        window.addEventListener('focus', handleSilentRefresh);
+        document.addEventListener('visibilitychange', handleSilentRefresh);
+
+        return () => {
+            clearInterval(intervalId);
+            window.removeEventListener('focus', handleSilentRefresh);
+            document.removeEventListener('visibilitychange', handleSilentRefresh);
+        };
+    }, [activeManualTab, selectedCompanyId, fetchGroupMonthlyAttendance]);
+
+    useEffect(() => {
+        const handleEscModals = (e: KeyboardEvent) => {
+            if (e.key !== 'Escape') return;
+            if (cellModalOpen) {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                setCellModalOpen(false);
+                return;
+            }
+            if (isHolidayModalOpen) {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                setIsHolidayModalOpen(false);
+            }
+        };
+        window.addEventListener('keydown', handleEscModals, true);
+        return () => window.removeEventListener('keydown', handleEscModals, true);
+    }, [cellModalOpen, isHolidayModalOpen]);
 
     const handleSaveHolidayFromGroupEntry = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -1469,7 +1483,7 @@ export default function ManualAttendanceEntryPage() {
                 pr_employee_id: empId,
                 pr_company_id: parseInt(selectedCompanyId),
                 attendance_date: dateStr,
-                full_day_hours: fullDayHours ,
+                full_day_hours: fullDayHours,
                 notes: options?.notes || `Group Entry: ${status}`,
                 created_by: user?.userId || 'SYSTEM'
             };
@@ -1701,9 +1715,10 @@ export default function ManualAttendanceEntryPage() {
             };
         }
         let label = 'L';
-        if (statusStr.includes('CL') || statusStr === 'Casual Leave (CL)') label = 'CL';
-        else if (statusStr.includes('SL') || statusStr === 'Sick Leave (SL)') label = 'SL';
-        else if (statusStr.includes('PL') || statusStr === 'Personal Leave (PL)') label = 'PL';
+        const statusLower = statusStr.toLowerCase();
+        if (statusStr.includes('CL') || statusStr === 'Casual Leave (CL)' || statusLower.includes('casual')) label = 'CL';
+        else if (statusStr.includes('SL') || statusStr === 'Sick Leave (SL)' || statusLower.includes('sick')) label = 'SL';
+        else if (statusStr.includes('PL') || statusStr === 'Personal Leave (PL)' || statusLower.includes('personal') || statusLower.includes('privilege')) label = 'PL';
 
         return {
             bg: 'bg-amber-100/90 hover:bg-amber-200 text-amber-900 border-amber-200/80',
@@ -1878,7 +1893,7 @@ export default function ManualAttendanceEntryPage() {
                 pr_employee_id: emp.pr_employee_id,
                 pr_company_id: parseInt(selectedCompanyId),
                 attendance_date: dateStr,
-                full_day_hours: fullDayHours ,
+                full_day_hours: fullDayHours,
                 status: targetStatus,
                 check_in_time: null,
                 check_out_time: null,
@@ -1918,8 +1933,8 @@ export default function ManualAttendanceEntryPage() {
 
             return matchesDept && matchesSubDept && matchesDesig && matchesSearch;
         }).sort((a, b) => {
-            const idA = String(a.pr_employee_id ?? a.pr_employee_code ?? a.id ?? '').trim();
-            const idB = String(b.pr_employee_id ?? b.pr_employee_code ?? b.id ?? '').trim();
+            const idA = String(a.pr_employee_id ?? a.id ?? '').trim();
+            const idB = String(b.pr_employee_id ?? b.id ?? '').trim();
             const comp = idA.localeCompare(idB, undefined, { numeric: true, sensitivity: 'base' });
             if (comp !== 0) return comp;
             return getEmployeeDisplayName(a).localeCompare(getEmployeeDisplayName(b));
@@ -2686,15 +2701,11 @@ export default function ManualAttendanceEntryPage() {
                                         }}
                                         className="w-full px-3 py-2 bg-gray-50 border border-gray-300 rounded-sm text-sm font-semibold text-gray-800 focus:ring-2 focus:ring-blue-500 outline-none"
                                     >
-                                        <optgroup label="Standard Categories">
-                                            {STANDARD_LEAVE_CATEGORIES.map((cat) => (
-                                                <option key={cat} value={cat}>
-                                                    {cat}
-                                                </option>
-                                            ))}
-                                        </optgroup>
+                                        {leaveTypes.length === 0 && customLeaveTypeList.length === 0 && (
+                                            <option value="" disabled>No leave types created</option>
+                                        )}
                                         {leaveTypes.length > 0 && (
-                                            <optgroup label="System Leave Types">
+                                            <optgroup label="Leave Types">
                                                 {leaveTypes.map((lt) => (
                                                     <option key={lt.pr_leave_code} value={lt.pr_leave_name}>
                                                         {lt.pr_leave_name}
@@ -3214,19 +3225,17 @@ export default function ManualAttendanceEntryPage() {
                                                 key={opt.id}
                                                 type="button"
                                                 onClick={() => setHolidayFormData({ ...holidayFormData, pr_holiday_session: opt.id })}
-                                                className={`flex items-center justify-between p-3 rounded-xl border-2 transition-all cursor-pointer text-left ${
-                                                    isSelected
-                                                        ? 'border-indigo-500 bg-indigo-50/40 ring-2 ring-indigo-500/10'
-                                                        : 'border-slate-200 hover:border-slate-300 bg-white'
-                                                }`}
+                                                className={`flex items-center justify-between p-3 rounded-xl border-2 transition-all cursor-pointer text-left ${isSelected
+                                                    ? 'border-indigo-500 bg-indigo-50/40 ring-2 ring-indigo-500/10'
+                                                    : 'border-slate-200 hover:border-slate-300 bg-white'
+                                                    }`}
                                             >
                                                 <div>
                                                     <div className="text-xs font-bold text-slate-900">{opt.label}</div>
                                                     <div className="text-[11px] font-medium text-slate-500 mt-0.5">{opt.sub}</div>
                                                 </div>
-                                                <div className={`w-4 h-4 rounded-full border-2 flex items-center justify-center flex-shrink-0 ${
-                                                    isSelected ? 'border-indigo-600 bg-white' : 'border-slate-300 bg-white'
-                                                }`}>
+                                                <div className={`w-4 h-4 rounded-full border-2 flex items-center justify-center flex-shrink-0 ${isSelected ? 'border-indigo-600 bg-white' : 'border-slate-300 bg-white'
+                                                    }`}>
                                                     {isSelected && <div className="w-2 h-2 rounded-full bg-indigo-600" />}
                                                 </div>
                                             </button>

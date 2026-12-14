@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import pool, { RowDataPacket, ResultSetHeader } from '@/lib/db';
 import { verifyAuth, checkPermission } from '../../utils/auth';
-import { logActivity } from '@/lib/activity-logger';
+import { logActivity, resolveChangedByName } from '@/lib/activity-logger';
 
 export const dynamic = 'force-dynamic';
 
@@ -122,7 +122,7 @@ export async function POST(request: NextRequest) {
                     'UPDATE',
                     JSON.stringify(shiftRows[0]),
                     JSON.stringify(updatedShiftRows[0]),
-                    user.userId ? String(user.userId) : (user.username || 'SYSTEM')
+                    (await resolveChangedByName(user.username || user.userId)) || 'SYSTEM'
                 ]);
             }
         }

@@ -1,16 +1,94 @@
 import { NextResponse } from 'next/server';
-import path from 'path';
-import { exec } from 'child_process';
-import { promisify } from 'util';
+import { spawn } from 'child_process';
 import fs from '@/lib/fs-runtime';
-import os from 'os';
 import AdmZip from 'adm-zip';
-import { dbConfig } from '@/lib/db';
+import mysqldumpPkg from 'mysqldump';
+import { dbConfig, getActiveTenantDatabase } from '@/lib/db';
 import { verifyAuth, checkPermission } from '../../utils/auth';
 
 export const dynamic = 'force-dynamic';
 
-const execAsync = promisify(exec);
+function getMysqldumpBinaryPath() {
+    let mysqldumpPath = 'mysqldump';
+    if (process.platform === 'win32') {
+        const possiblePaths = [
+            'C:\\Program Files\\MySQL\\MySQL Server 8.0\\bin\\mysqldump.exe',
+            'C:\\Program Files\\MySQL\\MySQL Server 8.1\\bin\\mysqldump.exe',
+            'C:\\Program Files\\MySQL\\MySQL Server 8.2\\bin\\mysqldump.exe',
+            'C:\\Program Files\\MySQL\\MySQL Server 8.3\\bin\\mysqldump.exe',
+            'C:\\Program Files\\MySQL\\MySQL Server 8.4\\bin\\mysqldump.exe',
+            'C:\\xampp\\mysql\\bin\\mysqldump.exe'
+        ];
+
+        for (const p of possiblePaths) {
+            if (fs.existsSync(p)) {
+                mysqldumpPath = p;
+                break;
+            }
+        }
+    }
+    return mysqldumpPath;
+}
+
+function runMysqldump(binaryPath, args) {
+    return new Promise((resolve, reject) => {
+        const child = spawn(binaryPath, args, {
+            windowsHide: true,
+            stdio: ['ignore', 'pipe', 'pipe']
+        });
+
+        const stdoutChunks = [];
+        let stderr = '';
+
+        child.stdout.on('data', (chunk) => {
+            stdoutChunks.push(chunk);
+        });
+
+        child.stderr.on('data', (chunk) => {
+            stderr += chunk.toString();
+        });
+
+        child.on('error', (err) => {
+            reject(err);
+        });
+
+        child.on('close', (code) => {
+            if (code === 0) {
+                resolve(Buffer.concat(stdoutChunks));
+            } else {
+                reject(new Error(stderr.trim() || `mysqldump exited with code ${code}`));
+            }
+        });
+    });
+}
+
+async function runPureJsDump({ host, port, user, password, database }) {
+    const result = await mysqldumpPkg({
+        connection: {
+            host,
+            port: Number(port) || 3306,
+            user,
+            password: password || '',
+            database,
+        },
+        dump: {
+            schema: {
+                table: {
+                    dropIfExist: true,
+                },
+            },
+            data: {
+                maxRowsPerInsertStatement: 100,
+            },
+        },
+    });
+    const parts = [
+        result?.dump?.schema || '',
+        result?.dump?.data || '',
+        result?.dump?.trigger || '',
+    ].filter(Boolean);
+    return Buffer.from(parts.join('\n\n'), 'utf8');
+}
 
 export async function GET(request) {
     try {
@@ -34,44 +112,43 @@ export async function GET(request) {
         const dbPort = dbConfig.port;
         const dbUser = dbConfig.user;
         const dbPassword = dbConfig.password;
-        const dbName = dbConfig.database;
+        const dbName = getActiveTenantDatabase() || user?.dbName || dbConfig.database;
 
         const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
         const filename = `PayPlus_Backup_${timestamp}.sql`;
-        const tempDir = os.tmpdir();
-        const exportPath = path.join(tempDir, filename);
 
-        // Find mysqldump path dynamically (assuming default install paths on Windows)
-        let mysqldumpPath = 'mysqldump';
-        if (process.platform === 'win32') {
-            const possiblePaths = [
-                '"C:\\Program Files\\MySQL\\MySQL Server 8.0\\bin\\mysqldump.exe"',
-                '"C:\\Program Files\\MySQL\\MySQL Server 8.1\\bin\\mysqldump.exe"',
-                '"C:\\Program Files\\MySQL\\MySQL Server 8.2\\bin\\mysqldump.exe"',
-                '"C:\\Program Files\\MySQL\\MySQL Server 8.3\\bin\\mysqldump.exe"',
-                '"C:\\Program Files\\MySQL\\MySQL Server 8.4\\bin\\mysqldump.exe"',
-                '"C:\\xampp\\mysql\\bin\\mysqldump.exe"'
-            ];
-            
-            for (const p of possiblePaths) {
-                if (fs.existsSync(p.replace(/"/g, ''))) {
-                    mysqldumpPath = p;
-                    break;
-                }
-            }
+        const mysqldumpPath = getMysqldumpBinaryPath();
+        const dumpArgs = [
+            '--single-transaction',
+            '--quick',
+            '--skip-lock-tables',
+            '--no-tablespaces',
+            '-h', String(dbHost),
+            '-P', String(dbPort),
+            '-u', String(dbUser),
+        ];
+        if (dbPassword) {
+            dumpArgs.push(`--password=${dbPassword}`);
+        }
+        dumpArgs.push(String(dbName));
+
+        let sqlBuffer;
+        try {
+            sqlBuffer = await runMysqldump(mysqldumpPath, dumpArgs);
+        } catch (binErr) {
+            console.warn('mysqldump binary failed, falling back to pure-JS dump:', binErr?.message || binErr);
+            sqlBuffer = await runPureJsDump({
+                host: dbHost,
+                port: dbPort,
+                user: dbUser,
+                password: dbPassword,
+                database: String(dbName),
+            });
         }
 
-        const passwordArg = dbPassword ? `-p"${dbPassword}"` : '';
-        const dumpCommand = `${mysqldumpPath} --single-transaction --quick --skip-lock-tables -h ${dbHost} -P ${dbPort} -u ${dbUser} ${passwordArg} ${dbName} > "${exportPath}"`;
-
-        await execAsync(dumpCommand);
-
-        if (!fs.existsSync(exportPath)) {
+        if (!sqlBuffer || sqlBuffer.length === 0) {
             throw new Error('Dump file was not generated.');
         }
-
-        const sqlBuffer = fs.readFileSync(exportPath);
-        fs.unlinkSync(exportPath); // Cleanup
 
         const zip = new AdmZip();
         zip.addFile(filename, sqlBuffer);
@@ -89,7 +166,7 @@ export async function GET(request) {
     } catch (error) {
         console.error('Backup export error:', error);
         return NextResponse.json(
-            { success: false, error: 'Internal server error during backup export' },
+            { success: false, error: error?.message || 'Internal server error during backup export' },
             { status: 500 }
         );
     }

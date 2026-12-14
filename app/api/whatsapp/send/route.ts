@@ -1,8 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
 import { sendWhatsAppGeneralAlert } from "@/lib/msg91-whatsapp";
+import { verifyAuth, checkPermission } from "@/app/api/utils/auth";
 
 export async function POST(req: NextRequest) {
   try {
+    const { authenticated, user } = verifyAuth(req);
+    if (!authenticated) {
+      return NextResponse.json({ success: false, error: "Unauthorized" }, { status: 401 });
+    }
+    const canSend =
+      (await checkPermission(user, "MESS_WHATSAPP", "create")) ||
+      (await checkPermission(user, "PAYROLL", "create"));
+    if (!canSend) {
+      return NextResponse.json({ success: false, error: "Permission Denied" }, { status: 403 });
+    }
     const body = await req.json();
 
     const {

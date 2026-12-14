@@ -1,8 +1,9 @@
 import { NextResponse, NextRequest } from 'next/server';
-import pool, { RowDataPacket, ResultSetHeader, ensureCompanyBranchCodeCol, ensureCompanyRoundingCol, ensureCompanySalaryPrepCols, ensureCompanyAttendanceSettingsCols, runWithDatabase } from '@/lib/db';
+import pool, { RowDataPacket, ResultSetHeader, ensureCompanyBranchCodeCol, ensureCompanyRoundingCol, ensureCompanySalaryPrepCols, ensureCompanyAttendanceSettingsCols, ensureCompanySalaryComponentsConfigCol, runWithDatabase } from '@/lib/db';
 import { logActivity } from '@/lib/activity-logger';
 import { parseCompanyWritePayload } from '@/lib/payload-parsers';
 import { parseExportFormats, serializeExportFormats } from '@/lib/export-formats';
+import { parseCompanySalaryComponentsConfig, serializeCompanySalaryComponentsConfig, validateCompanySalaryComponentsConfig } from '@/lib/salary-components-config';
 import { normalizeCompanyDeviceAccess } from '@/lib/device-access';
 
 export const dynamic = "force-dynamic";
@@ -58,6 +59,7 @@ export async function GET(
             await ensureCompanySalaryPrepCols(pool);
             await ensureCompanyAttendanceSettingsCols(pool);
             await ensureCompanyExportFormatsCol(pool);
+            await ensureCompanySalaryComponentsConfigCol(pool);
             const { id: companyId } = await params;
 
             if (!companyId) {
@@ -92,6 +94,7 @@ export async function GET(
                     pr_enable_24h_duty_split: Number(rows[0].pr_enable_24h_duty_split || 0) === 1 ? 1 : 0,
                     pr_protect_manual_attendance_sync: Number(rows[0].pr_protect_manual_attendance_sync || 0) === 1 ? 1 : 0,
                     pr_export_formats: parseExportFormats(rows[0].pr_export_formats),
+                    pr_salary_components_config: parseCompanySalaryComponentsConfig(rows[0].pr_salary_components_config),
                     bankDetails: bankRows[0] || null
                 }
             });
@@ -138,6 +141,7 @@ export async function PUT(
             await ensureCompanySalaryPrepCols(pool);
             await ensureCompanyAttendanceSettingsCols(pool);
             await ensureCompanyExportFormatsCol(pool);
+            await ensureCompanySalaryComponentsConfigCol(pool);
             await ensureCompanyTanCol(pool);
             const hasEditPermission = await checkPermission(user, 'COMPANY', 'edit');
             if (!hasEditPermission) {
@@ -165,7 +169,18 @@ export async function PUT(
             }, { status: 400 });
         }
         const companyPayload = parsed.data;
+        const parsedSalaryConfig = parseCompanySalaryComponentsConfig(data.pr_salary_components_config);
+        if (parsedSalaryConfig) {
+            const cfgCheck = validateCompanySalaryComponentsConfig(parsedSalaryConfig);
+            if (!cfgCheck.valid) {
+                return NextResponse.json({
+                    success: false,
+                    message: cfgCheck.errors[0]
+                }, { status: 400 });
+            }
+        }
         await ensureCompanyRoundingCol(pool);
+        await ensureCompanySalaryComponentsConfigCol(pool);
 
         const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
 
@@ -208,6 +223,7 @@ export async function PUT(
                 pr_daily_prep_cycle = ?,
                 pr_hourly_prep_cycle = ?,
                 pr_export_formats = ?,
+                pr_salary_components_config = ?,
                 pr_device_access = ?,
                 pr_enable_24h_duty_split = ?,
                 pr_protect_manual_attendance_sync = ?,
@@ -249,6 +265,7 @@ export async function PUT(
             companyPayload.pr_daily_prep_cycle,
             companyPayload.pr_hourly_prep_cycle,
             serializeExportFormats(data.pr_export_formats),
+            serializeCompanySalaryComponentsConfig(data.pr_salary_components_config),
             companyPayload.pr_device_access,
             companyPayload.pr_enable_24h_duty_split,
             companyPayload.pr_protect_manual_attendance_sync,

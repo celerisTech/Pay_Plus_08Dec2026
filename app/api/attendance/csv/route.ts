@@ -7,6 +7,11 @@ import {
   determineAttendanceStatus,
   getApprovedPermission,
   calculateOvertimeHoursAfterShiftEnd,
+  evaluatePermissionWaiver,
+  getPermissionDurationHours,
+  getShiftDurationHours,
+  getShiftNightCutoffMinutes,
+  shiftYMD,
   formatHoursToHM,
   timeToMinutes,
   countMonthlyPermissionUsage
@@ -679,7 +684,8 @@ export async function POST(req: Request) {
     const protectManualAttendance = Number(compSettingRows[0]?.pr_protect_manual_attendance_sync || 0) === 1;
 
     const protectedCsvEmpDates = new Set<string>();
-    if (protectManualAttendance && importedDates.size > 0) {
+    const faceCsvEmpDates = new Set<string>();
+    if (importedDates.size > 0) {
       const [existingAttRows] = await conn.query<RowDataPacket[]>(
         `SELECT pr_employee_id, DATE_FORMAT(pr_attendance_date, '%Y-%m-%d') AS d,
                 pr_created_by, pr_updated_by, pr_attendance_detail
@@ -688,8 +694,13 @@ export async function POST(req: Request) {
         [pr_company_id, Array.from(importedDates)]
       );
       for (const r of existingAttRows || []) {
-        if (isManualAttendanceRow(r)) {
+        if (protectManualAttendance && isManualAttendanceRow(r)) {
           protectedCsvEmpDates.add(`${r.pr_employee_id}|${r.d}`);
+        }
+        const createdBy = String(r.pr_created_by || '').toUpperCase().trim();
+        const updatedBy = String(r.pr_updated_by || '').toUpperCase().trim();
+        if (createdBy === 'MOBILE_FACE' || updatedBy === 'MOBILE_FACE') {
+          faceCsvEmpDates.add(`${r.pr_employee_id}|${r.d}`);
         }
       }
     }
@@ -734,6 +745,12 @@ export async function POST(req: Request) {
       ) {
         continue;
       }
+      if (
+        punchList.length === 0 &&
+        (faceCsvEmpDates.has(`${attEmpId}|${dateStr}`) || faceCsvEmpDates.has(`${emp.id}|${dateStr}`))
+      ) {
+        continue;
+      }
 
       // 1. Fetch Shift Assignment for this date
       const shift = await getEmployeeShiftForDate(emp.id, dateStr);
@@ -742,68 +759,109 @@ export async function POST(req: Request) {
         ? (shift.pr_is_night_shift || timeToMinutes(shift.pr_end_time) < timeToMinutes(shift.pr_start_time))
         : false;
 
-      // Parse punches into structured objects
-      const parsedPunches = punchList.map(p => {
+      // Parse punches into structured objects preserving original sequence
+      const parsedPunches = punchList.map((p, origIdx) => {
         let clean = p.replace(/\([IiOo]\)/g, '').trim();
         if (clean.length === 5) clean = `${clean}:00`;
         const tag = p.toUpperCase().includes('(I)') ? 'I' : p.toUpperCase().includes('(O)') ? 'O' : null;
         const mins = timeToMinutes(clean);
-        return { raw: p, clean, mins, tag };
+        return { raw: p, clean, mins, tag, origIdx };
       });
 
-      // Sort punches chronologically to ensure accurate IN/OUT detection
+      const nightCutoffMins = isNightShift ? (getShiftNightCutoffMinutes(shift) ?? 720) : 720;
+
+      // Sort punches chronologically for Day Shift; Night Shift uses cutoff + original order
       parsedPunches.sort((a, b) => a.mins - b.mins);
 
       let checkIn: string | null = null;
       let checkOut: string | null = null;
+      let dayNormInsideHours: number | null = null;
 
       if (parsedPunches.length > 0) {
         if (isNightShift) {
-          // Find index of Check-In (first (I) punch or punch in evening >= 12:00 PM)
-          const inIndex = parsedPunches.findIndex(p => p.tag === 'I' && p.mins >= 720) !== -1
-            ? parsedPunches.findIndex(p => p.tag === 'I' && p.mins >= 720)
-            : parsedPunches.findIndex(p => p.tag !== 'O' && p.mins >= 720);
+          const nightCutoff = getShiftNightCutoffMinutes(shift) ?? 720;
+          // Find index of Check-In (first (I) punch or punch >= nightCutoff)
+          let inIndex = parsedPunches.findIndex(p => p.tag === 'I' && p.mins >= nightCutoff);
+          if (inIndex === -1) {
+            inIndex = parsedPunches.findIndex(p => p.tag !== 'O' && p.mins >= nightCutoff);
+          }
 
-          const nightCheckIn = inIndex !== -1 ? parsedPunches[inIndex] : parsedPunches.find(p => p.tag !== 'O');
+          const nightCheckIn = inIndex !== -1 ? parsedPunches[inIndex] : null;
           checkIn = nightCheckIn ? nightCheckIn.clean : null;
 
-          if (inIndex !== -1) {
-            // 1. Punches BEFORE check-in index that are morning (mins < 720) check-outs belong to yesterday's shift
-            const punchesBeforeIn = parsedPunches.slice(0, inIndex);
-            const earlyMorningOut = punchesBeforeIn.find(p => p.tag === 'O' || p.mins < 720);
-            if (earlyMorningOut) {
-              const prevDateObj = new Date(dateStr);
-              prevDateObj.setDate(prevDateObj.getDate() - 1);
-              const prevDateStr = prevDateObj.toISOString().split('T')[0];
+          // Morning punches (< nightCutoff):
+          // - If it came AFTER check-in in the original cell text (e.g. "21:00(I),06:00(O)"), it is TODAY's night checkout.
+          // - Otherwise (e.g. "04:02(O)" alone, or "06:00(O),21:00(I)"), it is YESTERDAY's morning checkout.
+          const morningPunches = parsedPunches.filter(p => p.mins < nightCutoff);
+          let earlyMorningOut: typeof parsedPunches[0] | undefined;
+          let sameCellNightOut: typeof parsedPunches[0] | undefined;
 
-              const prevDateManualGuard = protectManualAttendance
-                ? `AND COALESCE(UPPER(pr_created_by), '') NOT IN ${MANUAL_ATTENDANCE_ACTOR_SQL_LIST}
-                   AND COALESCE(UPPER(pr_updated_by), '') NOT IN ${MANUAL_ATTENDANCE_ACTOR_SQL_LIST}
-                   AND COALESCE(pr_attendance_detail, '') NOT LIKE '%Manual Entry%'
-                   AND COALESCE(pr_attendance_detail, '') NOT LIKE '%Group Entry%'
-                   AND COALESCE(pr_attendance_detail, '') NOT LIKE '%Manual Punch Edit%'
-                   AND COALESCE(pr_attendance_detail, '') NOT LIKE '%Manual OT Override%'`
-                : '';
+          if (nightCheckIn) {
+            const afterInOrig = morningPunches.filter(p => p.origIdx > nightCheckIn.origIdx);
+            const beforeInOrig = morningPunches.filter(p => p.origIdx < nightCheckIn.origIdx);
+            sameCellNightOut = afterInOrig.slice().reverse().find(p => p.tag === 'O') || afterInOrig[afterInOrig.length - 1];
+            earlyMorningOut = beforeInOrig.find(p => p.tag === 'O') || beforeInOrig[0];
 
+            if (!sameCellNightOut) {
+              const afterInSameNight = parsedPunches
+                .slice(inIndex + 1)
+                .filter(p => p.mins >= nightCutoff && p.clean !== nightCheckIn.clean);
+              sameCellNightOut = afterInSameNight.slice().reverse().find(p => p.tag === 'O') || afterInSameNight[afterInSameNight.length - 1];
+            }
+          } else {
+            earlyMorningOut = morningPunches.find(p => p.tag === 'O') || morningPunches[0];
+          }
+
+          if (earlyMorningOut) {
+            const prevDateStr = shiftYMD(dateStr, -1);
+
+            const prevDateManualGuard = protectManualAttendance
+              ? `AND COALESCE(UPPER(pr_created_by), '') NOT IN ${MANUAL_ATTENDANCE_ACTOR_SQL_LIST}
+                 AND COALESCE(UPPER(pr_updated_by), '') NOT IN ${MANUAL_ATTENDANCE_ACTOR_SQL_LIST}
+                 AND COALESCE(pr_attendance_detail, '') NOT LIKE '%Manual Entry%'
+                 AND COALESCE(pr_attendance_detail, '') NOT LIKE '%Group Entry%'
+                 AND COALESCE(pr_attendance_detail, '') NOT LIKE '%Manual Punch Edit%'
+                 AND COALESCE(pr_attendance_detail, '') NOT LIKE '%Manual OT Override%'`
+              : '';
+
+            const [prevRows]: any = await conn.query(
+              `SELECT pr_attendance_id, pr_check_in
+               FROM pr_attendance
+               WHERE (pr_employee_id = ? OR pr_employee_id = ?) AND pr_attendance_date = ? AND pr_company_id = ?
+                 AND (pr_check_out IS NULL OR pr_check_out = '') AND pr_check_in IS NOT NULL ${prevDateManualGuard}
+               LIMIT 1`,
+              [emp.pr_employee_id, emp.id, prevDateStr, pr_company_id]
+            );
+
+            if (prevRows && prevRows.length > 0) {
+              const prevCheckIn = String(prevRows[0].pr_check_in);
+              let prevWorkH = calculateCsvWorkHours(prevCheckIn, earlyMorningOut.clean);
+              const prevShift = await getEmployeeShiftForDate(emp.id, prevDateStr);
+              const prevShiftDur = prevShift ? getShiftDurationHours(prevShift, { useRegularEnd: true, subtractBreak: true }) : 0;
+              const prevTarget = (prevShift?.pr_is_saturday_short_day && prevShift?.pr_saturday_full_day_hours)
+                ? prevShift.pr_saturday_full_day_hours
+                : (prevShiftDur > 0 ? prevShiftDur : fullDayHours);
+              if (prevShift && (prevShift.pr_break_minutes || 0) > 0 && prevWorkH > (prevTarget / 2)) {
+                prevWorkH = Math.max(0, Number((prevWorkH - (prevShift.pr_break_minutes || 0) / 60).toFixed(2)));
+              }
+              let prevStatus: 'PRESENT' | 'HALF_DAY' | 'ABSENT' = prevWorkH >= prevTarget ? 'PRESENT' : (prevWorkH >= prevTarget / 2 ? 'HALF_DAY' : 'ABSENT');
+              if (prevShift) {
+                const prevRes = determineAttendanceStatus(prevCheckIn, earlyMorningOut.clean, prevShift, prevTarget, prevWorkH, penaltyDays, prevDateStr);
+                prevStatus = prevRes.status;
+              }
               await conn.query(
-                `UPDATE pr_attendance 
+                `UPDATE pr_attendance
                  SET pr_check_out = ?,
-                     pr_work_hours = ROUND(TIMESTAMPDIFF(MINUTE, CONCAT(pr_attendance_date, ' ', pr_check_in), CONCAT(DATE_ADD(pr_attendance_date, INTERVAL 1 DAY), ' ', ?)) / 60, 2),
-                     pr_status = CASE WHEN TIMESTAMPDIFF(MINUTE, CONCAT(pr_attendance_date, ' ', pr_check_in), CONCAT(DATE_ADD(pr_attendance_date, INTERVAL 1 DAY), ' ', ?)) >= 240 THEN 'PRESENT' ELSE pr_status END,
+                     pr_work_hours = ?,
+                     pr_status = ?,
                      pr_attendance_detail = CONCAT('Completed Night Shift: Check-In ', pr_check_in, ' Check-Out ', ?)
-                 WHERE (pr_employee_id = ? OR pr_employee_id = ?) AND pr_attendance_date = ? AND pr_company_id = ? AND (pr_check_out IS NULL OR pr_check_out = '') AND pr_check_in IS NOT NULL ${prevDateManualGuard}`,
-                [earlyMorningOut.clean, earlyMorningOut.clean, earlyMorningOut.clean, earlyMorningOut.clean, emp.pr_employee_id, emp.id, prevDateStr, pr_company_id]
+                 WHERE pr_attendance_id = ?`,
+                [earlyMorningOut.clean, prevWorkH, prevStatus, earlyMorningOut.clean, prevRows[0].pr_attendance_id]
               );
             }
-
-            // 2. Punches AFTER check-in index:
-            // A morning punch (mins < 720) coming after check-in in the cell text represents next morning's Check-Out!
-            const punchesAfterIn = parsedPunches.slice(inIndex + 1);
-            const nightCheckOut = punchesAfterIn.slice().reverse().find(p => p.mins < 720 || (p.tag === 'O' && p.mins < 720)) ||
-              punchesAfterIn.find(p => p.mins < 720);
-
-            checkOut = nightCheckOut ? nightCheckOut.clean : null;
           }
+
+          checkOut = sameCellNightOut ? sameCellNightOut.clean : null;
         } else if (parsedPunches.every(p => p.tag === 'I' || p.tag === 'O')) {
           const norm = normalizeDirectionalPunches(
             parsedPunches.map(p => ({
@@ -813,6 +871,9 @@ export async function POST(req: Request) {
           );
           checkIn = norm.firstIn;
           checkOut = norm.lastOut;
+          if (norm.sessions.length > 1 && norm.insideSeconds > 0) {
+            dayNormInsideHours = Number((norm.insideSeconds / 3600).toFixed(2));
+          }
         } else {
           // Standard Day Shift (mixed/untagged): First (I) or first punch (if not tagged O) = Check-In, Last (O) or last punch = Check-Out
           const dayCheckIn = parsedPunches.find(p => p.tag === 'I') || parsedPunches.find(p => p.tag !== 'O');
@@ -866,8 +927,19 @@ export async function POST(req: Request) {
       const leaveDuration = leaveRows.length > 0 ? leaveRows[0].pr_leave_duration : null;
       const isPaidLeave = leaveRows.length > 0 ? (leaveRows[0].pr_is_paid === 1) : false;
 
-      // 4. Calculate Work Hours
-      const workH = (checkIn && checkOut) ? calculateCsvWorkHours(checkIn, checkOut) : 0;
+      // 4. Calculate Work Hours (deducting shift break when applicable)
+      let workH = (checkIn && checkOut)
+        ? (dayNormInsideHours !== null ? dayNormInsideHours : calculateCsvWorkHours(checkIn, checkOut))
+        : 0;
+      const shiftDurationHours = shift ? getShiftDurationHours(shift, { useRegularEnd: true, subtractBreak: true }) : 0;
+      const shiftTargetHours = shift
+        ? ((shift.pr_is_saturday_short_day && shift.pr_saturday_full_day_hours)
+          ? shift.pr_saturday_full_day_hours
+          : (shiftDurationHours > 0 ? shiftDurationHours : fullDayHours))
+        : fullDayHours;
+      if (shift && dayNormInsideHours === null && (shift.pr_break_minutes || 0) > 0 && workH > (shiftTargetHours / 2)) {
+        workH = Math.max(0, Number((workH - (shift.pr_break_minutes || 0) / 60).toFixed(2)));
+      }
 
       // 5. Determine Status and Penalty Rules
       let status: any;
@@ -899,18 +971,15 @@ export async function POST(req: Request) {
         status = 'WEEK_OFF';
         holidayDetailOverride = 'Weekly Off (Sunday)';
       } else if (shift) {
-        // Calculate shift duration and target hours (incorporating Saturday short day schedule and breaks)
-        const shiftDuration = ((timeToMinutes((shift.pr_is_saturday_short_day && shift.pr_regular_end_time) ? shift.pr_regular_end_time : shift.pr_end_time) - timeToMinutes(shift.pr_start_time)) / 60) - ((shift.pr_break_minutes || 0) / 60);
+        // Calculate shift duration and target hours (incorporating short day schedule, night shift wrap, and breaks)
+        const shiftDuration = getShiftDurationHours(shift, { useRegularEnd: true, subtractBreak: true });
         const effectiveTarget = (shift.pr_is_saturday_short_day && shift.pr_saturday_full_day_hours)
           ? shift.pr_saturday_full_day_hours
           : (shiftDuration > 0 ? shiftDuration : fullDayHours);
 
-        let permissionHours = 0;
-        if (permission) {
-          const t1 = timeToMinutes(permission.pr_from_time);
-          const t2 = timeToMinutes(permission.pr_to_time);
-          permissionHours = Math.max(0, (t2 - t1) / 60);
-        }
+        const permissionHours = permission
+          ? getPermissionDurationHours(permission.pr_from_time, permission.pr_to_time)
+          : 0;
 
         let effectiveWorkH = workH + permissionHours;
         if (leaveDuration === 'Morning Half' || leaveDuration === 'Evening Half') {
@@ -978,18 +1047,20 @@ export async function POST(req: Request) {
 
         // Permission Waived Check
         if ((isLate || isEarlyExit || result.isPenaltyLate || result.isPenaltyEarly) && permission) {
-          const checkInMinsVal = checkIn ? timeToMinutes(checkIn) : 0;
-          const checkOutMinsVal = checkOut ? timeToMinutes(checkOut) : 0;
-          const permStartMins = timeToMinutes(permission.pr_from_time);
-          const permEndMins = timeToMinutes(permission.pr_to_time);
-          const startMinsVal = timeToMinutes(shift.pr_start_time);
-          const endMinsVal = timeToMinutes(shift.pr_end_time);
-          const shiftGraceInVal = shift.pr_shift_grace_in_minutes ?? shift.pr_grace_in_minutes ?? 0;
-          const shiftGraceOutVal = shift.pr_shift_grace_out_minutes ?? shift.pr_grace_out_minutes ?? 0;
+          const waiver = evaluatePermissionWaiver({
+            checkInTime: checkIn,
+            checkOutTime: checkOut,
+            permFromTime: permission.pr_from_time,
+            permToTime: permission.pr_to_time,
+            shift,
+            isLateOrPenalty: isLate || result.isPenaltyLate,
+            isEarlyOrPenalty: isEarlyExit || result.isPenaltyEarly,
+            strictBoundary: true,
+          });
 
           let waived = false;
           if ((isLate || result.isPenaltyLate) && checkIn) {
-            if (checkInMinsVal >= permStartMins && checkInMinsVal <= (permEndMins + shiftGraceInVal) && permStartMins <= (startMinsVal + shiftGraceInVal)) {
+            if (waiver.lateWaived) {
               isLate = false;
               waived = true;
               notes += ' [Late Waived]';
@@ -999,7 +1070,7 @@ export async function POST(req: Request) {
           }
 
           if ((isEarlyExit || result.isPenaltyEarly) && checkOut) {
-            if (checkOutMinsVal <= permEndMins && checkOutMinsVal >= (permStartMins - shiftGraceOutVal) && permEndMins >= (endMinsVal - shiftGraceOutVal)) {
+            if (waiver.earlyWaived) {
               isEarlyExit = false;
               waived = true;
               notes += ' [Early Exit Waived]';
@@ -1099,6 +1170,22 @@ export async function POST(req: Request) {
         } else {
           status = workH >= (fullDayHours - 0.25) ? 'PRESENT' : (workH >= fullDayHours / 2 ? 'HALF_DAY' : (checkIn ? 'ABSENT' : 'ABSENT'));
         }
+        if (hasPenaltyRules && (status === 'PRESENT' || status === 'HALF_DAY') && checkIn && checkOut) {
+          let permissionHours = 0;
+          if (permission) {
+            const t1 = timeToMinutes(permission.pr_from_time);
+            const t2 = timeToMinutes(permission.pr_to_time);
+            permissionHours = Math.max(0, (t2 - t1) / 60);
+          }
+          const targetHours = fullDayHours - permissionHours;
+          if (permissionHours > 0) {
+            notes += ` [Permission: -${formatHoursToHM(permissionHours)}]`;
+          }
+          if (workH < targetHours) {
+            isLate = true;
+            notes += ' [LATE (Duration)]';
+          }
+        }
         if (status === 'PRESENT' && workH > fullDayHours) {
           const otRules = await getOvertimeRules(pr_company_id, Number(emp.pr_employee_id ?? emp.id), dateStr);
           if (otRules && String(otRules.pr_ot_applicable || 'YES').toUpperCase() !== 'NO') {
@@ -1113,10 +1200,13 @@ export async function POST(req: Request) {
       }
 
       // 6. Generate Detail Message
+      const shiftDurDetail = shift
+        ? getShiftDurationHours(shift, { useRegularEnd: true, subtractBreak: true })
+        : 0;
       const targetHoursForDetail = shift
         ? ((shift.pr_is_saturday_short_day && shift.pr_saturday_full_day_hours)
           ? shift.pr_saturday_full_day_hours
-          : (((timeToMinutes((shift.pr_is_saturday_short_day && shift.pr_regular_end_time) ? shift.pr_regular_end_time : shift.pr_end_time) - timeToMinutes(shift.pr_start_time)) / 60) - ((shift.pr_break_minutes || 0) / 60)) || fullDayHours)
+          : (shiftDurDetail || fullDayHours))
         : fullDayHours;
 
       let detail = leaveType
@@ -1148,12 +1238,12 @@ export async function POST(req: Request) {
         if (cleanTime.length === 5) cleanTime = `${cleanTime}:00`;
 
         if (t.includes('(I)')) {
-          col1Value = 'I';
+          col1Value = 'IN';
         } else if (t.includes('(O)')) {
-          col1Value = 'O';
+          col1Value = 'OUT';
         } else {
-          if (cleanTime === checkIn || i === 0) col1Value = 'I';
-          else if (cleanTime === checkOut || i === punchList.length - 1) col1Value = 'O';
+          if (cleanTime === checkIn || i === 0) col1Value = 'IN';
+          else if (cleanTime === checkOut || i === punchList.length - 1) col1Value = 'OUT';
         }
         const logTime = `${dateStr} ${cleanTime}`;
         const empCode = String(emp.pr_employee_id || mid);
@@ -1221,7 +1311,9 @@ export async function POST(req: Request) {
             pr_pre_penalty_status=NULL,
             pr_pre_penalty_ot_hours=NULL,
             pr_punch_records=VALUES(pr_punch_records),
-            pr_created_by=VALUES(pr_created_by)`,
+            pr_created_by=VALUES(pr_created_by),
+            pr_updated_at=NOW(),
+            pr_updated_by=VALUES(pr_created_by)`,
         [
           emp.pr_employee_id ?? emp.id,
           pr_company_id,
@@ -1279,6 +1371,21 @@ export async function POST(req: Request) {
     await conn.commit();
     if (pendingCsvInsertLogs.length > 0) {
       await logActivityBatch(pendingCsvInsertLogs);
+    }
+
+    if (importedDates.size > 0) {
+      try {
+        const sortedImportedDates = Array.from(importedDates).sort();
+        const { syncFaceAttendance } = await import('@/lib/face-attendance-sync');
+        await syncFaceAttendance({
+          companyId: pr_company_id,
+          fromDate: sortedImportedDates[0],
+          toDate: sortedImportedDates[sortedImportedDates.length - 1],
+          forceReconcile: true,
+        });
+      } catch (faceErr: any) {
+        console.warn('[CSV Attendance Import] Face attendance re-merge warning:', faceErr?.message);
+      }
     }
     const parsedCount = rawData.length;
     const matchedCount = aggregated.size;

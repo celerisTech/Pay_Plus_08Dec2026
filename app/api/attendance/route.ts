@@ -16,9 +16,14 @@ import {
   countPreviousLateOccurrences,
   countPreviousEarlyExitOccurrences,
   countMonthlyPermissionUsage,
+  evaluatePermissionWaiver,
+  getPermissionDurationHours,
+  getShiftNightCutoffMinutes,
+  shiftYMD,
   timeToMinutes,
   formatHoursToHM
 } from '@/lib/shift-attendance';
+import { isDateMatchingShortDay } from '@/lib/shift-days';
 import {
   ensurePenaltySchema,
   recalculateEmployeePenaltyTimeline,
@@ -323,7 +328,14 @@ export async function POST(req: NextRequest) {
             pr_work_hours = CASE
               WHEN VALUES(pr_check_in) IS NOT NULL AND VALUES(pr_check_out) IS NOT NULL AND VALUES(pr_work_hours) > 0 THEN VALUES(pr_work_hours)
               WHEN pr_attendance.pr_check_in IS NOT NULL AND VALUES(pr_check_out) IS NOT NULL
-                THEN ROUND(GREATEST(0, (TIME_TO_SEC(VALUES(pr_check_out)) - TIME_TO_SEC(pr_attendance.pr_check_in)) / 3600), 2)
+                THEN ROUND(
+                  CASE
+                    WHEN TIME_TO_SEC(VALUES(pr_check_out)) < TIME_TO_SEC(pr_attendance.pr_check_in)
+                      THEN (TIME_TO_SEC(VALUES(pr_check_out)) + 86400 - TIME_TO_SEC(pr_attendance.pr_check_in)) / 3600
+                    ELSE (TIME_TO_SEC(VALUES(pr_check_out)) - TIME_TO_SEC(pr_attendance.pr_check_in)) / 3600
+                  END,
+                  2
+                )
               ELSE COALESCE(NULLIF(VALUES(pr_work_hours), 0), pr_attendance.pr_work_hours)
             END,
             pr_overtime_hours = VALUES(pr_overtime_hours),
@@ -938,9 +950,8 @@ export async function POST(req: NextRequest) {
                   workHours = calculateWorkHours(checkInTime, checkOutTime, shift);
                 }
 
-                // Always synchronize check-in/out from paired data if available
-                // This clears "phantom" punches from the initial naive calculation
-                if (actualWorkData.firstIn !== null || actualWorkData.lastOut !== null) {
+                // Always synchronize check-in/out from paired data (including clearing phantom cross-midnight punches via hadRawLogs)
+                if (actualWorkData.firstIn !== null || actualWorkData.lastOut !== null || actualWorkData.hadRawLogs) {
                   checkInTime = actualWorkData.firstIn;
                   checkOutTime = actualWorkData.lastOut || null;
                 }
@@ -958,13 +969,9 @@ export async function POST(req: NextRequest) {
                 : `${record.pr_attendance_date.getFullYear()}-${String(record.pr_attendance_date.getMonth() + 1).padStart(2, '0')}-${String(record.pr_attendance_date.getDate()).padStart(2, '0')}`;
 
               const permission = await getApprovedPermission(record.pr_employee_id, dateStr);
-
-              let permissionHours = 0;
-              if (permission) {
-                const t1 = timeToMinutes(permission.pr_from_time);
-                const t2 = timeToMinutes(permission.pr_to_time);
-                permissionHours = Math.max(0, (t2 - t1) / 60);
-              }
+              const permissionHours = permission
+                ? getPermissionDurationHours(permission.pr_from_time, permission.pr_to_time)
+                : 0;
 
               const leave = await getApprovedLeave(record.pr_employee_id, dateStr);
               let leaveHours = 0;
@@ -1008,88 +1015,70 @@ export async function POST(req: NextRequest) {
               let lateOccurrenceCount: string | null = null;
               let earlyExitOccurrenceCount: string | null = null;
 
-              // Check permission if Late
-              if ((isLate || statusResult.isPenaltyLate) && checkInTime) {
-                if (permission) {
-                  // NEW: Check permission monthly limit enforcement
-                  // Fetch permission master to get max count
-                  const [permMaster] = await conn.query<RowDataPacket[]>(
-                    'SELECT pr_max_count_per_month FROM pr_permission_master WHERE pr_permission_id = ? AND pr_is_active = 1',
-                    [permission.pr_permission_category_id]
+              let permLimitExceeded = false;
+              if ((isLate || statusResult.isPenaltyLate) && checkInTime && permission) {
+                const [permMaster] = await conn.query<RowDataPacket[]>(
+                  'SELECT pr_max_count_per_month FROM pr_permission_master WHERE pr_permission_id = ? AND pr_is_active = 1',
+                  [permission.pr_permission_category_id]
+                );
+
+                if (permMaster.length > 0 && permMaster[0].pr_max_count_per_month) {
+                  const maxCount = permMaster[0].pr_max_count_per_month;
+                  const currentUsageCount = await countMonthlyPermissionUsage(
+                    record.pr_employee_id,
+                    permission.pr_permission_category_id,
+                    attendanceDate,
+                    conn
                   );
 
-                  let permissionLimitExceeded = false;
-                  if (permMaster.length > 0 && permMaster[0].pr_max_count_per_month) {
-                    const maxCount = permMaster[0].pr_max_count_per_month;
-                    const currentUsageCount = await countMonthlyPermissionUsage(
-                      record.pr_employee_id,
-                      permission.pr_permission_category_id,
-                      attendanceDate,
-                      conn
-                    );
+                  // Count includes current date, so usage is currentUsageCount + 1
+                  const totalUsage = currentUsageCount + 1;
+                  permissionUsageCount = `${totalUsage}/${maxCount}`;
 
-                    // Count includes current date, so usage is currentUsageCount + 1
-                    const totalUsage = currentUsageCount + 1;
-                    permissionUsageCount = `${totalUsage}/${maxCount}`;
-
-                    if (totalUsage > maxCount) {
-                      permissionLimitExceeded = true;
-                      // Apply penalty
-                      if (status === 'PRESENT') {
-                        status = globalPenaltyDays >= 1.0 ? 'ABSENT' : (globalPenaltyDays > 0 ? 'HALF_DAY' : status);
-                      } else if (status === 'HALF_DAY') {
-                        status = 'ABSENT';
-                      }
-                      isLate = false; // Don't count as late occurrence
-                      notes += ` [${status} - Permission Limit Exceeded ${totalUsage}/${maxCount}]`;
+                  if (totalUsage > maxCount) {
+                    permLimitExceeded = true;
+                    // Apply penalty
+                    if (status === 'PRESENT') {
+                      status = globalPenaltyDays >= 1.0 ? 'ABSENT' : (globalPenaltyDays > 0 ? 'HALF_DAY' : status);
+                    } else if (status === 'HALF_DAY') {
+                      status = 'ABSENT';
                     }
+                    isLate = false; // Don't count as late occurrence
+                    notes += ` [${status} - Permission Limit Exceeded ${totalUsage}/${maxCount}]`;
                   }
-
-                  if (!permissionLimitExceeded && checkInTime) {
-                    const checkInStr = String(checkInTime);
-                    const checkInVal = checkInStr.length === 5 ? checkInStr + ':00' : checkInStr;
-                    const permStartStr = String(permission.pr_from_time);
-                    const permStartVal = permStartStr.length === 5 ? permStartStr + ':00' : permStartStr;
-                    const permEndStr = String(permission.pr_to_time);
-                    const permEndVal = permEndStr.length === 5 ? permEndStr + ':00' : permEndStr;
-
-                    // Logic: Even with permission, if check-in is AFTER (Permission End + Grace), it is considered Late.
-                    const checkInMins = timeToMinutes(checkInVal);
-                    const permStartMins = timeToMinutes(permStartVal);
-                    const permEndMins = timeToMinutes(permEndVal);
-                    // Shift Master Grace only
-                    const totalGraceMins = shift.pr_shift_grace_in_minutes ?? shift.pr_grace_in_minutes ?? 0;
-                    // Note: strict interpretation. 
-
-                    if (checkInMins >= permStartMins && checkInMins <= (permEndMins + totalGraceMins)) {
-                      isLate = false;
-                      notes += ' [Late Waived]';
-                    } else {
-                      notes += ' [LATE (Exceeded Permission)]';
-                    }
-                  }
-                } else {
-                  notes += ' [LATE]';
                 }
               }
 
-              // Check permission if Early Exit
-              if ((isEarlyExit || statusResult.isPenaltyEarly) && checkOutTime) {
-                if (permission) {
-                  const checkOutStr = String(checkOutTime);
-                  const checkOutVal = checkOutStr.length === 5 ? checkOutStr + ':00' : checkOutStr;
-                  const permFromStr = String(permission.pr_from_time);
-                  const permFromVal = permFromStr.length === 5 ? permFromStr + ':00' : permFromStr;
-
-                  if (checkOutVal >= permFromVal) {
+              if (permission) {
+                const waiver = evaluatePermissionWaiver({
+                  checkInTime,
+                  checkOutTime,
+                  permFromTime: permission.pr_from_time,
+                  permToTime: permission.pr_to_time,
+                  shift,
+                  isLateOrPenalty: !permLimitExceeded && (isLate || statusResult.isPenaltyLate),
+                  isEarlyOrPenalty: isEarlyExit || statusResult.isPenaltyEarly,
+                  strictBoundary: false,
+                });
+                if (!permLimitExceeded && (isLate || statusResult.isPenaltyLate)) {
+                  if (waiver.lateWaived) {
+                    isLate = false;
+                    notes += ' [Late Waived]';
+                  } else {
+                    notes += ' [LATE (Exceeded Permission)]';
+                  }
+                }
+                if (isEarlyExit || statusResult.isPenaltyEarly) {
+                  if (waiver.earlyWaived) {
                     isEarlyExit = false;
                     notes += ' [Early Exit Waived]';
                   } else {
                     notes += ' [EARLY EXIT]';
                   }
-                } else {
-                  notes += ' [EARLY EXIT]';
                 }
+              } else {
+                if (isLate || statusResult.isPenaltyLate) notes += ' [LATE]';
+                if (isEarlyExit || statusResult.isPenaltyEarly) notes += ' [EARLY EXIT]';
               }
 
               if (!notes.includes('Waived') && !notes.includes('LATE') && !notes.includes('EARLY') && permission) {
@@ -1215,10 +1204,7 @@ export async function POST(req: NextRequest) {
               let notes = '';
 
               if (permission) {
-                const t1 = timeToMinutes(permission.pr_from_time);
-                const t2 = timeToMinutes(permission.pr_to_time);
-                const durationMins = t2 - t1;
-                permissionHours = Math.max(0, durationMins / 60);
+                permissionHours = getPermissionDurationHours(permission.pr_from_time, permission.pr_to_time);
               }
 
               // Determine base status based on work hours + permission hours
@@ -1475,7 +1461,7 @@ async function fillBiometricPunchRecords(rows: RowDataPacket[]) {
   }
   if (companyIds.size === 0 || !minDate || !maxDate) return;
 
-  const logsByKey = new Map<string, { id: number; seq: number; label: string; time: string; tag: string }[]>();
+  const logsByKey = new Map<string, { id: number; seq: number; label: string; time: string; tag: string; mins: number; source: 'Face App' | 'Biometric' }[]>();
   const ownedBusinessIdsByCompany = new Map<number, Set<string>>();
   if (companyIds.size > 0) {
     const [empBizRows] = await pool.query<RowDataPacket[]>(
@@ -1490,6 +1476,7 @@ async function fillBiometricPunchRecords(rows: RowDataPacket[]) {
 
     const [logs] = await pool.query<RowDataPacket[]>(`
       SELECT biometric_log_id, employee_id, pr_company_id,
+             col1, col2, col3, col4,
              DATE_FORMAT(log_time, '%Y-%m-%d') AS logDate,
              TIME_FORMAT(log_time, '%H:%i:%s') AS punchTime,
              CASE
@@ -1516,14 +1503,24 @@ async function fillBiometricPunchRecords(rows: RowDataPacket[]) {
       FROM biometric_logs
       WHERE pr_company_id IN (?)
         AND log_time >= ?
-        AND log_time < DATE_ADD(?, INTERVAL 1 DAY)
+        AND log_time < DATE_ADD(?, INTERVAL 2 DAY)
       ORDER BY log_time ASC, biometric_log_id ASC
     `, [[...companyIds], minDate, maxDate]);
 
     logs.forEach((l, seq) => {
       const key = `${l.pr_company_id}|${l.employee_id}|${l.logDate}`;
       const list = logsByKey.get(key);
-      const entry = { id: l.biometric_log_id, seq, label: l.label, time: l.punchTime, tag: l.punchTag };
+      const col1Upper = String(l.col1 || '').toUpperCase().trim();
+      const isFaceAppLog =
+        l.col2 == null &&
+        l.col3 == null &&
+        l.col4 == null &&
+        (col1Upper === 'I' || col1Upper === 'O');
+      const source: 'Face App' | 'Biometric' = isFaceAppLog ? 'Face App' : 'Biometric';
+      const pTime = String(l.punchTime || '');
+      const [hh = 0, mm = 0] = pTime.split(':').map(Number);
+      const mins = (Number.isFinite(hh) ? hh : 0) * 60 + (Number.isFinite(mm) ? mm : 0);
+      const entry = { id: l.biometric_log_id, seq, label: l.label, time: pTime, tag: l.punchTag, mins, source };
       if (list) list.push(entry);
       else logsByKey.set(key, [entry]);
     });
@@ -1571,6 +1568,32 @@ async function fillBiometricPunchRecords(rows: RowDataPacket[]) {
     const bizIdStr = r.pr_business_id != null ? String(r.pr_business_id).trim() : null;
     const pkIdStr = r.employee_id != null ? String(r.employee_id).trim() : null;
     const attEmpIdStr = r.pr_employee_id != null ? String(r.pr_employee_id).trim() : null;
+    const dateYmd = String(r.date || '').split('T')[0];
+    const isShortDay = r.pr_is_saturday_short_day !== 0 && isDateMatchingShortDay(dateYmd, r.pr_short_days as any, r.pr_is_saturday_short_day as any);
+    const effShiftStart = isShortDay ? (r.pr_saturday_start_time || r.shiftStart) : r.shiftStart;
+    const effShiftEnd = isShortDay ? (r.pr_saturday_end_time || r.shiftEnd) : r.shiftEnd;
+    const rowShiftNight = Boolean(
+      !isShortDay && (
+        Number(r.pr_is_night_shift) === 1 ||
+        (effShiftStart && effShiftEnd && parseMinutes(String(effShiftEnd)) < parseMinutes(String(effShiftStart)))
+      )
+    );
+    const detailLowerRow = String(r.attendanceDetail || '').toLowerCase();
+    const cinRowValid = r.checkIn && r.checkIn !== '-' && r.checkIn !== '00:00:00';
+    const coutRowValid = r.checkOut && r.checkOut !== '-' && r.checkOut !== '00:00:00';
+    const isNightRow =
+      rowShiftNight ||
+      detailLowerRow.includes('night') ||
+      detailLowerRow.includes('+1 day') ||
+      Boolean(cinRowValid && coutRowValid && parseMinutes(String(r.checkOut)) < parseMinutes(String(r.checkIn)));
+    const nightCutoffMins = isNightRow
+      ? (getShiftNightCutoffMinutes({
+          pr_start_time: effShiftStart ? String(effShiftStart) : null,
+          pr_end_time: effShiftEnd ? String(effShiftEnd) : null,
+          pr_is_night_shift: true,
+        }) ?? 720)
+      : null;
+
     const bizLogs = r.pr_business_id != null
       ? (logsByKey.get(`${r.pr_company_id}|${r.pr_business_id}|${r.date}`) || [])
       : [];
@@ -1589,10 +1612,20 @@ async function fillBiometricPunchRecords(rows: RowDataPacket[]) {
       empKeys.push(r.employee_id);
     }
     const seen = new Set<number>();
+    const nextDateYmd = isNightRow ? shiftYMD(dateYmd, 1) : '';
     const bioLogs = empKeys
-      .flatMap((emp) => logsByKey.get(`${r.pr_company_id}|${emp}|${r.date}`) || [])
+      .flatMap((emp) => {
+        const dayLogs = (logsByKey.get(`${r.pr_company_id}|${emp}|${dateYmd}`) || [])
+          .filter((l) => nightCutoffMins === null || l.mins >= nightCutoffMins)
+          .map((l) => ({ ...l, dayOffset: 0 }));
+        if (!isNightRow || !nextDateYmd) return dayLogs;
+        const morningLogs = (logsByKey.get(`${r.pr_company_id}|${emp}|${nextDateYmd}`) || [])
+          .filter((l) => l.mins < (nightCutoffMins ?? 720))
+          .map((l) => ({ ...l, dayOffset: 1 }));
+        return dayLogs.concat(morningLogs);
+      })
       .filter((l) => (seen.has(l.id) ? false : (seen.add(l.id), true)))
-      .sort((a, b) => a.seq - b.seq);
+      .sort((a, b) => (a.dayOffset - b.dayOffset) || (a.seq - b.seq));
 
     const attIdNum = Number(r.pr_attendance_id);
     const savedSessions = Number.isInteger(attIdNum) ? (sessionsByAttId.get(attIdNum) || []) : [];
@@ -1637,9 +1670,22 @@ async function fillBiometricPunchRecords(rows: RowDataPacket[]) {
       if (sessionJson) {
         r.punchRecords = sessionJson;
         const parsedSessionPunches = JSON.parse(sessionJson) as Array<{ time: string; tag: 'IN' | 'OUT' }>;
-        const normSession = normalizeDirectionalPunches(
-          parsedSessionPunches.map((p) => ({ time: p.time, tag: p.tag }))
-        );
+        let sessionDayOffset = 0;
+        let prevSessionMins: number | null = null;
+        const sessionDirectionalInputs: RawDirectionalPunch[] = parsedSessionPunches.map((p) => {
+          const [hh = 0, mm = 0] = String(p.time || '').split(':').map(Number);
+          const curMins = Number.isFinite(hh) && Number.isFinite(mm) ? hh * 60 + mm : null;
+          if (curMins !== null) {
+            if (prevSessionMins !== null && curMins < prevSessionMins - 1) {
+              sessionDayOffset += 1;
+            }
+            prevSessionMins = curMins;
+          }
+          return { time: p.time, tag: p.tag, dayOffset: sessionDayOffset };
+        });
+        const normSession = normalizeDirectionalPunches(sessionDirectionalInputs, {
+          isNight: sessionDayOffset > 0 || Boolean(r.pr_is_night_shift),
+        });
         if (normSession.firstIn) r.checkIn = normSession.firstIn;
         if (normSession.lastOut) r.checkOut = normSession.lastOut;
         if (normSession.firstIn && normSession.lastOut) {
@@ -1668,16 +1714,26 @@ async function fillBiometricPunchRecords(rows: RowDataPacket[]) {
       r.punchRecords = bioLogs.length > 0 ? bioLogs.map((l) => l.label).join(', ') : null;
     } else if (r.punchRecords && typeof r.punchRecords === 'string') {
       // If punch records exist (e.g. from MOBILE_FACE), merge with biometric logs and checkIn/checkOut
-      const existingItems: { time: string; tag: string; label: string }[] = [];
+      const existingItems: { time: string; tag: string; label: string; dayOffset: number }[] = [];
       const trimmed = r.punchRecords.trim();
       const cinClean = (r.checkIn && r.checkIn !== '-' && r.checkIn !== '00:00:00') ? String(r.checkIn).trim() : null;
       const coutClean = (r.checkOut && r.checkOut !== '-' && r.checkOut !== '00:00:00') ? String(r.checkOut).trim() : null;
+      const resolveItemDayOffset = (t: string, prevOffset: number, prevM: number | null, explicitOff?: number, explicitDate?: string) => {
+        if (typeof explicitOff === 'number' && explicitOff > 0) return explicitOff;
+        if (explicitDate && String(explicitDate).split('T')[0] > dateYmd) return 1;
+        const m = parseMinutes(t);
+        if (isNightRow && nightCutoffMins !== null) return m < nightCutoffMins ? 1 : 0;
+        if (prevM !== null && m < prevM - 1) return prevOffset + 1;
+        return prevOffset;
+      };
 
       if (trimmed.startsWith('[')) {
         try {
           const parsed = JSON.parse(trimmed);
           if (Array.isArray(parsed)) {
-            parsed.forEach((p: any, idx: number) => {
+            let curOff = 0;
+            let prevM: number | null = null;
+            parsed.forEach((p: any) => {
               const t = p?.time || p?.punch_time || '';
               if (!t) return;
               const dir = (p?.tag || p?.direction || '').toString().toUpperCase();
@@ -1687,13 +1743,18 @@ async function fillBiometricPunchRecords(rows: RowDataPacket[]) {
                 else if (cinClean && (t.startsWith(cinClean.slice(0, 5)) || cinClean.startsWith(t.slice(0, 5)))) tag = 'IN';
                 else tag = 'IN';
               }
-              existingItems.push({ time: t, tag, label: `${t} (${tag})` });
+              curOff = resolveItemDayOffset(t, curOff, prevM, typeof p?.dayOffset === 'number' ? p.dayOffset : undefined, p?.date || p?.punch_date);
+              prevM = parseMinutes(t);
+              const isFaceSource = String(p?.source || '').toUpperCase().trim() === 'FACE';
+              existingItems.push({ time: t, tag, label: `${t} (${tag})${isFaceSource ? ' ✓' : ''}`, dayOffset: curOff });
             });
           }
         } catch (e) {}
       } else {
         const parts = trimmed.split(',').map((s) => s.trim()).filter(Boolean);
-        parts.forEach((p, idx) => {
+        let curOff = 0;
+        let prevM: number | null = null;
+        parts.forEach((p) => {
           const u = p.toUpperCase();
           const clean = p.replace(/\([IiOo]\)/g, '').replace(/\(IN\)/gi, '').replace(/\(OUT\)/gi, '').trim();
           let tag = '';
@@ -1708,39 +1769,45 @@ async function fillBiometricPunchRecords(rows: RowDataPacket[]) {
           } else {
             tag = 'IN';
           }
-          if (clean) existingItems.push({ time: clean, tag, label: `${clean} (${tag})` });
+          if (clean) {
+            curOff = resolveItemDayOffset(clean, curOff, prevM);
+            prevM = parseMinutes(clean);
+            existingItems.push({ time: clean, tag, label: `${clean} (${tag})`, dayOffset: curOff });
+          }
         });
       }
 
       // Merge bioLogs if missing
       for (const b of bioLogs) {
         const timeShort = b.time.slice(0, 5);
-        if (!existingItems.some((e) => e.time.startsWith(timeShort) || timeShort.startsWith(e.time.slice(0, 5)))) {
-          const isOut = b.tag === 'OUT' || (coutClean && (b.time.startsWith(coutClean.slice(0, 5)) || coutClean.startsWith(timeShort)));
+        if (!existingItems.some((e) => e.dayOffset === b.dayOffset && (e.time.startsWith(timeShort) || timeShort.startsWith(e.time.slice(0, 5))))) {
+          const isOut = b.tag === 'OUT' || (!b.tag && coutClean && (b.time.startsWith(coutClean.slice(0, 5)) || coutClean.startsWith(timeShort)));
           const bTag = isOut ? 'OUT' : (b.tag || 'IN');
           const bLabel = b.label && (b.label.includes('(IN)') || b.label.includes('(OUT)')) ? b.label : `${b.time} (${bTag})`;
-          existingItems.push({ time: b.time, tag: bTag, label: bLabel });
+          existingItems.push({ time: b.time, tag: bTag, label: bLabel, dayOffset: b.dayOffset });
         }
       }
 
       // Merge checkIn if missing
       if (cinClean) {
         const cinShort = cinClean.slice(0, 5);
-        if (!existingItems.some((e) => e.time.startsWith(cinShort) || cinShort.startsWith(e.time.slice(0, 5)))) {
-          existingItems.push({ time: cinClean, tag: 'IN', label: `${cinClean} (IN)` });
+        const cinOff = isNightRow && nightCutoffMins !== null && parseMinutes(cinClean) < nightCutoffMins ? 1 : 0;
+        if (!existingItems.some((e) => e.dayOffset === cinOff && (e.time.startsWith(cinShort) || cinShort.startsWith(e.time.slice(0, 5))))) {
+          existingItems.push({ time: cinClean, tag: 'IN', label: `${cinClean} (IN)`, dayOffset: cinOff });
         }
       }
 
       // Merge checkOut if missing
       if (coutClean && coutClean !== cinClean) {
         const coutShort = coutClean.slice(0, 5);
-        if (!existingItems.some((e) => e.time.startsWith(coutShort) || coutShort.startsWith(e.time.slice(0, 5)))) {
-          existingItems.push({ time: coutClean, tag: 'OUT', label: `${coutClean} (OUT)` });
+        const coutOff = isNightRow && ((nightCutoffMins !== null && parseMinutes(coutClean) < nightCutoffMins) || (cinClean != null && parseMinutes(coutClean) < parseMinutes(cinClean))) ? 1 : 0;
+        if (!existingItems.some((e) => e.dayOffset === coutOff && (e.time.startsWith(coutShort) || coutShort.startsWith(e.time.slice(0, 5))))) {
+          existingItems.push({ time: coutClean, tag: 'OUT', label: `${coutClean} (OUT)`, dayOffset: coutOff });
         }
       }
 
       if (existingItems.length > 0) {
-        existingItems.sort((a, b) => parseMinutes(a.time) - parseMinutes(b.time));
+        existingItems.sort((a, b) => (a.dayOffset * 1440 + parseMinutes(a.time)) - (b.dayOffset * 1440 + parseMinutes(b.time)));
 
         // NOTE: Never convert a second/subsequent IN punch to OUT if employee only punched IN!
         r.punchRecords = existingItems.map((e) => e.label).join(', ');
@@ -1754,41 +1821,59 @@ async function fillBiometricPunchRecords(rows: RowDataPacket[]) {
 
     // Ensure checkIn / checkOut and effective work status are resolved when punchRecords exist
     if (r.punchRecords && r.punchRecords !== '-') {
-      let parts: string[] = [];
+      let partsWithOff: Array<{ label: string; explicitOffset?: number }> = [];
       const prTrimmed = String(r.punchRecords).trim();
       if (prTrimmed.startsWith('[')) {
         try {
           const parsedArr = JSON.parse(prTrimmed);
           if (Array.isArray(parsedArr)) {
-            parts = parsedArr
-              .map((p: { time?: string; punch_time?: string; tag?: string; direction?: string }) => {
+            partsWithOff = parsedArr
+              .map((p: { time?: string; punch_time?: string; tag?: string; direction?: string; dayOffset?: number; date?: string; punch_date?: string }): { label: string; explicitOffset?: number } | null => {
                 const t = p?.time || p?.punch_time || '';
                 const d = (p?.tag || p?.direction || '').toString().toUpperCase();
                 const tag = (d === 'OUT' || d === 'O') ? 'OUT' : (d === 'IN' || d === 'I') ? 'IN' : '';
-                return t ? (tag ? `${t} (${tag})` : String(t)) : '';
+                if (!t) return null;
+                const expOff = typeof p?.dayOffset === 'number' && p.dayOffset > 0
+                  ? p.dayOffset
+                  : ((p?.date || p?.punch_date) && String(p?.date || p?.punch_date).split('T')[0] > dateYmd ? 1 : undefined);
+                return { label: tag ? `${t} (${tag})` : String(t), explicitOffset: expOff };
               })
-              .filter(Boolean);
+              .filter((x): x is { label: string; explicitOffset?: number } => x !== null);
           }
         } catch {}
       }
-      if (parts.length === 0) {
-        parts = prTrimmed.split(',').map((s: string) => s.trim()).filter(Boolean);
+      if (partsWithOff.length === 0) {
+        partsWithOff = prTrimmed.split(',').map((s: string) => s.trim()).filter(Boolean).map((label) => ({ label }));
       }
+      const parts = partsWithOff.map((x) => x.label);
       if (parts.length > 0) {
         // Resolve directional punch normalization when explicit IN/OUT tags exist
-        const parsedDirectional = parts
-          .map((partStr): RawDirectionalPunch | null => {
+        let curPartOffset = 0;
+        let prevPartMins: number | null = null;
+        const parsedDirectional = partsWithOff
+          .map(({ label: partStr, explicitOffset }): RawDirectionalPunch | null => {
             const u = partStr.toUpperCase();
             const isOut = u.includes('(OUT)') || u.includes('(O)');
             const isIn = u.includes('(IN)') || u.includes('(I)');
             const t = partStr.replace(/\([IiOo]\)/g, '').replace(/\(IN\)/gi, '').replace(/\(OUT\)/gi, '').trim();
             if (!t) return null;
-            return { time: t, tag: isOut ? 'OUT' : isIn ? 'IN' : '' };
+            const m = parseMinutes(t);
+            if (typeof explicitOffset === 'number') {
+              curPartOffset = explicitOffset;
+            } else if (isNightRow && nightCutoffMins !== null) {
+              curPartOffset = m < nightCutoffMins ? 1 : 0;
+            } else if (prevPartMins !== null && m < prevPartMins - 1) {
+              curPartOffset += 1;
+            }
+            prevPartMins = m;
+            return { time: t, tag: isOut ? 'OUT' : isIn ? 'IN' : '', dayOffset: curPartOffset };
           })
           .filter((p): p is RawDirectionalPunch => p !== null);
         const allPartsExplicit = parsedDirectional.length > 0 && parsedDirectional.every((p) => p.tag === 'IN' || p.tag === 'OUT');
         const normBiometric = allPartsExplicit
-          ? normalizeDirectionalPunches(parsedDirectional, { isNight: Boolean(r.pr_is_night_shift) })
+          ? normalizeDirectionalPunches(parsedDirectional, {
+              isNight: isNightRow || parsedDirectional.some((p) => (p.dayOffset || 0) > 0),
+            })
           : null;
 
         if (normBiometric) {
@@ -1842,7 +1927,8 @@ async function fillBiometricPunchRecords(rows: RowDataPacket[]) {
                 }
               }
             } else if (!r.checkOut || r.checkOut === '-' || r.checkOut === '00:00:00') {
-              if (lastPunch && lastPunch !== firstPunch) {
+              const lastIsExplicitIn = /\((IN|I)\)/i.test(parts[parts.length - 1] || '');
+              if (lastPunch && lastPunch !== firstPunch && !lastIsExplicitIn) {
                 r.checkOut = lastPunch;
               }
             }
@@ -1905,6 +1991,40 @@ async function fillBiometricPunchRecords(rows: RowDataPacket[]) {
         }
       }
     }
+
+    // Resolve punch source(s): Biometric, Face App, Manual Entry
+    const hasRowPunches =
+      Boolean(r.punchRecords && r.punchRecords !== '-' && r.punchRecords !== BIO_PUNCH_MARKER) ||
+      hasAttendancePunchTime(r.checkIn) ||
+      hasAttendancePunchTime(r.checkOut) ||
+      bioLogs.length > 0;
+    const punchSourcesSet = new Set<'Biometric' | 'Face App' | 'Manual Entry'>();
+    if (hasRowPunches || isManualOrEdited) {
+      if (isManualOrEdited) {
+        punchSourcesSet.add('Manual Entry');
+      }
+      if (createdByStr === 'MOBILE_FACE' || updatedByStr === 'MOBILE_FACE') {
+        punchSourcesSet.add('Face App');
+      }
+      if (
+        createdByStr === 'BIOMETRIC_DIRECT_SYNC' ||
+        createdByStr === 'FIND_DEVICE_IMPORT' ||
+        createdByStr === 'DAT_UPLOAD' ||
+        createdByStr === 'BIOMETRIC_SYNC' ||
+        updatedByStr === 'BIOMETRIC_DIRECT_SYNC' ||
+        updatedByStr === 'FIND_DEVICE_IMPORT' ||
+        updatedByStr === 'DAT_UPLOAD' ||
+        updatedByStr === 'BIOMETRIC_SYNC'
+      ) {
+        punchSourcesSet.add('Biometric');
+      }
+      for (const b of bioLogs) {
+        punchSourcesSet.add(b.source);
+      }
+    }
+    const punchSources = Array.from(punchSourcesSet);
+    r.punchSources = punchSources;
+    r.punchSource = punchSources.length > 0 ? punchSources.join(' + ') : null;
   }
 }
 
@@ -2132,7 +2252,7 @@ export async function GET(req: NextRequest) {
         query += ` AND (
           a.pr_employee_id = ? 
           OR CAST(a.pr_employee_id AS CHAR) = ? 
-          OR e.id = ? 
+          OR e.pr_employee_id = ? 
           OR CAST(e.pr_employee_id AS CHAR) = ? 
           OR e.pr_employee_code = ?
         ) `;
@@ -2571,7 +2691,7 @@ export async function GET(req: NextRequest) {
         const empIdStr = String(employeeId).trim();
         const empIdNum = Number(employeeId);
         if (!isNaN(empIdNum) && empIdNum > 0) {
-          empQuery += ` AND (e.id = ? OR CAST(e.pr_employee_id AS CHAR) = ? OR e.pr_employee_code = ?) `;
+          empQuery += ` AND (e.pr_employee_id = ? OR CAST(e.pr_employee_id AS CHAR) = ? OR e.pr_employee_code = ?) `;
           empParams.push(empIdNum, empIdStr, empIdStr);
         } else {
           empQuery += ` AND (CAST(e.pr_employee_id AS CHAR) = ? OR e.pr_employee_code = ?) `;
@@ -2864,6 +2984,12 @@ export async function GET(req: NextRequest) {
   }
 }
 export async function DELETE(req: NextRequest) {
+  if (process.env.NODE_ENV !== 'development') {
+    return NextResponse.json(
+      { success: false, message: 'Attendance deletion is disabled in production.' },
+      { status: 403 }
+    );
+  }
   // 🛡️ RBAC Check
   const { authenticated, user } = verifyAuth(req);
   if (!authenticated) {

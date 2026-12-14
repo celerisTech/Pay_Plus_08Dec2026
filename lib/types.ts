@@ -20,6 +20,7 @@ export interface Company {
     pr_incorporation_date?: string;
     pr_logo_url?: string;
     pr_working_days_per_month?: number;
+    pr_salary_components_config?: string | any | null;
     pr_created_at?: string;
     pr_created_by?: string;
     pr_updated_at?: string;
@@ -144,7 +145,9 @@ export interface SalaryStructure {
     pr_medical_percent?: number;
     pr_da_percent?: number;
     pr_lta_percent: number;
+    pr_other_allowance_percent?: number;
     pr_special_allowance_percent: number;
+    pr_components_config?: string | any | null;
     pr_bonus_percent?: number;
     pr_pf_percent: number;
     pr_pf_amount: number;
@@ -181,6 +184,7 @@ export interface SalaryBreakdown {
         specialAllowance: number;
         da: number;
         lta: number;
+        otherAllowance?: number;
         bonus?: number;
     };
     grossSalary: number;
@@ -216,6 +220,7 @@ export interface Payroll {
     pr_medical?: number;
     pr_da?: number;
     pr_lta: number;
+    pr_other_allowance?: number;
     pr_special_allowance: number;
     pr_bonus?: number;
     pr_ot_amount: number;

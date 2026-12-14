@@ -177,7 +177,7 @@ export async function POST(request: NextRequest) {
       const host = request.headers.get('host') || 'localhost:3000';
       const protocol = request.headers.get('x-forwarded-proto') || 'http';
       let baseUrl = process.env.PUBLIC_BASE_URL || process.env.NEXT_PUBLIC_APP_URL || `${protocol}://${host}`;
-      let docMediaUrl = `${baseUrl}/api/payroll/report/${empId}?month=${month}&type=single&includeAdvanceGiven=${includeAdvanceGiven}&includeAdvanceDeduction=${includeAdvanceDeduction}`;
+      let docMediaUrl = `${baseUrl}/api/payroll/report/${empId}?month=${month}&type=single&includeOT=${includeOT}&includeAdvanceGiven=${includeAdvanceGiven}&includeAdvanceDeduction=${includeAdvanceDeduction}`;
 
       // If running locally or on dev environment, generate and upload real PDF to direct raw HTTPS file storage so Meta WhatsApp gets the actual PDF
       if (baseUrl.includes('localhost') || baseUrl.includes('127.0.0.1') || baseUrl.includes('loca.lt') || !process.env.PUBLIC_BASE_URL) {

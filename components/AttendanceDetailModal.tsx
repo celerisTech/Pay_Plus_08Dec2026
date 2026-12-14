@@ -4,19 +4,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { authenticatedFetch } from '@/app/utils/authHelper';
 import { useModal } from '@/components/ModalProvider';
 import { getEmployeeDisplayName } from '@/lib/utils/employeeFilter';
-import {
-    X,
-    Clock,
-    Calendar,
-    Award,
-    FileCheck,
-    DollarSign,
-    Plus,
-    CheckCircle2,
-    AlertCircle,
-    User,
-    RefreshCw,
-    Edit3
+import {X,Clock,Calendar,Award,FileCheck,DollarSign,Plus,CheckCircle2,AlertCircle,User,RefreshCw,Edit3
 } from 'lucide-react';
 
 interface AttendanceDetailModalProps {
@@ -414,7 +402,7 @@ export default function AttendanceDetailModal({
                                     {getEmployeeDisplayName(employee)}
                                 </h2>
                                 <span className="px-2.5 py-0.5 text-xs font-semibold bg-white/20 text-white rounded-full">
-                                    {employee.pr_employee_code}
+                                    ID: {employee.pr_employee_id}
                                 </span>
                             </div>
                             <p className="text-xs text-blue-100 mt-1 flex items-center gap-3">

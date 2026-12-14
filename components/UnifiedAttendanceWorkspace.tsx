@@ -163,7 +163,10 @@ interface EvaluatedAttendanceRow {
   insideOutside: { inside: string; outside: string };
   parsedRecordsMode: ReturnType<typeof parsePunchRecords>;
   parsedReportMode: ReturnType<typeof parsePunchRecords>;
+  punchSources: string[];
+  punchSource: string | null;
   remarks: string;
+  remarksText: string;
   currentLateCount: number | null;
   currentEarlyExitCount: number | null;
   penaltyDays: number;
@@ -676,8 +679,8 @@ export default function UnifiedAttendanceWorkspace() {
         return matchesDept && matchesSubdept && matchesDesig;
       })
       .sort((a, b) => {
-        const idA = String(a.pr_employee_id ?? a.pr_employee_code ?? a.id ?? '').trim();
-        const idB = String(b.pr_employee_id ?? b.pr_employee_code ?? b.id ?? '').trim();
+        const idA = String(a.pr_employee_id ?? a.id ?? '').trim();
+        const idB = String(b.pr_employee_id ?? b.id ?? '').trim();
         const comp = idA.localeCompare(idB, undefined, { numeric: true, sensitivity: 'base' });
         if (comp !== 0) return comp;
         return getEmployeeDisplayName(a).localeCompare(getEmployeeDisplayName(b));
@@ -817,6 +820,7 @@ export default function UnifiedAttendanceWorkspace() {
     if (selectedEmployeeId && selectedEmployee && customStartDate && customEndDate) {
       const dbRecordsMap = new Map<string, AttendanceRowData>();
       attendance.forEach((a) => {
+        if (String(a.pr_employee_id) !== String(selectedEmployeeId)) return;
         const dStr = getRecordDateStr(a.date);
         if (dStr) dbRecordsMap.set(dStr, a);
       });
@@ -950,10 +954,13 @@ export default function UnifiedAttendanceWorkspace() {
 
     return sorted.map((row) => {
       const empIdKey = String(row.pr_employee_id ?? row.id ?? '');
-      if (!employeeCounts.has(empIdKey)) {
-        employeeCounts.set(empIdKey, { lateCount: 0, earlyExitCount: 0 });
+      const rowDateStr = getRecordDateStr(row.date || row.pr_attendance_date || dateRange.start);
+      const rowMonth = rowDateStr.slice(0, 7);
+      const empMonthKey = `${empIdKey}|${rowMonth}`;
+      if (!employeeCounts.has(empMonthKey)) {
+        employeeCounts.set(empMonthKey, { lateCount: 0, earlyExitCount: 0 });
       }
-      const counts = employeeCounts.get(empIdKey)!;
+      const counts = employeeCounts.get(empMonthKey)!;
       const isLate = Boolean(
         row.pr_is_late === 1 || (row.attendanceDetail && /\[LATE(?:\s|\])/i.test(String(row.attendanceDetail)))
       );
@@ -1002,7 +1009,6 @@ export default function UnifiedAttendanceWorkspace() {
         }
       }
 
-      const rowDateStr = getRecordDateStr(row.date || row.pr_attendance_date || dateRange.start);
       const isPastDate = Boolean(rowDateStr && rowDateStr < todayStr);
       const isTodayOrFuture = Boolean(rowDateStr && rowDateStr >= todayStr);
       const isNight = isNightShiftRecord(row);
@@ -1219,6 +1225,58 @@ export default function UnifiedAttendanceWorkspace() {
         remarks = remarks.replace('Worked 0', `Worked ${hmStr}`);
       }
 
+      const apiPunchSources = Array.isArray(row.punchSources)
+        ? row.punchSources.map((s) => String(s).trim()).filter(Boolean)
+        : [];
+      const createdByUpper = String((row as any).pr_created_by || '').toUpperCase().trim();
+      const updatedByUpper = String((row as any).pr_updated_by || '').toUpperCase().trim();
+      const detailUpper = String(row.attendanceDetail || '').toUpperCase();
+      const isManualFallback =
+        createdByUpper === 'MANUAL_ENTRY' ||
+        createdByUpper === 'GROUP_ENTRY' ||
+        createdByUpper === 'MANUAL_PUNCH_EDIT' ||
+        updatedByUpper === 'MANUAL_ENTRY' ||
+        updatedByUpper === 'GROUP_ENTRY' ||
+        updatedByUpper === 'MANUAL_PUNCH_EDIT' ||
+        detailUpper.includes('MANUAL ENTRY') ||
+        detailUpper.includes('GROUP ENTRY') ||
+        detailUpper.includes('MANUAL PUNCH EDIT');
+      const hasAnyPunch = parsedRecordsMode.count > 0 || hasIn || hasOut || isManualFallback;
+
+      let punchSources: string[] = [];
+      if (apiPunchSources.length > 0) {
+        punchSources = apiPunchSources;
+      } else if (typeof row.punchSource === 'string' && row.punchSource.trim()) {
+        punchSources = row.punchSource.split('+').map((s) => s.trim()).filter(Boolean);
+      } else if (hasAnyPunch) {
+        const fallbackSet = new Set<string>();
+        if (isManualFallback) fallbackSet.add('Manual Entry');
+        if (createdByUpper === 'MOBILE_FACE' || updatedByUpper === 'MOBILE_FACE') {
+          fallbackSet.add('Face App');
+        }
+        if (
+          createdByUpper === 'BIOMETRIC_DIRECT_SYNC' ||
+          createdByUpper === 'FIND_DEVICE_IMPORT' ||
+          createdByUpper === 'DAT_UPLOAD' ||
+          createdByUpper === 'BIOMETRIC_SYNC' ||
+          updatedByUpper === 'BIOMETRIC_DIRECT_SYNC' ||
+          updatedByUpper === 'FIND_DEVICE_IMPORT' ||
+          updatedByUpper === 'DAT_UPLOAD' ||
+          updatedByUpper === 'BIOMETRIC_SYNC'
+        ) {
+          fallbackSet.add('Biometric');
+        }
+        punchSources = Array.from(fallbackSet);
+      }
+      const punchSource = punchSources.length > 0 ? punchSources.join(' + ') : null;
+      const remarksText = remarks;
+      const isPlaceholderRemark = !remarks || remarks === '-' || remarks === 'No detailed remarks';
+      const combinedRemarks = punchSource
+        ? isPlaceholderRemark
+          ? punchSource
+          : `[${punchSource}] ${remarks}`
+        : remarks;
+
       return {
         raw: row,
         empIdKey,
@@ -1244,7 +1302,10 @@ export default function UnifiedAttendanceWorkspace() {
         insideOutside,
         parsedRecordsMode,
         parsedReportMode,
-        remarks,
+        punchSources,
+        punchSource,
+        remarks: combinedRemarks,
+        remarksText,
         currentLateCount,
         currentEarlyExitCount,
         penaltyDays,
@@ -2635,7 +2696,7 @@ export default function UnifiedAttendanceWorkspace() {
         doc.setFontSize(11);
         doc.setFont('helvetica', 'bold');
         doc.setTextColor(107, 114, 128);
-        doc.text(`ID: ${emp.pr_employee_id || emp.pr_employee_code || ''}`, cardX + 12, currentY + 62);
+        doc.text(`ID: ${emp.pr_employee_id || ''}`, cardX + 12, currentY + 62);
 
         const photoWidth = 62;
         const photoHeight = 76;
@@ -3122,9 +3183,34 @@ export default function UnifiedAttendanceWorkspace() {
         </td>
 
         <td className="px-3 py-2.5 align-middle min-w-[240px] max-w-md">
-          <p className="text-xs text-slate-600 whitespace-normal break-words leading-relaxed">
-            {item.remarks || '-'}
-          </p>
+          <div className="flex flex-col items-start gap-1">
+            {item.punchSources.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1">
+                {item.punchSources.map((src) => (
+                  <span
+                    key={src}
+                    className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold border ${
+                      src === 'Face App'
+                        ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                        : src === 'Manual Entry'
+                          ? 'bg-amber-50 text-amber-800 border-amber-200'
+                          : 'bg-sky-50 text-sky-700 border-sky-200'
+                    }`}
+                  >
+                    {src}
+                  </span>
+                ))}
+              </div>
+            )}
+            {(!item.punchSources.length ||
+              (item.remarksText &&
+                item.remarksText !== '-' &&
+                item.remarksText !== 'No detailed remarks')) && (
+              <p className="text-xs text-slate-600 whitespace-normal break-words leading-relaxed">
+                {item.remarksText || '-'}
+              </p>
+            )}
+          </div>
         </td>
 
         <td className="px-3 py-2.5 text-center align-middle min-w-[90px] whitespace-nowrap sticky right-0 z-10 bg-white group-hover:bg-slate-50/90 shadow-[-4px_0_6px_-2px_rgba(0,0,0,0.04)]">
@@ -3242,6 +3328,13 @@ export default function UnifiedAttendanceWorkspace() {
               ))}
             </div>
           )}
+        </td>
+
+        <td className="px-2 py-2 text-center border-r border-b border-gray-300 text-[11px] font-medium text-gray-700 whitespace-nowrap">
+          {insideOutside?.inside || '-'}
+        </td>
+        <td className="px-2 py-2 text-center border-r border-b border-gray-300 text-[11px] font-medium text-gray-700 whitespace-nowrap">
+          {insideOutside?.outside || '-'}
         </td>
 
         <td
@@ -3389,7 +3482,32 @@ export default function UnifiedAttendanceWorkspace() {
         </td>
 
         <td className="px-3 py-2 border-r border-b border-gray-300 text-xs text-gray-700 min-w-[280px] max-w-md whitespace-normal break-words leading-relaxed">
-          {row.attendanceDetail || item.remarks || '-'}
+          <div className="flex flex-col items-start gap-1">
+            {item.punchSources.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1">
+                {item.punchSources.map((src) => (
+                  <span
+                    key={src}
+                    className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                      src === 'Face App'
+                        ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                        : src === 'Manual Entry'
+                          ? 'bg-amber-50 text-amber-800 border-amber-200'
+                          : 'bg-sky-50 text-sky-700 border-sky-200'
+                    }`}
+                  >
+                    {src}
+                  </span>
+                ))}
+              </div>
+            )}
+            {(!item.punchSources.length ||
+              (row.attendanceDetail &&
+                row.attendanceDetail !== '-' &&
+                row.attendanceDetail !== 'No detailed remarks')) && (
+              <span>{row.attendanceDetail || item.remarksText || '-'}</span>
+            )}
+          </div>
         </td>
 
         <td className="px-3 py-2 text-center border-r-0 border-b border-gray-300 whitespace-nowrap sticky right-0 bg-white group-hover:bg-[#f8f9fa] shadow-[-4px_0_6px_-2px_rgba(0,0,0,0.06)] z-10">
@@ -3652,7 +3770,7 @@ export default function UnifiedAttendanceWorkspace() {
                 >
                   Apply
                 </button>
-                {canDelete && (
+                {process.env.NODE_ENV === 'development' && canDelete && (
                   <button
                     type="button"
                     onClick={() => {
@@ -4281,6 +4399,12 @@ export default function UnifiedAttendanceWorkspace() {
                       <th className="px-2 py-2.5 text-[10px] font-semibold text-slate-600 uppercase tracking-wider bg-slate-50 w-[125px] min-w-[120px] max-w-[130px] whitespace-nowrap">
                         PUNCH RECORDS
                       </th>
+                      <th className="px-2 py-2.5 text-[10px] font-semibold text-slate-600 uppercase tracking-wider text-center bg-slate-50 min-w-[95px] whitespace-nowrap">
+                        TOTAL TIME INSIDE
+                      </th>
+                      <th className="px-2 py-2.5 text-[10px] font-semibold text-slate-600 uppercase tracking-wider text-center bg-slate-50 min-w-[95px] whitespace-nowrap">
+                        TOTAL TIME OUTSIDE
+                      </th>
                       <th className="px-2 py-2.5 text-[10px] font-semibold text-slate-600 uppercase tracking-wider text-center bg-slate-50 w-[125px] min-w-[115px] max-w-[135px] whitespace-nowrap">
                         STATUS
                       </th>
@@ -4777,7 +4901,7 @@ export default function UnifiedAttendanceWorkspace() {
                                             <LegendItem label="Absent" color="bg-red-100" />
                                             <LegendItem label="Leave" color="bg-amber-100" />
                                             <LegendItem label="Half-Day" color="bg-orange-100" />
-                                            <LegendItem label="Holiday" color="bg-indigo-100" />
+                                            <LegendItem label="Holiday" color="bg-fuchsia-100" />
                                           </div>
                                         </div>
 
@@ -5319,20 +5443,22 @@ export default function UnifiedAttendanceWorkspace() {
         onDownloadPdf={handleDownloadSummaryPDF}
       />
 
-      <DeleteAttendanceModal
-        open={showDeleteModal}
-        onClose={() => setShowDeleteModal(false)}
-        onConfirm={handleDeleteAttendance}
-        loading={deleteLoading}
-        companyName={selectedCompany?.pr_company_name || 'Selected'}
-        startDate={deleteStartDate}
-        endDate={deleteEndDate}
-        onStartDateChange={setDeleteStartDate}
-        onEndDateChange={setDeleteEndDate}
-        employeeLabel={
-          selectedEmployee ? getEmployeeDisplayName(selectedEmployee) : 'All Employees'
-        }
-      />
+      {process.env.NODE_ENV === 'development' && (
+        <DeleteAttendanceModal
+          open={showDeleteModal}
+          onClose={() => setShowDeleteModal(false)}
+          onConfirm={handleDeleteAttendance}
+          loading={deleteLoading}
+          companyName={selectedCompany?.pr_company_name || 'Selected'}
+          startDate={deleteStartDate}
+          endDate={deleteEndDate}
+          onStartDateChange={setDeleteStartDate}
+          onEndDateChange={setDeleteEndDate}
+          employeeLabel={
+            selectedEmployee ? getEmployeeDisplayName(selectedEmployee) : 'All Employees'
+          }
+        />
+      )}
 
       <MultiplePunchesModal
         open={showMultiplePunchesModal}

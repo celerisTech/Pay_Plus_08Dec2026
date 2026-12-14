@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS pr_company_master (
   \`pr_daily_prep_cycle\` varchar(20) NOT NULL DEFAULT 'Monthly',
   \`pr_hourly_prep_cycle\` varchar(20) NOT NULL DEFAULT 'Monthly',
   \`pr_export_formats\` text DEFAULT NULL,
+  \`pr_salary_components_config\` text DEFAULT NULL,
   \`pr_calc_toggle_prefs\` text DEFAULT NULL,
   \`pr_device_access\` varchar(50) NOT NULL DEFAULT 'MOBILE,DESKTOP',
   \`pr_full_day_hours\` decimal(4,2) DEFAULT '0.00',
@@ -49,6 +50,8 @@ CREATE TABLE IF NOT EXISTS pr_company_master (
   \`pr_updated_by\` varchar(100) DEFAULT NULL,
   \`pr_is_active\` tinyint DEFAULT '1',
   \`pr_business_type\` varchar(100) DEFAULT NULL,
+  \`pr_enable_24h_duty_split\` tinyint(1) NOT NULL DEFAULT '0',
+  \`pr_protect_manual_attendance_sync\` tinyint(1) NOT NULL DEFAULT '0',
   PRIMARY KEY (\`pr_company_id\`),
   UNIQUE KEY \`pr_company_code\` (\`pr_company_code\`),
   KEY \`idx_company_business_id\` (\`business_id\`)
@@ -566,6 +569,7 @@ CREATE TABLE IF NOT EXISTS pr_employee_master (
   \`pr_ot_applicable\` varchar(10) DEFAULT 'NO',
   \`pr_ot_date\` date DEFAULT NULL,
   \`pr_pan_number\` varchar(20) DEFAULT NULL,
+  \`pr_reporting_to\` int DEFAULT NULL,
   PRIMARY KEY (\`id\`),
   UNIQUE KEY \`pr_company_id\` (\`pr_company_id\`,\`pr_employee_id\`),
   UNIQUE KEY \`uq_emp_business_id\` (\`pr_employee_id\`),
@@ -900,6 +904,7 @@ CREATE TABLE IF NOT EXISTS pr_payroll (
   \`pr_medical\` decimal(12,2) DEFAULT '0.00',
   \`pr_da\` decimal(12,2) DEFAULT NULL,
   \`pr_lta\` decimal(12,2) DEFAULT NULL,
+  \`pr_other_allowance\` decimal(12,2) DEFAULT '0.00',
   \`pr_special_allowance\` decimal(12,2) DEFAULT NULL,
   \`pr_bonus\` decimal(12,2) DEFAULT NULL,
   \`pr_ot_amount\` decimal(12,2) DEFAULT NULL,
@@ -1032,7 +1037,9 @@ CREATE TABLE IF NOT EXISTS pr_salary_structure (
   \`pr_medical_percent\` decimal(5,2) DEFAULT '5.00',
   \`pr_da_percent\` decimal(5,2) DEFAULT NULL,
   \`pr_lta_percent\` decimal(5,2) DEFAULT NULL,
+  \`pr_other_allowance_percent\` decimal(10,2) DEFAULT '0.00',
   \`pr_special_allowance_percent\` decimal(5,2) DEFAULT NULL,
+  \`pr_components_config\` text DEFAULT NULL,
   \`pr_bonus_percent\` decimal(5,2) DEFAULT NULL,
   \`pr_pf_percent\` decimal(5,2) DEFAULT NULL,
   \`pr_pf_amount\` decimal(10,2) DEFAULT '0.00',
@@ -2050,6 +2057,7 @@ CREATE TABLE IF NOT EXISTS face_templates (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 
+
 -- Initial Seed Data
 INSERT IGNORE INTO pr_module_master (\`pr_module_id\`, \`pr_module_code\`, \`pr_module_name\`, \`pr_is_active\`, \`pr_created_at\`) VALUES (1,'DASHBOARD','Dashboard',1,'2026-07-06 11:53:37'),(2,'COMPANY','Company',1,'2026-07-06 11:53:37'),(3,'DEPARTMENT','Department',1,'2026-07-06 11:53:37'),(4,'DESIGNATION','Designation',1,'2026-07-06 11:53:37'),(5,'EMPLOYEE','Employee',1,'2026-07-06 11:53:37'),(6,'SHIFT_MANAGEMENT','Shift Management',1,'2026-07-06 11:53:37'),(7,'SHIFT_ASSIGNMENT','Shift Assignment',1,'2026-07-06 11:53:37'),(8,'ATTENDANCE','Attendance',1,'2026-07-06 11:53:37'),(9,'MANUAL_ATTENDANCE','Manual Attendance',1,'2026-07-06 11:53:37'),(10,'BIOMETRIC','Biometric Sync',1,'2026-07-06 11:53:37'),(11,'PERMISSIONS','Permission Requests',1,'2026-07-06 11:53:37'),(12,'PERMISSION_MASTER','Permission Master',1,'2026-07-06 11:53:37'),(13,'LEAVE','Leave Management',1,'2026-07-06 11:53:37'),(14,'LEAVE_TYPE','Leave Type',1,'2026-07-06 11:53:37'),(15,'LEAVE_ALLOCATION','Leave Allocation',1,'2026-07-06 11:53:37'),(16,'LEAVE_ENTITLEMENT','Leave Entitlement',1,'2026-07-06 11:53:37'),(17,'SALARY_STRUCTURE','Salary Structure',1,'2026-07-06 11:53:37'),(18,'PAYROLL','Payroll Processing',1,'2026-07-06 11:53:37'),(19,'INCENTIVE','Incentive Management',1,'2026-07-06 11:53:37'),(20,'TRIP','Trip Tracking',1,'2026-07-06 11:53:37'),(21,'OT_RULES','OT Rules',1,'2026-07-06 11:53:37'),(22,'OT_MANAGEMENT','OT Management',1,'2026-07-06 11:53:37'),(23,'ITD','ITD Declarations',1,'2026-07-06 11:53:37'),(24,'REPORTS','Reports',1,'2026-07-06 11:53:37'),(25,'USER_MANAGEMENT','User Management',1,'2026-07-06 11:53:37'),(26,'ROLE_PERMISSION','Role Permission',1,'2026-07-06 11:53:37'),(27,'LEAVE_REQUEST','Leave Requests',1,'2026-07-06 11:53:37'),(28,'USERS','Users',1,'2026-07-06 11:53:37'),(29,'ATTENDANCE_RECORDS','Attendance Records',1,'2026-07-06 11:53:37'),(30,'OT_AMOUNT','OT Amount',1,'2026-07-06 11:53:37'),(31,'SUB_DEPARTMENT','Sub Departments',1,'2026-07-15 15:45:52'),(32,'ADD_EMPLOYEE','Add Employee',1,'2026-07-15 15:45:52'),(33,'TRANSFER_EMPLOYEE','Transfer Employee',1,'2026-07-15 15:45:52'),(34,'TRANSFER_HISTORY','Transfer History',1,'2026-07-15 15:45:52'),(35,'DEPARTMENT_HISTORY','Department History',1,'2026-07-15 15:45:52'),(36,'DRIVER_TRIPS','Driver Trips',1,'2026-07-15 15:45:52'),(37,'CALCULATE_PAYROLL','Calculate Payroll',1,'2026-07-15 15:45:52'),(38,'CONSOLIDATED_SALARY_SLIP','Consolidated Slips',1,'2026-07-15 15:45:52'),(39,'SPLIT_AMOUNT','Split Amount',1,'2026-07-15 15:45:52'),(40,'RULES','Rules',1,'2026-07-15 15:45:52'),(41,'BACKUP_RESTORE','Backup & Restore',1,'2026-07-15 15:45:52'),(42,'ADVANCE_DEDUCTION','Advance & Deduction',1,'2026-07-30 13:19:16');
 -- Table: pr_mess_settings
@@ -2353,6 +2361,7 @@ CREATE TABLE IF NOT EXISTS pr_salary_preparation (
   \`net_salary\` decimal(12,2) NOT NULL DEFAULT '0.00',
   \`pr_ctc_monthly\` decimal(12,2) NOT NULL DEFAULT '0.00',
   \`prepared_salary_json\` longtext NOT NULL,
+  \`salary_snapshot_json\` longtext,
   \`prepared_mode\` enum('MANUAL','AUTO') NOT NULL,
   \`is_locked\` tinyint(1) NOT NULL DEFAULT '1',
   \`prepared_at\` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -2438,6 +2447,277 @@ CREATE TABLE IF NOT EXISTS pr_ot_payout_history (
   \`created_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (\`id\`),
   KEY \`idx_payout_company_emp\` (\`pr_company_id\`,\`pr_employee_id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Table: pr_approval_hierarchy_tiers
+CREATE TABLE IF NOT EXISTS pr_approval_hierarchy_tiers (
+  \`pr_tier_id\` int NOT NULL AUTO_INCREMENT,
+  \`pr_tier_level\` int NOT NULL,
+  \`pr_tier_name\` varchar(100) NOT NULL,
+  \`pr_description\` varchar(255) DEFAULT NULL,
+  \`pr_can_approve_all\` tinyint(1) NOT NULL DEFAULT '0',
+  \`pr_can_approve_subordinates\` tinyint(1) NOT NULL DEFAULT '0',
+  \`pr_created_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`pr_tier_id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Table: pr_approval_workflows
+CREATE TABLE IF NOT EXISTS pr_approval_workflows (
+  \`pr_workflow_id\` int NOT NULL AUTO_INCREMENT,
+  \`pr_request_type\` varchar(50) NOT NULL,
+  \`pr_requester_tier_level\` int NOT NULL,
+  \`pr_approver_scope\` varchar(50) NOT NULL DEFAULT 'BOTH',
+  \`pr_is_active\` tinyint(1) NOT NULL DEFAULT '1',
+  \`pr_updated_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`pr_workflow_id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Table: pr_ot_payout_settings
+CREATE TABLE IF NOT EXISTS pr_ot_payout_settings (
+  \`pr_company_id\` int NOT NULL,
+  \`pr_ot_payout_mode\` enum('auto_include','ask_before_salary','standalone_only') NOT NULL DEFAULT 'ask_before_salary',
+  \`updated_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`pr_company_id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Table: pr_ot_salary_decisions
+CREATE TABLE IF NOT EXISTS pr_ot_salary_decisions (
+  \`id\` int NOT NULL AUTO_INCREMENT,
+  \`pr_company_id\` int NOT NULL,
+  \`pr_employee_id\` int NOT NULL,
+  \`pr_salary_month\` varchar(7) NOT NULL,
+  \`pr_decision\` enum('full','partial','skip') NOT NULL,
+  \`pr_amount\` decimal(12,2) NOT NULL DEFAULT '0.00',
+  \`pr_remarks\` varchar(255) DEFAULT NULL,
+  \`updated_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`),
+  UNIQUE KEY \`uniq_comp_emp_month\` (\`pr_company_id\`,\`pr_employee_id\`,\`pr_salary_month\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Table: face_attendance
+CREATE TABLE IF NOT EXISTS face_attendance (
+  \`face_attendance_id\` bigint NOT NULL AUTO_INCREMENT,
+  \`pr_company_id\` int NOT NULL,
+  \`employee_id\` varchar(50) NOT NULL,
+  \`punch_date\` date NOT NULL,
+  \`punch_in\` varchar(20) DEFAULT NULL,
+  \`punch_out\` varchar(20) DEFAULT NULL,
+  \`punch_records\` text DEFAULT NULL,
+  \`created_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  \`updated_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`face_attendance_id\`),
+  UNIQUE KEY \`uniq_emp_date\` (\`pr_company_id\`,\`employee_id\`,\`punch_date\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Table: sync_timing
+CREATE TABLE IF NOT EXISTS sync_timing (
+  \`id\` int NOT NULL AUTO_INCREMENT,
+  \`sync_type\` varchar(50) NOT NULL,
+  \`sync_date\` date NOT NULL,
+  \`sync_time\` time NOT NULL,
+  \`created_by\` varchar(100) DEFAULT NULL,
+  \`created_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`),
+  KEY \`idx_sync_type\` (\`sync_type\`),
+  KEY \`idx_sync_date_time\` (\`sync_date\`,\`sync_time\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Table: attendance_temporary
+CREATE TABLE IF NOT EXISTS attendance_temporary (
+  \`id\` int NOT NULL AUTO_INCREMENT,
+  \`sync_id\` int NOT NULL,
+  \`employee_ID\` varchar(50) NOT NULL,
+  \`punch_date\` date NOT NULL,
+  \`punch_time\` time NOT NULL,
+  \`sync_date\` date NOT NULL,
+  \`sync_time\` time NOT NULL,
+  \`punch_type\` varchar(20) DEFAULT NULL,
+  \`device_id\` varchar(50) DEFAULT NULL,
+  \`created_by\` varchar(100) DEFAULT NULL,
+  \`created_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`),
+  KEY \`idx_sync_id\` (\`sync_id\`),
+  KEY \`idx_emp_date\` (\`employee_ID\`,\`punch_date\`),
+  KEY \`idx_sync_date\` (\`sync_date\`),
+  KEY \`idx_punch_dt\` (\`punch_date\`,\`punch_time\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+
+-- Activity log tables for additional business/config tables
+CREATE TABLE IF NOT EXISTS pr_salary_preparation_activity_logs (
+  \`log_id\` int NOT NULL AUTO_INCREMENT,
+  \`pr_company_id\` int DEFAULT NULL,
+  \`pr_employee_id\` int DEFAULT NULL,
+  \`module_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`table_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`record_id\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`action_type\` enum('INSERT','UPDATE','DELETE') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`old_data\` json DEFAULT NULL,
+  \`new_data\` json DEFAULT NULL,
+  \`changed_by\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`changed_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`log_id\`),
+  KEY \`pr_company_id\` (\`pr_company_id\`),
+  KEY \`table_name\` (\`table_name\`,\`record_id\`),
+  KEY \`changed_at\` (\`changed_at\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS pr_employee_itd_activity_logs (
+  \`log_id\` int NOT NULL AUTO_INCREMENT,
+  \`pr_company_id\` int DEFAULT NULL,
+  \`pr_employee_id\` int DEFAULT NULL,
+  \`module_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`table_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`record_id\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`action_type\` enum('INSERT','UPDATE','DELETE') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`old_data\` json DEFAULT NULL,
+  \`new_data\` json DEFAULT NULL,
+  \`changed_by\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`changed_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`log_id\`),
+  KEY \`pr_company_id\` (\`pr_company_id\`),
+  KEY \`table_name\` (\`table_name\`,\`record_id\`),
+  KEY \`changed_at\` (\`changed_at\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS pr_ot_ledger_activity_logs (
+  \`log_id\` int NOT NULL AUTO_INCREMENT,
+  \`pr_company_id\` int DEFAULT NULL,
+  \`pr_employee_id\` int DEFAULT NULL,
+  \`module_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`table_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`record_id\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`action_type\` enum('INSERT','UPDATE','DELETE') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`old_data\` json DEFAULT NULL,
+  \`new_data\` json DEFAULT NULL,
+  \`changed_by\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`changed_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`log_id\`),
+  KEY \`pr_company_id\` (\`pr_company_id\`),
+  KEY \`table_name\` (\`table_name\`,\`record_id\`),
+  KEY \`changed_at\` (\`changed_at\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS pr_ot_payout_history_activity_logs (
+  \`log_id\` int NOT NULL AUTO_INCREMENT,
+  \`pr_company_id\` int DEFAULT NULL,
+  \`pr_employee_id\` int DEFAULT NULL,
+  \`module_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`table_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`record_id\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`action_type\` enum('INSERT','UPDATE','DELETE') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`old_data\` json DEFAULT NULL,
+  \`new_data\` json DEFAULT NULL,
+  \`changed_by\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`changed_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`log_id\`),
+  KEY \`pr_company_id\` (\`pr_company_id\`),
+  KEY \`table_name\` (\`table_name\`,\`record_id\`),
+  KEY \`changed_at\` (\`changed_at\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS pr_ot_payout_settings_activity_logs (
+  \`log_id\` int NOT NULL AUTO_INCREMENT,
+  \`pr_company_id\` int DEFAULT NULL,
+  \`module_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`table_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`record_id\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`action_type\` enum('INSERT','UPDATE','DELETE') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`old_data\` json DEFAULT NULL,
+  \`new_data\` json DEFAULT NULL,
+  \`changed_by\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`changed_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`log_id\`),
+  KEY \`pr_company_id\` (\`pr_company_id\`),
+  KEY \`table_name\` (\`table_name\`,\`record_id\`),
+  KEY \`changed_at\` (\`changed_at\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS pr_ot_salary_decisions_activity_logs (
+  \`log_id\` int NOT NULL AUTO_INCREMENT,
+  \`pr_company_id\` int DEFAULT NULL,
+  \`pr_employee_id\` int DEFAULT NULL,
+  \`module_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`table_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`record_id\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`action_type\` enum('INSERT','UPDATE','DELETE') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`old_data\` json DEFAULT NULL,
+  \`new_data\` json DEFAULT NULL,
+  \`changed_by\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`changed_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`log_id\`),
+  KEY \`pr_company_id\` (\`pr_company_id\`),
+  KEY \`table_name\` (\`table_name\`,\`record_id\`),
+  KEY \`changed_at\` (\`changed_at\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS pr_approval_workflows_activity_logs (
+  \`log_id\` int NOT NULL AUTO_INCREMENT,
+  \`pr_company_id\` int DEFAULT NULL,
+  \`module_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`table_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`record_id\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`action_type\` enum('INSERT','UPDATE','DELETE') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`old_data\` json DEFAULT NULL,
+  \`new_data\` json DEFAULT NULL,
+  \`changed_by\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`changed_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`log_id\`),
+  KEY \`pr_company_id\` (\`pr_company_id\`),
+  KEY \`table_name\` (\`table_name\`,\`record_id\`),
+  KEY \`changed_at\` (\`changed_at\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS pr_approval_hierarchy_tiers_activity_logs (
+  \`log_id\` int NOT NULL AUTO_INCREMENT,
+  \`pr_company_id\` int DEFAULT NULL,
+  \`module_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`table_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`record_id\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`action_type\` enum('INSERT','UPDATE','DELETE') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`old_data\` json DEFAULT NULL,
+  \`new_data\` json DEFAULT NULL,
+  \`changed_by\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`changed_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`log_id\`),
+  KEY \`pr_company_id\` (\`pr_company_id\`),
+  KEY \`table_name\` (\`table_name\`,\`record_id\`),
+  KEY \`changed_at\` (\`changed_at\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS pr_export_templates_activity_logs (
+  \`log_id\` int NOT NULL AUTO_INCREMENT,
+  \`pr_company_id\` int DEFAULT NULL,
+  \`module_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`table_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`record_id\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`action_type\` enum('INSERT','UPDATE','DELETE') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`old_data\` json DEFAULT NULL,
+  \`new_data\` json DEFAULT NULL,
+  \`changed_by\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`changed_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`log_id\`),
+  KEY \`pr_company_id\` (\`pr_company_id\`),
+  KEY \`table_name\` (\`table_name\`,\`record_id\`),
+  KEY \`changed_at\` (\`changed_at\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS face_templates_activity_logs (
+  \`log_id\` int NOT NULL AUTO_INCREMENT,
+  \`pr_company_id\` int DEFAULT NULL,
+  \`pr_employee_id\` int DEFAULT NULL,
+  \`module_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`table_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`record_id\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`action_type\` enum('INSERT','UPDATE','DELETE') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`old_data\` json DEFAULT NULL,
+  \`new_data\` json DEFAULT NULL,
+  \`changed_by\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`changed_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`log_id\`),
+  KEY \`pr_company_id\` (\`pr_company_id\`),
+  KEY \`table_name\` (\`table_name\`,\`record_id\`),
+  KEY \`changed_at\` (\`changed_at\`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 SET FOREIGN_KEY_CHECKS = 1;

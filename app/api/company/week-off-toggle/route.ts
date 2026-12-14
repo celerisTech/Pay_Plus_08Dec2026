@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import pool, { RowDataPacket, ResultSetHeader, runWithDatabase, ensureCompanyAutoSundayCol } from '@/lib/db';
 import { normalizeHolidayDateStr, parseAutoSundayHistory, transitionAutoSundayHistory } from '@/lib/holiday-utils';
-import { verifyAuth } from '../../utils/auth';
+import { verifyAuth, checkPermission } from '../../utils/auth';
 import { logActivity } from '@/lib/activity-logger';
 
 export const dynamic = 'force-dynamic';
@@ -34,6 +34,10 @@ export async function GET(request: Request) {
     const { authenticated, user } = verifyAuth(request);
     if (!authenticated) {
         return NextResponse.json({ success: false, message: 'Unauthorized access' }, { status: 401 });
+    }
+    const canView = (await checkPermission(user, 'LEAVE_ALLOCATION', 'view')) || (await checkPermission(user, 'HOLIDAY', 'view'));
+    if (!canView) {
+        return NextResponse.json({ success: false, message: 'Permission Denied' }, { status: 403 });
     }
 
     try {
@@ -91,6 +95,10 @@ export async function POST(request: Request) {
     const { authenticated, user } = verifyAuth(request);
     if (!authenticated) {
         return NextResponse.json({ success: false, message: 'Unauthorized access' }, { status: 401 });
+    }
+    const canEdit = (await checkPermission(user, 'LEAVE_ALLOCATION', 'edit')) || (await checkPermission(user, 'HOLIDAY', 'edit'));
+    if (!canEdit) {
+        return NextResponse.json({ success: false, message: 'Permission Denied' }, { status: 403 });
     }
 
     try {

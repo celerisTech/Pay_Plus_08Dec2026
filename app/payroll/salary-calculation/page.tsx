@@ -61,6 +61,7 @@ function SalaryCalculationContent() {
         });
         const currentParams = new URLSearchParams(searchParams ? searchParams.toString() : '');
         currentParams.set('type', tab);
+        currentParams.delete('from');
         router.replace(`/payroll/salary-calculation?${currentParams.toString()}`);
     };
 

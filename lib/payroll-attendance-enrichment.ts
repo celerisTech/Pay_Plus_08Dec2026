@@ -10,6 +10,12 @@ import {
     normalizeDirectionalPunches,
     RawDirectionalPunch
 } from './punch-normalization';
+import {
+    getShiftNightCutoffMinutes,
+    ShiftScheduleRowLike,
+    shiftYMD,
+    toEffectiveShiftTiming
+} from './shift-attendance';
 
 const PUNCH_STATUS_SET = new Set([
     '',
@@ -101,7 +107,7 @@ export async function enrichPayrollAttendanceRecords(options: PayrollAttendanceE
 
     const numericAttIds = Array.from(numericAttIdsSet);
     const sessionsByAttId = new Map<number, Array<{ pr_check_in: string | null; pr_check_out: string | null }>>();
-    const logsByKey = new Map<string, { id: number; seq: number; label: string; time: string; tag: string }[]>();
+    const logsByKey = new Map<string, { id: number; seq: number; label: string; time: string; tag: string; mins: number }[]>();
 
     const [sessionsRes, bioRes] = await Promise.all([
         numericAttIds.length > 0
@@ -145,7 +151,7 @@ export async function enrichPayrollAttendanceRecords(options: PayrollAttendanceE
                  FROM biometric_logs
                  WHERE pr_company_id IN (?)
                    AND log_time >= ?
-                   AND log_time < DATE_ADD(?, INTERVAL 1 DAY)
+                   AND log_time < DATE_ADD(?, INTERVAL 2 DAY)
                  ORDER BY log_time ASC, biometric_log_id ASC`,
                 [Array.from(companyIds), minDate, maxDate]
             ).catch((err) => {
@@ -167,12 +173,14 @@ export async function enrichPayrollAttendanceRecords(options: PayrollAttendanceE
     (bioRes[0] || []).forEach((l: RowDataPacket, seq: number) => {
         const key = `${l.pr_company_id}|${l.employee_id}|${l.logDate}`;
         const list = logsByKey.get(key);
+        const punchTime = String(l.punchTime || '');
         const entry = {
             id: Number(l.biometric_log_id),
             seq,
             label: String(l.label || ''),
-            time: String(l.punchTime || ''),
+            time: punchTime,
             tag: String(l.punchTag || ''),
+            mins: parseMinutes(punchTime),
         };
         if (list) list.push(entry);
         else logsByKey.set(key, [entry]);
@@ -191,14 +199,6 @@ export async function enrichPayrollAttendanceRecords(options: PayrollAttendanceE
                 if (k != null && k !== '') empKeysSet.add(String(k));
             }
         }
-
-        const seenLogIds = new Set<number>();
-        const bioLogs = cId > 0
-            ? Array.from(empKeysSet)
-                .flatMap((empKey) => logsByKey.get(`${cId}|${empKey}|${dateStr}`) || [])
-                .filter((l) => (seenLogIds.has(l.id) ? false : (seenLogIds.add(l.id), true)))
-                .sort((a, b) => a.seq - b.seq)
-            : [];
 
         const attIdNum = Number(r.pr_attendance_id);
         const savedSessions = Number.isInteger(attIdNum) ? (sessionsByAttId.get(attIdNum) || []) : [];
@@ -222,7 +222,39 @@ export async function enrichPayrollAttendanceRecords(options: PayrollAttendanceE
         const activeShift = ctx?.shiftAssignments
             ? findShiftForDate(ctx.shiftAssignments, dateStr)
             : null;
-        const isNightShift = Boolean(activeShift?.pr_is_night_shift);
+        const effectiveShift = toEffectiveShiftTiming(activeShift as ShiftScheduleRowLike | null, dateStr);
+        const detailLowerRow = detailStr.toLowerCase();
+        const cinOutNightFallback =
+            hasPunchVal(r.pr_check_in) &&
+            hasPunchVal(r.pr_check_out) &&
+            parseMinutes(String(r.pr_check_out)) < parseMinutes(String(r.pr_check_in));
+        const isNightShift =
+            Boolean(effectiveShift && getShiftNightCutoffMinutes(effectiveShift) !== null) ||
+            detailLowerRow.includes('night') ||
+            detailLowerRow.includes('+1 day') ||
+            cinOutNightFallback;
+        const nightCutoffMins = isNightShift
+            ? (getShiftNightCutoffMinutes(effectiveShift) ?? 720)
+            : null;
+
+        const seenLogIds = new Set<number>();
+        const nextDateStr = isNightShift ? shiftYMD(dateStr, 1) : '';
+        const bioLogs = cId > 0
+            ? Array.from(empKeysSet)
+                .flatMap((empKey) => {
+                    const dayLogs = (logsByKey.get(`${cId}|${empKey}|${dateStr}`) || [])
+                        .filter((l) => nightCutoffMins === null || l.mins >= nightCutoffMins)
+                        .map((l) => ({ ...l, dayOffset: 0 }));
+                    if (!isNightShift || !nextDateStr) return dayLogs;
+                    const morningLogs = (logsByKey.get(`${cId}|${empKey}|${nextDateStr}`) || [])
+                        .filter((l) => l.mins < (nightCutoffMins ?? 720))
+                        .map((l) => ({ ...l, dayOffset: 1 }));
+                    return dayLogs.concat(morningLogs);
+                })
+                .filter((l) => (seenLogIds.has(l.id) ? false : (seenLogIds.add(l.id), true)))
+                .sort((a, b) => (a.dayOffset - b.dayOffset) || (a.seq - b.seq))
+            : [];
+
         const fullTarget = resolveEffectiveFullDayHours({
             empMaster: ctx?.empMaster,
             attendanceRow: r,
@@ -245,10 +277,22 @@ export async function enrichPayrollAttendanceRecords(options: PayrollAttendanceE
                 punchRecords = sessionJson;
                 r.pr_punch_records = sessionJson;
                 const parsedSessionPunches = JSON.parse(sessionJson) as Array<{ time: string; tag: 'IN' | 'OUT' }>;
-                const normSession = normalizeDirectionalPunches(
-                    parsedSessionPunches.map((p) => ({ time: p.time, tag: p.tag })),
-                    { isNight: isNightShift }
-                );
+                let sessionDayOffset = 0;
+                let prevSessionMins: number | null = null;
+                const sessionDirectionalInputs: RawDirectionalPunch[] = parsedSessionPunches.map((p) => {
+                    const [hh = 0, mm = 0] = String(p.time || '').split(':').map(Number);
+                    const curMins = Number.isFinite(hh) && Number.isFinite(mm) ? hh * 60 + mm : null;
+                    if (curMins !== null) {
+                        if (prevSessionMins !== null && curMins < prevSessionMins - 1) {
+                            sessionDayOffset += 1;
+                        }
+                        prevSessionMins = curMins;
+                    }
+                    return { time: p.time, tag: p.tag, dayOffset: sessionDayOffset };
+                });
+                const normSession = normalizeDirectionalPunches(sessionDirectionalInputs, {
+                    isNight: isNightShift || sessionDayOffset > 0,
+                });
                 if (normSession.firstIn) r.pr_check_in = normSession.firstIn;
                 if (normSession.lastOut) r.pr_check_out = normSession.lastOut;
                 if (normSession.firstIn && normSession.lastOut) {
@@ -281,17 +325,27 @@ export async function enrichPayrollAttendanceRecords(options: PayrollAttendanceE
             if (punchRecords) r.pr_punch_records = punchRecords;
         } else {
             // Merge existing punchRecords with biometric_logs and checkIn/checkOut
-            const existingItems: { time: string; tag: string; label: string }[] = [];
+            const existingItems: { time: string; tag: string; label: string; dayOffset: number }[] = [];
             const trimmed = punchRecords.trim();
             const cinClean = hasPunchVal(r.pr_check_in) ? String(r.pr_check_in).trim() : null;
             const coutClean = hasPunchVal(r.pr_check_out) ? String(r.pr_check_out).trim() : null;
+            const resolvePayrollItemOffset = (t: string, prevOffset: number, prevM: number | null, explicitOff?: number, explicitDate?: string) => {
+                if (typeof explicitOff === 'number' && explicitOff > 0) return explicitOff;
+                if (explicitDate && String(explicitDate).split('T')[0] > dateStr) return 1;
+                const m = parseMinutes(t);
+                if (isNightShift && nightCutoffMins !== null) return m < nightCutoffMins ? 1 : 0;
+                if (prevM !== null && m < prevM - 1) return prevOffset + 1;
+                return prevOffset;
+            };
 
             if (trimmed.startsWith('[')) {
                 try {
                     const parsed = JSON.parse(trimmed);
                     if (Array.isArray(parsed)) {
+                        let curOff = 0;
+                        let prevM: number | null = null;
                         parsed.forEach((item: unknown) => {
-                            const p = (item && typeof item === 'object') ? (item as { time?: unknown; punch_time?: unknown; tag?: unknown; direction?: unknown }) : null;
+                            const p = (item && typeof item === 'object') ? (item as { time?: unknown; punch_time?: unknown; tag?: unknown; direction?: unknown; dayOffset?: unknown; date?: unknown; punch_date?: unknown }) : null;
                             const t = String(p?.time || p?.punch_time || '');
                             if (!t) return;
                             const dir = String(p?.tag || p?.direction || '').toUpperCase();
@@ -300,12 +354,22 @@ export async function enrichPayrollAttendanceRecords(options: PayrollAttendanceE
                                 if (coutClean && (t.startsWith(coutClean.slice(0, 5)) || coutClean.startsWith(t.slice(0, 5)))) tag = 'OUT';
                                 else tag = 'IN';
                             }
-                            existingItems.push({ time: t, tag, label: `${t} (${tag})` });
+                            curOff = resolvePayrollItemOffset(
+                                t,
+                                curOff,
+                                prevM,
+                                typeof p?.dayOffset === 'number' ? p.dayOffset : undefined,
+                                p?.date || p?.punch_date ? String(p?.date || p?.punch_date) : undefined
+                            );
+                            prevM = parseMinutes(t);
+                            existingItems.push({ time: t, tag, label: `${t} (${tag})`, dayOffset: curOff });
                         });
                     }
                 } catch {}
             } else {
                 const parts = trimmed.split(',').map((s) => s.trim()).filter(Boolean);
+                let curOff = 0;
+                let prevM: number | null = null;
                 parts.forEach((p) => {
                     const u = p.toUpperCase();
                     const clean = p.replace(/\([IiOo]\)/g, '').replace(/\(IN\)/gi, '').replace(/\(OUT\)/gi, '').trim();
@@ -314,77 +378,101 @@ export async function enrichPayrollAttendanceRecords(options: PayrollAttendanceE
                     else if (u.includes('(I)') || u.includes('(IN)')) tag = 'IN';
                     else if (coutClean && (clean.startsWith(coutClean.slice(0, 5)) || coutClean.startsWith(clean.slice(0, 5)))) tag = 'OUT';
                     else tag = 'IN';
-                    if (clean) existingItems.push({ time: clean, tag, label: `${clean} (${tag})` });
+                    if (clean) {
+                        curOff = resolvePayrollItemOffset(clean, curOff, prevM);
+                        prevM = parseMinutes(clean);
+                        existingItems.push({ time: clean, tag, label: `${clean} (${tag})`, dayOffset: curOff });
+                    }
                 });
             }
 
             for (const b of bioLogs) {
                 const timeShort = b.time.slice(0, 5);
-                if (!existingItems.some((e) => e.time.startsWith(timeShort) || timeShort.startsWith(e.time.slice(0, 5)))) {
-                    const isOut = b.tag === 'OUT' || (coutClean && (b.time.startsWith(coutClean.slice(0, 5)) || coutClean.startsWith(timeShort)));
+                if (!existingItems.some((e) => e.dayOffset === b.dayOffset && (e.time.startsWith(timeShort) || timeShort.startsWith(e.time.slice(0, 5))))) {
+                    const isOut = b.tag === 'OUT' || (!b.tag && coutClean && (b.time.startsWith(coutClean.slice(0, 5)) || coutClean.startsWith(timeShort)));
                     const bTag = isOut ? 'OUT' : (b.tag || 'IN');
                     const bLabel = b.label && (b.label.includes('(IN)') || b.label.includes('(OUT)')) ? b.label : `${b.time} (${bTag})`;
-                    existingItems.push({ time: b.time, tag: bTag, label: bLabel });
+                    existingItems.push({ time: b.time, tag: bTag, label: bLabel, dayOffset: b.dayOffset });
                 }
             }
 
             if (cinClean) {
                 const cinShort = cinClean.slice(0, 5);
-                if (!existingItems.some((e) => e.time.startsWith(cinShort) || cinShort.startsWith(e.time.slice(0, 5)))) {
-                    existingItems.push({ time: cinClean, tag: 'IN', label: `${cinClean} (IN)` });
+                const cinOff = isNightShift && nightCutoffMins !== null && parseMinutes(cinClean) < nightCutoffMins ? 1 : 0;
+                if (!existingItems.some((e) => e.dayOffset === cinOff && (e.time.startsWith(cinShort) || cinShort.startsWith(e.time.slice(0, 5))))) {
+                    existingItems.push({ time: cinClean, tag: 'IN', label: `${cinClean} (IN)`, dayOffset: cinOff });
                 }
             }
 
             if (coutClean && coutClean !== cinClean) {
                 const coutShort = coutClean.slice(0, 5);
-                if (!existingItems.some((e) => e.time.startsWith(coutShort) || coutShort.startsWith(e.time.slice(0, 5)))) {
-                    existingItems.push({ time: coutClean, tag: 'OUT', label: `${coutClean} (OUT)` });
+                const coutOff = isNightShift && ((nightCutoffMins !== null && parseMinutes(coutClean) < nightCutoffMins) || (cinClean != null && parseMinutes(coutClean) < parseMinutes(cinClean))) ? 1 : 0;
+                if (!existingItems.some((e) => e.dayOffset === coutOff && (e.time.startsWith(coutShort) || coutShort.startsWith(e.time.slice(0, 5))))) {
+                    existingItems.push({ time: coutClean, tag: 'OUT', label: `${coutClean} (OUT)`, dayOffset: coutOff });
                 }
             }
 
             if (existingItems.length > 0) {
-                existingItems.sort((a, b) => parseMinutes(a.time) - parseMinutes(b.time));
+                existingItems.sort((a, b) => (a.dayOffset * 1440 + parseMinutes(a.time)) - (b.dayOffset * 1440 + parseMinutes(b.time)));
                 punchRecords = existingItems.map((e) => e.label).join(', ');
                 r.pr_punch_records = punchRecords;
             }
         }
 
         if (punchRecords && punchRecords !== '-' && (isPunchStatus || savedSessions.length > 0)) {
-            let parts: string[] = [];
+            let partsWithOff: Array<{ label: string; explicitOffset?: number }> = [];
             const prTrimmed = punchRecords.trim();
             if (prTrimmed.startsWith('[')) {
                 try {
                     const parsedArr = JSON.parse(prTrimmed);
                     if (Array.isArray(parsedArr)) {
-                        parts = parsedArr
-                            .map((p: { time?: string; punch_time?: string; tag?: string; direction?: string }) => {
+                        partsWithOff = parsedArr
+                            .map((p: { time?: string; punch_time?: string; tag?: string; direction?: string; dayOffset?: number; date?: string; punch_date?: string }): { label: string; explicitOffset?: number } | null => {
                                 const t = p?.time || p?.punch_time || '';
                                 const d = (p?.tag || p?.direction || '').toString().toUpperCase();
                                 const tag = (d === 'OUT' || d === 'O') ? 'OUT' : (d === 'IN' || d === 'I') ? 'IN' : '';
-                                return t ? (tag ? `${t} (${tag})` : String(t)) : '';
+                                if (!t) return null;
+                                const expOff = typeof p?.dayOffset === 'number' && p.dayOffset > 0
+                                    ? p.dayOffset
+                                    : ((p?.date || p?.punch_date) && String(p?.date || p?.punch_date).split('T')[0] > dateStr ? 1 : undefined);
+                                return { label: tag ? `${t} (${tag})` : String(t), explicitOffset: expOff };
                             })
-                            .filter(Boolean);
+                            .filter((x): x is { label: string; explicitOffset?: number } => x !== null);
                     }
                 } catch {}
             }
-            if (parts.length === 0) {
-                parts = prTrimmed.split(',').map((s) => s.trim()).filter(Boolean);
+            if (partsWithOff.length === 0) {
+                partsWithOff = prTrimmed.split(',').map((s) => s.trim()).filter(Boolean).map((label) => ({ label }));
             }
+            const parts = partsWithOff.map((x) => x.label);
             if (parts.length > 0) {
-                const parsedDirectional = parts
-                    .map((partStr): RawDirectionalPunch | null => {
+                let curPartOffset = 0;
+                let prevPartMins: number | null = null;
+                const parsedDirectional = partsWithOff
+                    .map(({ label: partStr, explicitOffset }): RawDirectionalPunch | null => {
                         const u = partStr.toUpperCase();
                         const isOut = u.includes('(OUT)') || u.includes('(O)');
                         const isIn = u.includes('(IN)') || u.includes('(I)');
                         const t = partStr.replace(/\([IiOo]\)/g, '').replace(/\(IN\)/gi, '').replace(/\(OUT\)/gi, '').trim();
                         if (!t) return null;
-                        return { time: t, tag: isOut ? 'OUT' : isIn ? 'IN' : '' };
+                        const m = parseMinutes(t);
+                        if (typeof explicitOffset === 'number') {
+                            curPartOffset = explicitOffset;
+                        } else if (isNightShift && nightCutoffMins !== null) {
+                            curPartOffset = m < nightCutoffMins ? 1 : 0;
+                        } else if (prevPartMins !== null && m < prevPartMins - 1) {
+                            curPartOffset += 1;
+                        }
+                        prevPartMins = m;
+                        return { time: t, tag: isOut ? 'OUT' : isIn ? 'IN' : '', dayOffset: curPartOffset };
                     })
                     .filter((p): p is RawDirectionalPunch => p !== null);
 
                 const allPartsExplicit = parsedDirectional.length > 0 && parsedDirectional.every((p) => p.tag === 'IN' || p.tag === 'OUT');
                 const normBiometric = allPartsExplicit
-                    ? normalizeDirectionalPunches(parsedDirectional, { isNight: isNightShift })
+                    ? normalizeDirectionalPunches(parsedDirectional, {
+                        isNight: isNightShift || parsedDirectional.some((p) => (p.dayOffset || 0) > 0),
+                    })
                     : null;
 
                 if (normBiometric) {
@@ -421,7 +509,8 @@ export async function enrichPayrollAttendanceRecords(options: PayrollAttendanceE
                                 if (cleanOutTime && (cleanOutTime !== firstPunch || firstIsOut)) r.pr_check_out = cleanOutTime;
                             }
                         } else if (!hasPunchVal(r.pr_check_out) && lastPunch && lastPunch !== firstPunch) {
-                            r.pr_check_out = lastPunch;
+                            const lastIsExplicitIn = /\((IN|I)\)/i.test(parts[parts.length - 1] || '');
+                            if (!lastIsExplicitIn) r.pr_check_out = lastPunch;
                         }
                     }
                 }

@@ -136,7 +136,7 @@ export default function ApprovalHierarchyPage() {
                 if (!q) return true;
                 return (
                     (emp.pr_employee_name || '').toLowerCase().includes(q) ||
-                    (emp.pr_employee_code || '').toLowerCase().includes(q) ||
+                    String(emp.pr_employee_id || '').toLowerCase().includes(q) ||
                     (emp.pr_department_name || '').toLowerCase().includes(q) ||
                     (emp.pr_designation_name || '').toLowerCase().includes(q)
                 );
@@ -280,7 +280,7 @@ export default function ApprovalHierarchyPage() {
         if (!bulkDept) return [];
         const q = bulkSearch.trim().toLowerCase();
         return employees.filter((emp) => {
-            if (emp.pr_department_name !== bulkDept) return false;
+            if (bulkDept !== '__ALL__' && emp.pr_department_name !== bulkDept) return false;
             if (!q) return true;
             return (
                 (emp.pr_employee_name || '').toLowerCase().includes(q) ||
@@ -297,7 +297,7 @@ export default function ApprovalHierarchyPage() {
             return;
         }
         const ids = employees
-            .filter((emp) => emp.pr_department_name === dept && emp.pr_employee_id > 0)
+            .filter((emp) => (dept === '__ALL__' || emp.pr_department_name === dept) && emp.pr_employee_id > 0)
             .map((emp) => emp.pr_employee_id);
         setSelectedBulkIds(ids);
     };
@@ -566,9 +566,6 @@ export default function ApprovalHierarchyPage() {
                                                 <div className="text-sm font-bold text-gray-900 pr-12">
                                                     Level {tier.pr_tier_level}: {tier.pr_tier_name}
                                                 </div>
-                                                {tier.pr_description && (
-                                                    <div className="text-xs text-amber-800 mt-0.5">{tier.pr_description}</div>
-                                                )}
                                             </div>
                                         ))}
                                     </div>
@@ -598,6 +595,7 @@ export default function ApprovalHierarchyPage() {
                             className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg bg-white"
                         >
                             <option value="">-- Select Department --</option>
+                            <option value="__ALL__">All Departments</option>
                             {departments.map((d) => (
                                 <option key={d} value={d}>
                                     {d}

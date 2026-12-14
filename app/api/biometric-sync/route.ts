@@ -19,6 +19,12 @@ import {
   throwIfSyncAborted,
 } from '@/lib/biometric-device/sync-lock';
 import {
+  startSyncTiming,
+  clearPreviousTempAttendance,
+  stageTemporaryAttendance,
+  completeSyncTiming,
+} from '@/lib/biometric-device/staging-sync';
+import {
   AutoSundayCompanyLike,
   findApplicableHolidayForEmployee,
   holidayStatusAndDetail,
@@ -26,6 +32,15 @@ import {
   HolidayMasterLike,
 } from '@/lib/holiday-utils';
 import { logActivityBatch, ActivityLogBatchItem } from '@/lib/activity-logger';
+import {
+  evaluatePermissionWaiver,
+  getPermissionDurationHours,
+  getShiftDurationHours,
+  getShiftNightCutoffMinutes,
+  resolveBiometricPunchLogicalShift,
+  shiftYMD,
+  timeToMinutes as shiftTimeToMinutes,
+} from '@/lib/shift-attendance';
 
 export const dynamic = 'force-dynamic';
 
@@ -172,6 +187,11 @@ export async function POST(req: Request) {
   let conn: Awaited<ReturnType<typeof pool.getConnection>> | null = null;
   let acquiredSyncCompanyId: number | null = null;
   let syncController: AbortController | null = null;
+  let activeSyncTimingId: number | null = null;
+  let activeSyncDate = '';
+  let activeSyncTime = '';
+  let syncFinalStatus: 'COMPLETED' | 'FAILED' = 'COMPLETED';
+  const syncCreatedBy = (user as any)?.username || String(user?.userId || '');
 
   try {
     const body = await req.json();
@@ -212,6 +232,16 @@ export async function POST(req: Request) {
     }
     syncController = lockController;
     acquiredSyncCompanyId = pr_company_id;
+
+    try {
+      const timing = await startSyncTiming(source || 'biometric', syncCreatedBy);
+      activeSyncTimingId = timing.syncId;
+      activeSyncDate = timing.syncDate;
+      activeSyncTime = timing.syncTime;
+      await clearPreviousTempAttendance(activeSyncTimingId);
+    } catch (stagingInitErr) {
+      console.error('[Biometric Sync] Staging init warning:', stagingInitErr);
+    }
 
     // Ensure fullDayHours strictly reflects the company's setting
     let fullDayHours = 0;
@@ -299,6 +329,9 @@ export async function POST(req: Request) {
         clearDeviceLogs,
         username: (user as any)?.username || 'SYSTEM',
         signal: syncController.signal,
+        syncTimingId: activeSyncTimingId,
+        syncDate: activeSyncDate,
+        syncTime: activeSyncTime,
       });
       return NextResponse.json(syncResult);
     }
@@ -323,12 +356,15 @@ export async function POST(req: Request) {
       const today = new Date();
       const defaultFrom = toYMD(new Date(today.getFullYear(), today.getMonth(), 1));
       const defaultTo = toYMD(today);
+      const effectiveMdbTo = normalizedTo
+        ? (shiftYMD(normalizedTo, 1) <= todayYMD ? shiftYMD(normalizedTo, 1) : normalizedTo)
+        : defaultTo;
 
       const result = await raceWithSyncAbort(
         readEsslMdbLogs(
           trimmedMdbPath,
           normalizedFrom || defaultFrom,
-          normalizedTo || defaultTo,
+          effectiveMdbTo,
           esslDeviceIds,
           dbPassword
         ),
@@ -371,6 +407,9 @@ export async function POST(req: Request) {
         throwIfSyncAborted(syncController.signal);
         try {
           const commKey = Number(dev.commKey) || 0;
+          const effectiveZkTo = normalizedTo
+            ? (shiftYMD(normalizedTo, 1) <= todayYMD ? shiftYMD(normalizedTo, 1) : normalizedTo)
+            : undefined;
           const result = await raceWithSyncAbort(
             fetchViaZkemkeeper(
               dev.ip,
@@ -381,7 +420,7 @@ export async function POST(req: Request) {
               false,
               {
                 fromDate: normalizedFrom,
-                toDate: normalizedTo,
+                toDate: effectiveZkTo,
               }
             ),
             syncController.signal
@@ -426,14 +465,15 @@ export async function POST(req: Request) {
       });
     }
 
-    // 3. Filter by date range if provided
+    // 3. Filter by date range if provided (including +1 day morning spillover for night shifts)
+    const nextDayAfterTo = normalizedTo ? shiftYMD(normalizedTo, 1) : undefined;
     let filteredLogs = rawLogs;
     if (normalizedFrom || normalizedTo) {
       filteredLogs = rawLogs.filter((log: any) => {
         const dateStr = toYMD(log.recordTime);
         if (!dateStr) return false;
         if (normalizedFrom && dateStr < normalizedFrom) return false;
-        if (normalizedTo && dateStr > normalizedTo) return false;
+        if (nextDayAfterTo && dateStr > nextDayAfterTo) return false;
         return true;
       });
     }
@@ -466,6 +506,28 @@ export async function POST(req: Request) {
         [pr_company_id]
       )
       .catch(() => [[]]);
+    const [companyShiftRows]: any = await conn
+      .query<any[]>(
+        `SELECT sa.pr_employee_id,
+                DATE_FORMAT(sa.pr_from_date, '%Y-%m-%d') AS pr_from_date,
+                DATE_FORMAT(sa.pr_to_date, '%Y-%m-%d') AS pr_to_date,
+                s.pr_start_time, s.pr_end_time, s.pr_is_night_shift,
+                s.pr_is_saturday_short_day, s.pr_short_days,
+                s.pr_saturday_start_time, s.pr_saturday_end_time
+         FROM pr_shift_assignment sa
+         INNER JOIN pr_shift_master s ON sa.pr_shift_id = s.pr_shift_id
+         INNER JOIN pr_employee_master e ON (sa.pr_employee_id = e.id OR sa.pr_employee_id = e.pr_employee_id)
+         WHERE e.pr_company_id = ? AND sa.pr_is_active = 1 AND s.pr_is_active = 1
+         ORDER BY sa.pr_from_date DESC`,
+        [pr_company_id]
+      )
+      .catch(() => [[]]);
+    const bioShiftsByEmpKey = new Map<string, any[]>();
+    (companyShiftRows || []).forEach((sa: any) => {
+      const k = String(sa.pr_employee_id);
+      if (!bioShiftsByEmpKey.has(k)) bioShiftsByEmpKey.set(k, []);
+      bioShiftsByEmpKey.get(k)!.push(sa);
+    });
 
     const employees = existingEmps;
     const empDojMapping = new Map<number, string | null>();
@@ -512,8 +574,22 @@ export async function POST(req: Request) {
     const biometricDatePairs = new Set<string>();
     const empMapping = new Map<string, number>();
     const reverseEmpMapping = new Map<number, string>();
+    const spilloverPrevPairs = new Set<string>();
     const unmappedRecords: UnmappedPunchRecord[] = [];
     let skippedCount = 0;
+
+    const getEmpShiftScheduleForDate = (matchedEmp: any, attEmpIdNum: number, dStr: string) => {
+      const keys = new Set<string>([String(attEmpIdNum)]);
+      if (matchedEmp?.id != null) keys.add(String(matchedEmp.id));
+      if (matchedEmp?.pr_employee_id != null) keys.add(String(matchedEmp.pr_employee_id));
+      for (const k of keys) {
+        const found = (bioShiftsByEmpKey.get(k) || []).find(
+          (sa) => (!sa.pr_from_date || sa.pr_from_date <= dStr) && (!sa.pr_to_date || dStr <= sa.pr_to_date)
+        );
+        if (found) return found;
+      }
+      return null;
+    };
 
     for (const log of filteredLogs) {
       const recordTime = new Date(log.recordTime);
@@ -538,10 +614,11 @@ export async function POST(req: Request) {
       const logTimeStr = `${dateStr} ${timeStr}`;
 
       const { emp: matchedEmp, attEmpId, reason } = resolveEmployeeByDeviceId(deviceUserId);
-
-      uploadedDates.add(dateStr);
+      const isAfterRequestedTo = Boolean(normalizedTo && dateStr > normalizedTo);
 
       if (!matchedEmp || attEmpId === null) {
+        if (isAfterRequestedTo) continue;
+        uploadedDates.add(dateStr);
         skippedCount++;
         unmappedRecords.push({
           deviceUserId,
@@ -551,6 +628,23 @@ export async function POST(req: Request) {
           reason: reason || 'NO_MAPPING',
         });
         continue;
+      }
+
+      const logicalShift = resolveBiometricPunchLogicalShift({
+        punchDate: dateStr,
+        punchTime: timeStr,
+        getShiftForDate: (d) => getEmpShiftScheduleForDate(matchedEmp, attEmpId, d),
+      });
+
+      if (isAfterRequestedTo && (!logicalShift.isSpilloverFromPrevNight || logicalShift.attendanceDate > normalizedTo!)) {
+        continue;
+      }
+
+      if (!isAfterRequestedTo) {
+        uploadedDates.add(dateStr);
+      }
+      if (logicalShift.isSpilloverFromPrevNight && (!normalizedFrom || logicalShift.attendanceDate < normalizedFrom)) {
+        spilloverPrevPairs.add(`${attEmpId},${logicalShift.attendanceDate}`);
       }
 
       const resolvedBioEmpNum =
@@ -571,7 +665,9 @@ export async function POST(req: Request) {
       const resolvedBioEmpId = String(resolvedBioEmpNum);
 
       validEmpIds.add(deviceUserId);
-      biometricDatePairs.add(`${resolvedBioEmpNum}|${dateStr}`);
+      if (!isAfterRequestedTo) {
+        biometricDatePairs.add(`${resolvedBioEmpNum}|${dateStr}`);
+      }
       empMapping.set(deviceUserId, attEmpId);
       if (!reverseEmpMapping.has(attEmpId)) {
         reverseEmpMapping.set(attEmpId, resolvedBioEmpId);
@@ -597,6 +693,52 @@ export async function POST(req: Request) {
         0,
         directionTag === 'OUT' ? 1 : directionTag === 'IN' ? 0 : 2,
       ]);
+    }
+
+    const stagedTempRows: Array<{
+      employeeId: string;
+      punchDate: string;
+      punchTime: string;
+      punchType: string | null;
+      deviceId: string | null;
+    }> = [];
+
+    if (activeSyncTimingId && filteredLogs.length > 0) {
+      try {
+        for (const l of filteredLogs as any[]) {
+          const rawTs = l.timestamp ?? l.recordTime ?? l.punchTime ?? '';
+          let pDate = activeSyncDate;
+          let pTime = '00:00:00';
+          if (rawTs instanceof Date && !isNaN(rawTs.getTime())) {
+            const pad = (n: number) => String(n).padStart(2, '0');
+            pDate = `${rawTs.getFullYear()}-${pad(rawTs.getMonth() + 1)}-${pad(rawTs.getDate())}`;
+            pTime = `${pad(rawTs.getHours())}:${pad(rawTs.getMinutes())}:${pad(rawTs.getSeconds())}`;
+          } else {
+            const ts = String(rawTs).trim();
+            const m = ts.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})/);
+            if (m) {
+              pDate = m[1];
+              pTime = m[2];
+            }
+          }
+          stagedTempRows.push({
+            employeeId: String(l.deviceUserId || l.userId || l.empCode || ''),
+            punchDate: pDate,
+            punchTime: pTime,
+            punchType: l.direction || (l.state === 1 ? 'OUT' : l.state === 0 ? 'IN' : null),
+            deviceId: l.deviceId ? String(l.deviceId) : (l.ip ? String(l.ip) : null),
+          });
+        }
+        await stageTemporaryAttendance(
+          activeSyncTimingId,
+          activeSyncDate,
+          activeSyncTime,
+          syncCreatedBy,
+          stagedTempRows
+        );
+      } catch (stageErr) {
+        console.error('[Biometric Sync] Staging temp attendance warning:', stageErr);
+      }
     }
 
     // 5.5 Generate date range early so we can process absent employees even if no punches
@@ -826,10 +968,14 @@ export async function POST(req: Request) {
           pr_is_early_exit = 0,
           pr_permission_usage_count = NULL,
           pr_late_occurrence_count = NULL,
-          pr_early_exit_occurrence_count = NULL
+          pr_early_exit_occurrence_count = NULL,
+          pr_penalty_days = 0,
+          pr_penalty_reason = NULL,
+          pr_pre_penalty_status = NULL,
+          pr_pre_penalty_ot_hours = NULL
         WHERE CONCAT(pr_employee_id, ',', pr_attendance_date) IN (?)
         AND pr_company_id = ?
-        AND pr_status IN ('PRESENT', 'ABSENT', 'HALF_DAY')
+        AND pr_status IN ('PRESENT', 'ABSENT', 'HALF_DAY', 'MISSED_IN', 'MISSED_OUT', 'MISSING_IN', 'MISSING_OUT', 'MISSING', 'NOT_RECORDED')
         ${manualResetGuardSql}`,
         [resettablePairs, pr_company_id]
       );
@@ -925,8 +1071,37 @@ export async function POST(req: Request) {
       }
     }
 
+    // Import shift, penalty, and OT helpers once for both TimeWatch and raw biometric validation
+    const {
+      getEmployeeShiftForDate,
+      determineAttendanceStatus,
+      calculateWorkHours,
+      calculateActualWorkFromBiometricLogs,
+      calculateOvertimeHoursAfterShiftEnd,
+      generateAttendanceDetail,
+      getApprovedPermission,
+      getApprovedLeave,
+      countMonthlyPermissionUsage,
+      timeToMinutes,
+      formatHoursToHM,
+    } = await import('@/lib/shift-attendance');
+    const {
+      ensurePenaltySchema,
+      recalculateEmployeesFromEarliestDates,
+    } = await import('@/lib/late-penalty-service');
+    const { getOvertimeRules } = await import('@/lib/db-payroll');
+    const { calculateCentralizedOvertime } = await import('@/lib/centralized-ot-calculator');
+
     // 13. Update with actual punch data from biometric logs or TimeWatch tblTimeRegister
     if (timeRegisterRecords && timeRegisterRecords.length > 0) {
+      const [twPenaltyRules] = await conn.query<any[]>(
+        'SELECT pr_permission_exceeded_action, pr_permission_penalty_days FROM pr_late_penalty_rules WHERE pr_company_id = ? AND pr_is_active = 1 LIMIT 1',
+        [pr_company_id]
+      );
+      const twHasPenaltyRules = twPenaltyRules.length > 0;
+      const twPermissionAction = twPenaltyRules[0]?.pr_permission_exceeded_action ?? 'LATE_ONLY';
+      const twPenaltyDays = Number(twPenaltyRules[0]?.pr_permission_penalty_days ?? 0);
+
       // Build lookup of raw punches by employeeId and date
       const punchesByUserDate = new Map<string, Array<{ time: string; direction: string }>>();
       for (const log of filteredLogs) {
@@ -943,8 +1118,11 @@ export async function POST(req: Request) {
       }
 
       const timewatchAttendanceRows: any[][] = [];
+      const timewatchRecalcEntries: Array<{ employeeId: number | string; date: string }> = [];
 
       for (const reg of timeRegisterRecords) {
+        if (normalizedFrom && reg.date < normalizedFrom) continue;
+        if (normalizedTo && reg.date > normalizedTo) continue;
         const rawUserId = String(reg.userId || '').trim();
         const normalizedUserId = rawUserId.replace(/^0+/, '') || rawUserId;
         const { attEmpId: masterId, reason } = resolveEmployeeByDeviceId(rawUserId);
@@ -1054,16 +1232,132 @@ export async function POST(req: Request) {
           attendanceDetail = `TimeWatch: Absent (Shift: ${reg.shift || '-'})`;
         }
 
-        // Collect punch records
+        // Evaluate Late / Early Exit flags so TimeWatch sync participates in Late Penalty Rules
+        let isLate = false;
+        let isEarlyExit = false;
+        let twNotes = '';
+
+        if (!holidayOverrideDetail && (status === 'PRESENT' || status === 'HALF_DAY') && (checkInTime || checkOutTime)) {
+          const shift = await getEmployeeShiftForDate(masterId, reg.date);
+          const permission = await getApprovedPermission(masterId, reg.date);
+          const leave = await getApprovedLeave(masterId, reg.date);
+
+          const permissionHours = permission
+            ? getPermissionDurationHours(permission.pr_from_time, permission.pr_to_time)
+            : 0;
+
+          if (shift && checkInTime) {
+            let leaveHours = 0;
+            if (leave && (leave.pr_leave_duration === 'Morning Half' || leave.pr_leave_duration === 'Evening Half')) {
+              leaveHours = fullDayHours / 2;
+            }
+            const statusResult = determineAttendanceStatus(
+              checkInTime,
+              checkOutTime,
+              shift,
+              fullDayHours,
+              workHours + permissionHours + leaveHours,
+              twPenaltyDays,
+              reg.date,
+              leave?.pr_leave_duration,
+              leave?.pr_is_paid === 1
+            );
+            isLate = statusResult.isLate;
+            isEarlyExit = statusResult.isEarlyExit;
+
+            let twPermExceeded = false;
+            if ((isLate || statusResult.isPenaltyLate) && checkInTime && permission) {
+              const [permMaster] = await conn.query<any[]>(
+                'SELECT pr_max_count_per_month FROM pr_permission_master WHERE pr_permission_id = ? AND pr_is_active = 1',
+                [permission.pr_permission_category_id]
+              );
+              if (permMaster.length > 0 && permMaster[0].pr_max_count_per_month) {
+                const maxCount = permMaster[0].pr_max_count_per_month;
+                const currentUsageCount = await countMonthlyPermissionUsage(masterId, permission.pr_permission_category_id, reg.date);
+                const totalUsage = currentUsageCount + 1;
+                if (totalUsage > maxCount) {
+                  twPermExceeded = true;
+                  if (status === 'PRESENT') {
+                    status = twPenaltyDays >= 1.0 ? 'ABSENT' : (twPenaltyDays > 0 ? 'HALF_DAY' : status);
+                  } else if (status === 'HALF_DAY') {
+                    status = 'ABSENT';
+                  }
+                  isLate = false;
+                  twNotes += ` [${status} - Permission Limit Exceeded ${totalUsage}/${maxCount}]`;
+                }
+              }
+            }
+
+            if (permission) {
+              const waiver = evaluatePermissionWaiver({
+                checkInTime,
+                checkOutTime,
+                permFromTime: permission.pr_from_time,
+                permToTime: permission.pr_to_time,
+                shift,
+                isLateOrPenalty: !twPermExceeded && (isLate || statusResult.isPenaltyLate),
+                isEarlyOrPenalty: isEarlyExit || statusResult.isPenaltyEarly,
+                strictBoundary: false,
+              });
+              if (!twPermExceeded && (isLate || statusResult.isPenaltyLate)) {
+                if (waiver.lateWaived) {
+                  isLate = false;
+                  twNotes += ' [Late Waived]';
+                } else {
+                  twNotes += ' [LATE (Exceeded Permission)]';
+                }
+              }
+              if (waiver.earlyWaived) {
+                isEarlyExit = false;
+                twNotes += ' [Early Exit Waived]';
+              }
+            }
+
+            if (twHasPenaltyRules && twNotes.includes('LATE (Exceeded Permission)')) {
+              if (twPermissionAction === 'HALF_DAY_PENALTY') {
+                if (status === 'PRESENT') {
+                  if (twPenaltyDays >= 1.0) status = 'ABSENT';
+                  else if (twPenaltyDays > 0) status = 'HALF_DAY';
+                } else if (status === 'HALF_DAY') {
+                  status = 'ABSENT';
+                }
+                isLate = false;
+                twNotes += ` [${status} - Count Skipped]`;
+              } else if (twPermissionAction === 'NO_ACTION') {
+                isLate = false;
+                twNotes = twNotes.replace(' [LATE (Exceeded Permission)]', ' [Late Ignored by Rule]');
+              }
+            }
+          } else if (!shift && twHasPenaltyRules && checkInTime && checkOutTime) {
+            const targetHours = fullDayHours - permissionHours;
+            if (workHours < targetHours) {
+              isLate = true;
+            }
+          }
+        }
+
+        if (status === 'ABSENT' && !checkInTime) {
+          isLate = false;
+          isEarlyExit = false;
+        }
+
+        const finalTimeWatchDetail = twNotes ? `${attendanceDetail}${twNotes}` : attendanceDetail;
+
+        // Collect punch records (keeping night shift next-morning punches with dayOffset = 1)
         const dayPunches = punchesByUserDate.get(`${normalizedUserId},${reg.date}`) || [];
-        let allShiftPunches = [...dayPunches];
+        let allShiftPunches: Array<{ time: string; direction: string; dayOffset?: number }> = [...dayPunches];
         if (isNight) {
-          const nextDate = new Date(reg.date);
-          nextDate.setDate(nextDate.getDate() + 1);
-          const nextDateStr = toYMD(nextDate);
+          const nextDateStr = shiftYMD(reg.date, 1);
           const nextDayPunches = punchesByUserDate.get(`${normalizedUserId},${nextDateStr}`) || [];
-          const morningPunches = nextDayPunches.filter((p) => p.time <= '12:00:00');
-          allShiftPunches = allShiftPunches.concat(morningPunches);
+          const twShiftForCutoff = await getEmployeeShiftForDate(masterId, reg.date);
+          const nightCutoffM = getShiftNightCutoffMinutes(
+            twShiftForCutoff || (checkInTime && checkOutTime ? { pr_start_time: checkInTime, pr_end_time: checkOutTime, pr_is_night_shift: true } : { pr_is_night_shift: true })
+          ) ?? 840;
+          const sameDayEvening = allShiftPunches.filter((p) => shiftTimeToMinutes(p.time) >= nightCutoffM);
+          const morningPunches = nextDayPunches
+            .filter((p) => shiftTimeToMinutes(p.time) < nightCutoffM)
+            .map((p) => ({ ...p, dayOffset: 1 }));
+          allShiftPunches = (sameDayEvening.length > 0 ? sameDayEvening : allShiftPunches).concat(morningPunches);
         }
         const punchRecordsStr = allShiftPunches.length > 0 ? JSON.stringify(allShiftPunches) : null;
 
@@ -1077,17 +1371,29 @@ export async function POST(req: Request) {
           otHours,
           fullDayHours,
           status,
-          attendanceDetail,
+          finalTimeWatchDetail,
           punchRecordsStr,
+          isLate ? 1 : 0,
+          isEarlyExit ? 1 : 0,
+          0,
+          null,
+          null,
+          null,
           'TIMEWATCH_SYNC',
         ]);
+        timewatchRecalcEntries.push({ employeeId: masterId, date: reg.date });
       }
 
       // High-speed bulk upsert for TimeWatch attendance records
       const effectiveTimewatchRows = protectManualAttendance
         ? timewatchAttendanceRows.filter((r) => !protectedEmpDateKeys.has(`${r[0]},${r[2]}`))
         : timewatchAttendanceRows;
+      const effectiveTimewatchRecalcEntries = protectManualAttendance
+        ? timewatchRecalcEntries.filter((e) => !protectedEmpDateKeys.has(`${e.employeeId},${e.date}`))
+        : timewatchRecalcEntries;
       if (effectiveTimewatchRows.length > 0) {
+        await conn.beginTransaction();
+        await ensurePenaltySchema(conn);
         const CHUNK_SIZE = 500;
         for (let i = 0; i < effectiveTimewatchRows.length; i += CHUNK_SIZE) {
           const chunk = effectiveTimewatchRows.slice(i, i + CHUNK_SIZE);
@@ -1097,6 +1403,8 @@ export async function POST(req: Request) {
               pr_check_in, pr_check_out, pr_work_hours,
               pr_overtime_hours, pr_full_day_hours, pr_status,
               pr_attendance_detail, pr_punch_records,
+              pr_is_late, pr_is_early_exit,
+              pr_penalty_days, pr_penalty_reason, pr_pre_penalty_status, pr_pre_penalty_ot_hours,
               pr_created_by
             ) VALUES ?
             ON DUPLICATE KEY UPDATE
@@ -1116,11 +1424,33 @@ export async function POST(req: Request) {
                 ELSE VALUES(pr_attendance_detail)
               END,
               pr_punch_records = COALESCE(VALUES(pr_punch_records), pr_attendance.pr_punch_records),
+              pr_is_late = CASE
+                WHEN pr_attendance.pr_status IN ('HOLIDAY', 'WEEK_OFF') AND VALUES(pr_check_in) IS NULL AND VALUES(pr_check_out) IS NULL AND VALUES(pr_status) = 'ABSENT' THEN pr_attendance.pr_is_late
+                ELSE VALUES(pr_is_late)
+              END,
+              pr_is_early_exit = CASE
+                WHEN pr_attendance.pr_status IN ('HOLIDAY', 'WEEK_OFF') AND VALUES(pr_check_in) IS NULL AND VALUES(pr_check_out) IS NULL AND VALUES(pr_status) = 'ABSENT' THEN pr_attendance.pr_is_early_exit
+                ELSE VALUES(pr_is_early_exit)
+              END,
+              pr_late_occurrence_count = NULL,
+              pr_early_exit_occurrence_count = NULL,
+              pr_penalty_days = 0,
+              pr_penalty_reason = NULL,
+              pr_pre_penalty_status = NULL,
+              pr_pre_penalty_ot_hours = NULL,
               pr_updated_at = NOW(),
               pr_updated_by = 'TIMEWATCH_SYNC'`,
             [chunk]
           );
         }
+        if (effectiveTimewatchRecalcEntries.length > 0) {
+          await recalculateEmployeesFromEarliestDates({
+            companyId: pr_company_id,
+            entries: effectiveTimewatchRecalcEntries,
+            conn,
+          });
+        }
+        await conn.commit();
       }
     } else if (employees.length > 0) {
       const employeeIds = employees.map((e: any) => e.id);
@@ -1148,7 +1478,7 @@ export async function POST(req: Request) {
           CASE
             WHEN SUM(CASE WHEN UPPER(COALESCE(b.col1, '')) = 'AUTO' THEN 1 ELSE 0 END) = COUNT(*)
               THEN time(min(b.log_time))
-            ELSE time(min(CASE WHEN NOT (UPPER(COALESCE(b.col1, '')) IN ('OUT', 'O') OR COALESCE(b.col4, '0') = '1') THEN b.log_time ELSE NULL END))
+            ELSE time(min(CASE WHEN UPPER(COALESCE(b.col1, '')) IN ('IN', 'I') OR COALESCE(b.col4, '') = '0' THEN b.log_time ELSE NULL END))
           END,
           CASE
             WHEN SUM(CASE WHEN UPPER(COALESCE(b.col1, '')) = 'AUTO' THEN 1 ELSE 0 END) = COUNT(*)
@@ -1169,10 +1499,10 @@ export async function POST(req: Request) {
                     THEN TIMESTAMPDIFF(SECOND, MIN(b.log_time), MAX(b.log_time)) / 3600
                   ELSE 0
                 END
-              WHEN MIN(CASE WHEN NOT (UPPER(COALESCE(b.col1, '')) IN ('OUT', 'O') OR COALESCE(b.col4, '0') = '1') THEN b.log_time ELSE NULL END) IS NOT NULL
+              WHEN MIN(CASE WHEN UPPER(COALESCE(b.col1, '')) IN ('IN', 'I') OR COALESCE(b.col4, '') = '0' THEN b.log_time ELSE NULL END) IS NOT NULL
                 AND MAX(CASE WHEN UPPER(COALESCE(b.col1, '')) IN ('OUT', 'O') OR COALESCE(b.col4, '0') = '1' THEN b.log_time ELSE NULL END) IS NOT NULL
-                AND MAX(CASE WHEN UPPER(COALESCE(b.col1, '')) IN ('OUT', 'O') OR COALESCE(b.col4, '0') = '1' THEN b.log_time ELSE NULL END) > MIN(CASE WHEN NOT (UPPER(COALESCE(b.col1, '')) IN ('OUT', 'O') OR COALESCE(b.col4, '0') = '1') THEN b.log_time ELSE NULL END)
-                THEN TIMESTAMPDIFF(SECOND, MIN(CASE WHEN NOT (UPPER(COALESCE(b.col1, '')) IN ('OUT', 'O') OR COALESCE(b.col4, '0') = '1') THEN b.log_time ELSE NULL END), MAX(CASE WHEN UPPER(COALESCE(b.col1, '')) IN ('OUT', 'O') OR COALESCE(b.col4, '0') = '1' THEN b.log_time ELSE NULL END)) / 3600
+                AND MAX(CASE WHEN UPPER(COALESCE(b.col1, '')) IN ('OUT', 'O') OR COALESCE(b.col4, '0') = '1' THEN b.log_time ELSE NULL END) > MIN(CASE WHEN UPPER(COALESCE(b.col1, '')) IN ('IN', 'I') OR COALESCE(b.col4, '') = '0' THEN b.log_time ELSE NULL END)
+                THEN TIMESTAMPDIFF(SECOND, MIN(CASE WHEN UPPER(COALESCE(b.col1, '')) IN ('IN', 'I') OR COALESCE(b.col4, '') = '0' THEN b.log_time ELSE NULL END), MAX(CASE WHEN UPPER(COALESCE(b.col1, '')) IN ('OUT', 'O') OR COALESCE(b.col4, '0') = '1' THEN b.log_time ELSE NULL END)) / 3600
               ELSE 0
             END,
             2
@@ -1190,11 +1520,11 @@ export async function POST(req: Request) {
                 WHEN (TIMESTAMPDIFF(SECOND, MIN(b.log_time), MAX(b.log_time)) / 3600) >= (${fullDayHours} / 2) THEN 'HALF_DAY'
                 ELSE 'ABSENT'
               END
-            WHEN MIN(CASE WHEN NOT (UPPER(COALESCE(b.col1, '')) IN ('OUT', 'O') OR COALESCE(b.col4, '0') = '1') THEN b.log_time ELSE NULL END) IS NULL THEN 'ABSENT'          
+            WHEN MIN(CASE WHEN UPPER(COALESCE(b.col1, '')) IN ('IN', 'I') OR COALESCE(b.col4, '') = '0' THEN b.log_time ELSE NULL END) IS NULL THEN 'ABSENT'          
             WHEN COUNT(*) < 2 THEN IF(date(MIN(b.log_time)) < CURRENT_DATE, 'ABSENT', 'PRESENT')
             WHEN MAX(CASE WHEN UPPER(COALESCE(b.col1, '')) IN ('OUT', 'O') OR COALESCE(b.col4, '0') = '1' THEN b.log_time ELSE NULL END) IS NULL THEN IF(date(MIN(b.log_time)) < CURRENT_DATE, 'ABSENT', 'PRESENT')
-            WHEN (TIMESTAMPDIFF(SECOND, MIN(CASE WHEN NOT (UPPER(COALESCE(b.col1, '')) IN ('OUT', 'O') OR COALESCE(b.col4, '0') = '1') THEN b.log_time ELSE NULL END), MAX(CASE WHEN UPPER(COALESCE(b.col1, '')) IN ('OUT', 'O') OR COALESCE(b.col4, '0') = '1' THEN b.log_time ELSE NULL END)) / 3600) >= ${fullDayHours} THEN 'PRESENT'
-            WHEN (TIMESTAMPDIFF(SECOND, MIN(CASE WHEN NOT (UPPER(COALESCE(b.col1, '')) IN ('OUT', 'O') OR COALESCE(b.col4, '0') = '1') THEN b.log_time ELSE NULL END), MAX(CASE WHEN UPPER(COALESCE(b.col1, '')) IN ('OUT', 'O') OR COALESCE(b.col4, '0') = '1' THEN b.log_time ELSE NULL END)) / 3600) >= (${fullDayHours} / 2) THEN 'HALF_DAY'           
+            WHEN (TIMESTAMPDIFF(SECOND, MIN(CASE WHEN UPPER(COALESCE(b.col1, '')) IN ('IN', 'I') OR COALESCE(b.col4, '') = '0' THEN b.log_time ELSE NULL END), MAX(CASE WHEN UPPER(COALESCE(b.col1, '')) IN ('OUT', 'O') OR COALESCE(b.col4, '0') = '1' THEN b.log_time ELSE NULL END)) / 3600) >= ${fullDayHours} THEN 'PRESENT'
+            WHEN (TIMESTAMPDIFF(SECOND, MIN(CASE WHEN UPPER(COALESCE(b.col1, '')) IN ('IN', 'I') OR COALESCE(b.col4, '') = '0' THEN b.log_time ELSE NULL END), MAX(CASE WHEN UPPER(COALESCE(b.col1, '')) IN ('OUT', 'O') OR COALESCE(b.col4, '0') = '1' THEN b.log_time ELSE NULL END)) / 3600) >= (${fullDayHours} / 2) THEN 'HALF_DAY'           
             ELSE 'ABSENT'
           END,
 
@@ -1205,7 +1535,7 @@ export async function POST(req: Request) {
                 WHEN COUNT(*) < 2 OR TIMESTAMPDIFF(SECOND, MIN(b.log_time), MAX(b.log_time)) < 300 THEN 'Check-in only, no check-out'
                 ELSE 'First-pass biometric sync'
               END
-            WHEN MIN(CASE WHEN NOT (UPPER(COALESCE(b.col1, '')) IN ('OUT', 'O') OR COALESCE(b.col4, '0') = '1') THEN b.log_time ELSE NULL END) IS NULL THEN 'Missed Check-In (OUT punch only)'
+            WHEN MIN(CASE WHEN UPPER(COALESCE(b.col1, '')) IN ('IN', 'I') OR COALESCE(b.col4, '') = '0' THEN b.log_time ELSE NULL END) IS NULL THEN 'Missed Check-In (OUT punch only)'
             WHEN COUNT(*) < 2 THEN 'Check-in only, no check-out'
             ELSE 'First-pass biometric sync'
           END,
@@ -1254,34 +1584,19 @@ export async function POST(req: Request) {
           pr_overtime_hours = VALUES(pr_overtime_hours),
           pr_status = VALUES(pr_status),
           pr_attendance_detail = VALUES(pr_attendance_detail),
-          pr_punch_records = VALUES(pr_punch_records)`,
+          pr_punch_records = VALUES(pr_punch_records),
+          pr_updated_at = NOW(),
+          pr_updated_by = 'BIOMETRIC_SYNC'`,
         [employeeIds, minDateStr, maxDateStr, pr_company_id]
       );
     }
 
     // 14. Run shift-based validation (only when raw biometric calculation was used without pre-computed TimeRegister)
-    // Import required functions
-    const {
-      getEmployeeShiftForDate,
-      determineAttendanceStatus,
-      calculateWorkHours,
-      calculateActualWorkFromBiometricLogs,
-      calculateOvertimeHoursAfterShiftEnd,
-      generateAttendanceDetail,
-      getApprovedPermission,
-      getApprovedLeave,
-      countMonthlyPermissionUsage,
-      timeToMinutes,
-      formatHoursToHM,
-    } = await import('@/lib/shift-attendance');
-    const {
-      ensurePenaltySchema,
-      recalculateEmployeesFromEarliestDates,
-    } = await import('@/lib/late-penalty-service');
-    const { getOvertimeRules } = await import('@/lib/db-payroll');
-    const { calculateCentralizedOvertime } = await import('@/lib/centralized-ot-calculator');
-
-    if (timeRegisterRecords.length === 0 && masterDatePairsInRange.size > 0) {
+    const step14TargetPairs = new Set<string>(masterDatePairsInRange);
+    for (const spPair of spilloverPrevPairs) {
+      step14TargetPairs.add(spPair);
+    }
+    if (timeRegisterRecords.length === 0 && step14TargetPairs.size > 0) {
       await conn.beginTransaction();
       await ensurePenaltySchema(conn);
       const bioRecalcEntries: Array<{ employeeId: number | string; date: string }> = [];
@@ -1289,12 +1604,13 @@ export async function POST(req: Request) {
       const [attendanceRecords] = await conn.query<any[]>(
         `SELECT 
           pr_attendance_id, pr_employee_id, pr_attendance_date,
-          pr_check_in, pr_check_out, pr_work_hours, pr_full_day_hours, pr_status
+          pr_check_in, pr_check_out, pr_work_hours, pr_full_day_hours, pr_status,
+          pr_created_by, pr_updated_by, pr_attendance_detail
         FROM pr_attendance
         WHERE CONCAT(pr_employee_id, ',', pr_attendance_date) IN (?)
         AND pr_company_id = ?
         ORDER BY pr_attendance_date ASC, pr_employee_id ASC`,
-        [Array.from(masterDatePairsInRange), pr_company_id]
+        [Array.from(step14TargetPairs), pr_company_id]
       );
 
       // Fetch penalty rules (Shift Master Grace only; no rule grace)
@@ -1326,12 +1642,21 @@ export async function POST(req: Request) {
             attendanceDate = String(record.pr_attendance_date).split('T')[0].split(' ')[0];
           }
 
-          if (protectedEmpDateKeys.has(`${record.pr_employee_id},${attendanceDate}`)) {
+          const recStUpper = String(record.pr_status || '').toUpperCase().trim();
+          if (protectedEmpDateKeys.has(`${record.pr_employee_id},${attendanceDate}`) || !AUTO_OVERWRITABLE_STATUSES.has(recStUpper)) {
             continue;
           }
-
-          if (record.pr_status && !['PRESENT', 'ABSENT', 'HALF_DAY'].includes(record.pr_status)) {
-            continue;
+          if (protectManualAttendance) {
+            const cBy = String(record.pr_created_by || '').toUpperCase().trim();
+            const uBy = String(record.pr_updated_by || '').toUpperCase().trim();
+            const dStr = String(record.pr_attendance_detail || '');
+            if (
+              cBy === 'MANUAL_ENTRY' || cBy === 'GROUP_ENTRY' || cBy === 'MANUAL_PUNCH_EDIT' ||
+              uBy === 'MANUAL_ENTRY' || uBy === 'GROUP_ENTRY' || uBy === 'MANUAL_PUNCH_EDIT' ||
+              dStr.includes('Manual Entry') || dStr.includes('Group Entry') || dStr.includes('Manual Punch Edit') || dStr.includes('Manual OT Override')
+            ) {
+              continue;
+            }
           }
 
           let checkInTime: string | null = null;
@@ -1379,12 +1704,12 @@ export async function POST(req: Request) {
               if (actualWorkData.sessionCount > 0) {
                 workHours = actualWorkData.workHours;
                 otHoursFromBiometric = actualWorkData.otHours;
-                if (actualWorkData.firstIn) checkInTime = actualWorkData.firstIn;
-                if (actualWorkData.lastOut) checkOutTime = actualWorkData.lastOut;
-              } else if (actualWorkData.firstIn || actualWorkData.lastOut) {
+                checkInTime = actualWorkData.firstIn || null;
+                checkOutTime = actualWorkData.lastOut || null;
+              } else if (actualWorkData.firstIn || actualWorkData.lastOut || actualWorkData.hadRawLogs) {
                 workHours = 0;
                 otHoursFromBiometric = 0;
-                if (actualWorkData.firstIn) checkInTime = actualWorkData.firstIn;
+                checkInTime = actualWorkData.firstIn || null;
                 checkOutTime = actualWorkData.lastOut || null;
               } else if (checkInTime && checkOutTime) {
                 workHours = calculateWorkHours(checkInTime, checkOutTime, shift);
@@ -1394,12 +1719,9 @@ export async function POST(req: Request) {
             }
 
             const permission = await getApprovedPermission(record.pr_employee_id, attendanceDate);
-            let permissionHours = 0;
-            if (permission) {
-              const t1 = timeToMinutes(permission.pr_from_time);
-              const t2 = timeToMinutes(permission.pr_to_time);
-              permissionHours = Math.max(0, (t2 - t1) / 60);
-            }
+            const permissionHours = permission
+              ? getPermissionDurationHours(permission.pr_from_time, permission.pr_to_time)
+              : 0;
 
             const leave = await getApprovedLeave(record.pr_employee_id, attendanceDate);
             let leaveHours = 0;
@@ -1421,62 +1743,64 @@ export async function POST(req: Request) {
             let lateOccurrenceCount: string | null = null;
             let earlyExitOccurrenceCount: string | null = null;
 
-            // Late/Early penalty logic
-            if ((isLate || statusResult.isPenaltyLate) && checkInTime) {
-              if (permission) {
-                const [permMaster] = await conn.query<any[]>(
-                  'SELECT pr_max_count_per_month FROM pr_permission_master WHERE pr_permission_id = ? AND pr_is_active = 1',
-                  [permission.pr_permission_category_id]
-                );
+            let permLimitExceeded = false;
+            if ((isLate || statusResult.isPenaltyLate) && checkInTime && permission) {
+              const [permMaster] = await conn.query<any[]>(
+                'SELECT pr_max_count_per_month FROM pr_permission_master WHERE pr_permission_id = ? AND pr_is_active = 1',
+                [permission.pr_permission_category_id]
+              );
 
-                let permissionLimitExceeded = false;
-                if (permMaster.length > 0 && permMaster[0].pr_max_count_per_month) {
-                  const maxCount = permMaster[0].pr_max_count_per_month;
-                  const currentUsageCount = await countMonthlyPermissionUsage(record.pr_employee_id, permission.pr_permission_category_id, attendanceDate);
-                  const totalUsage = currentUsageCount + 1;
-                  permissionUsageCount = `${totalUsage}/${maxCount}`;
+              if (permMaster.length > 0 && permMaster[0].pr_max_count_per_month) {
+                const maxCount = permMaster[0].pr_max_count_per_month;
+                const currentUsageCount = await countMonthlyPermissionUsage(record.pr_employee_id, permission.pr_permission_category_id, attendanceDate);
+                const totalUsage = currentUsageCount + 1;
+                permissionUsageCount = `${totalUsage}/${maxCount}`;
 
-                  if (totalUsage > maxCount) {
-                    permissionLimitExceeded = true;
-                    if (status === 'PRESENT') {
-                      status = globalPenaltyDays >= 1.0 ? 'ABSENT' : (globalPenaltyDays > 0 ? 'HALF_DAY' : status);
-                    } else if (status === 'HALF_DAY') {
-                      status = 'ABSENT';
-                    }
-                    isLate = false;
-                    notes += ` [${status} - Permission Limit Exceeded ${totalUsage}/${maxCount}]`;
+                if (totalUsage > maxCount) {
+                  permLimitExceeded = true;
+                  if (status === 'PRESENT') {
+                    status = globalPenaltyDays >= 1.0 ? 'ABSENT' : (globalPenaltyDays > 0 ? 'HALF_DAY' : status);
+                  } else if (status === 'HALF_DAY') {
+                    status = 'ABSENT';
                   }
+                  isLate = false;
+                  notes += ` [${status} - Permission Limit Exceeded ${totalUsage}/${maxCount}]`;
                 }
-
-                if (!permissionLimitExceeded) {
-                  const checkInMins = timeToMinutes(checkInTime);
-                  const permEndMins = timeToMinutes(permission.pr_to_time);
-                  const totalGraceMins = shift.pr_shift_grace_in_minutes ?? shift.pr_grace_in_minutes ?? 0;
-                  if (checkInMins <= (permEndMins + totalGraceMins)) {
-                    isLate = false;
-                    notes += ' [Late Waived]';
-                  } else {
-                    notes += ' [LATE (Exceeded Permission)]';
-                  }
-                }
-              } else {
-                notes += ' [LATE]';
               }
             }
 
-            if ((isEarlyExit || statusResult.isPenaltyEarly) && checkOutTime) {
-              if (permission) {
-                const checkOutMins = timeToMinutes(checkOutTime);
-                const permFromMins = timeToMinutes(permission.pr_from_time);
-                if (checkOutMins >= permFromMins) {
+            if (permission) {
+              const waiver = evaluatePermissionWaiver({
+                checkInTime,
+                checkOutTime,
+                permFromTime: permission.pr_from_time,
+                permToTime: permission.pr_to_time,
+                shift,
+                isLateOrPenalty: !permLimitExceeded && (isLate || statusResult.isPenaltyLate),
+                isEarlyOrPenalty: isEarlyExit || statusResult.isPenaltyEarly,
+                strictBoundary: false,
+              });
+              if (!permLimitExceeded && (isLate || statusResult.isPenaltyLate)) {
+                if (waiver.lateWaived) {
+                  isLate = false;
+                  notes += ' [Late Waived]';
+                } else {
+                  notes += ' [LATE (Exceeded Permission)]';
+                }
+              } else if (!permLimitExceeded && (isLate || statusResult.isPenaltyLate)) {
+                notes += ' [LATE]';
+              }
+              if (isEarlyExit || statusResult.isPenaltyEarly) {
+                if (waiver.earlyWaived) {
                   isEarlyExit = false;
                   notes += ' [Early Exit Waived]';
                 } else {
                   notes += ' [EARLY EXIT]';
                 }
-              } else {
-                notes += ' [EARLY EXIT]';
               }
+            } else {
+              if (isLate || statusResult.isPenaltyLate) notes += ' [LATE]';
+              if (isEarlyExit || statusResult.isPenaltyEarly) notes += ' [EARLY EXIT]';
             }
 
             if (!notes.includes('Waived') && !notes.includes('LATE') && !notes.includes('EARLY') && permission) {
@@ -1485,7 +1809,7 @@ export async function POST(req: Request) {
 
             if (notes.includes('[Late Waived]') || notes.includes('[Early Exit Waived]')) {
               const fullDayThresh = fullDayHours;
-              const shiftDuration = ((timeToMinutes(shift?.pr_end_time || '18:00') - timeToMinutes(shift?.pr_start_time || '09:00')) / 60);
+              const shiftDuration = getShiftDurationHours(shift);
               const target = shiftDuration > 0 ? shiftDuration : fullDayThresh;
 
               if (effectiveWorkHours >= target) status = 'PRESENT';
@@ -1498,7 +1822,7 @@ export async function POST(req: Request) {
               notes = notes.replace(/ \[ABSENT - Exceeded Early Exit Limit\]/g, '');
             }
 
-            let finalStatus = status;
+            let finalStatus: string = status;
             if (hasPenaltyRules && notes.includes('LATE (Exceeded Permission)')) {
               if (globalPermissionAction === 'HALF_DAY_PENALTY') {
                 if (status === 'PRESENT') {
@@ -1561,12 +1885,24 @@ export async function POST(req: Request) {
               }
             }
 
-            const finalDetail = generateAttendanceDetail(
-              checkInTime, checkOutTime, shift, workHours, full,
-              finalStatus as 'PRESENT' | 'ABSENT' | 'HALF_DAY' | 'LEAVE',
-              isLate, isEarlyExit, leave?.pr_leave_duration, leave?.pr_leave_name
-            );
-            const attendanceDetail = `${finalDetail}${notes}${otMessage}`;
+            if (leave && (!leave.pr_leave_duration || leave.pr_leave_duration === 'Full Day')) {
+              finalStatus = leave.pr_leave_name || 'LEAVE';
+              isLate = false;
+              isEarlyExit = false;
+              lateOccurrenceCount = null;
+              earlyExitOccurrenceCount = null;
+            }
+
+            const finalDetail = (leave && (!leave.pr_leave_duration || leave.pr_leave_duration === 'Full Day'))
+              ? `On Leave: ${leave.pr_leave_name || 'Leave'}`
+              : generateAttendanceDetail(
+                  checkInTime, checkOutTime, shift, workHours, full,
+                  finalStatus as 'PRESENT' | 'ABSENT' | 'HALF_DAY' | 'LEAVE',
+                  isLate, isEarlyExit, leave?.pr_leave_duration, leave?.pr_leave_name
+                );
+            const attendanceDetail = (leave && (!leave.pr_leave_duration || leave.pr_leave_duration === 'Full Day'))
+              ? finalDetail
+              : `${finalDetail}${notes}${otMessage}`;
 
             await conn.query(
               `UPDATE pr_attendance SET
@@ -1575,7 +1911,7 @@ export async function POST(req: Request) {
                 pr_attendance_detail = ?, pr_is_late = ?, pr_is_early_exit = ?,
                 pr_permission_usage_count = ?, pr_late_occurrence_count = ?, pr_early_exit_occurrence_count = ?,
                 pr_penalty_days = 0, pr_penalty_reason = NULL, pr_pre_penalty_status = NULL, pr_pre_penalty_ot_hours = NULL,
-                pr_updated_at = NOW()
+                pr_updated_at = NOW(), pr_updated_by = 'BIOMETRIC_SYNC'
               WHERE pr_attendance_id = ?`,
               [
                 checkInTime, checkOutTime, finalStatus,
@@ -1597,8 +1933,12 @@ export async function POST(req: Request) {
               const actualWork = await calculateActualWorkFromBiometricLogs(biometricIdNoShift, attendanceDate, pr_company_id, null);
               if (actualWork.sessionCount > 0) {
                 workHours = actualWork.workHours;
-                if (actualWork.firstIn) checkInTime = actualWork.firstIn;
-                if (actualWork.lastOut) checkOutTime = actualWork.lastOut;
+                checkInTime = actualWork.firstIn || null;
+                checkOutTime = actualWork.lastOut || null;
+              } else if (actualWork.firstIn || actualWork.lastOut || actualWork.hadRawLogs) {
+                workHours = 0;
+                checkInTime = actualWork.firstIn || null;
+                checkOutTime = actualWork.lastOut || null;
               }
             }
 
@@ -1610,9 +1950,7 @@ export async function POST(req: Request) {
             let notes = '';
 
             if (permission) {
-              const t1 = timeToMinutes(permission.pr_from_time);
-              const t2 = timeToMinutes(permission.pr_to_time);
-              permissionHours = Math.max(0, (t2 - t1) / 60);
+              permissionHours = getPermissionDurationHours(permission.pr_from_time, permission.pr_to_time);
               notes += ` [Permission: -${formatHoursToHM(permissionHours)}]`;
             }
 
@@ -1660,7 +1998,7 @@ export async function POST(req: Request) {
               }
             }
 
-            let finalStatus = status;
+            let finalStatus: string = status;
 
             if (finalStatus === 'ABSENT') {
               isLate = false;
@@ -1700,7 +2038,7 @@ export async function POST(req: Request) {
                 pr_attendance_detail = ?, pr_is_late = ?, pr_is_early_exit = 0,
                 pr_late_occurrence_count = ?,
                 pr_penalty_days = 0, pr_penalty_reason = NULL, pr_pre_penalty_status = NULL, pr_pre_penalty_ot_hours = NULL,
-                pr_updated_at = NOW()
+                pr_updated_at = NOW(), pr_updated_by = 'BIOMETRIC_SYNC'
               WHERE pr_attendance_id = ?`,
               [checkInTime, checkOutTime, finalStatus, workHours, overtimeHours, attendanceDetail, isLate ? 1 : 0, lateOccurrenceCount, record.pr_attendance_id]
             );
@@ -1751,6 +2089,19 @@ export async function POST(req: Request) {
     }
 
 
+
+    // Re-merge any Face App punches before building final summary so Biometric/TimeWatch sync never drops Face App punches
+    try {
+      const { syncFaceAttendance } = await import('@/lib/face-attendance-sync');
+      await syncFaceAttendance({
+        companyId: pr_company_id,
+        fromDate: minDateStr,
+        toDate: maxDateStr,
+        forceReconcile: true,
+      });
+    } catch (faceErr: any) {
+      console.warn('[Biometric Sync] Face attendance re-merge warning:', faceErr?.message);
+    }
 
     // Build summary
     const matchedEmployees = empMapping.size;
@@ -1838,8 +2189,13 @@ export async function POST(req: Request) {
     res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.headers.set('Pragma', 'no-cache');
     res.headers.set('Expires', '0');
+
+    await completeSyncTiming(activeSyncTimingId, 'COMPLETED');
+
     return res;
   } catch (error: any) {
+    syncFinalStatus = 'FAILED';
+    await completeSyncTiming(activeSyncTimingId, 'FAILED');
     if (conn) {
       try { await conn.rollback(); } catch (e) { /* ignore */ }
     }
@@ -1870,6 +2226,7 @@ export async function POST(req: Request) {
     res.headers.set('Expires', '0');
     return res;
   } finally {
+    await completeSyncTiming(activeSyncTimingId, syncFinalStatus);
     if (acquiredSyncCompanyId !== null && syncController) {
       releaseCompanySyncLock(acquiredSyncCompanyId, syncController);
     }

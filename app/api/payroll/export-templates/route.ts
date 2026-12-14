@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import pool, { resolveActiveCompanyId } from '@/lib/db';
 import { RowDataPacket, ResultSetHeader } from 'mysql2';
 import { verifyAuth, checkPermission } from '../../utils/auth';
+import { logActivity } from '@/lib/activity-logger';
 
 export const dynamic = 'force-dynamic';
 
@@ -100,6 +101,10 @@ export async function POST(request: NextRequest) {
         const createdBy = user?.username || user?.email || String(user?.userId || 'system');
         const companyId = await resolveActiveCompanyId(body.pr_company_id || body.companyId || user?.companyId);
 
+        const [oldTplRows] = await pool.query<RowDataPacket[]>(
+            `SELECT * FROM pr_export_templates WHERE pr_template_name = ? LIMIT 1`,
+            [name]
+        );
         const [result] = await pool.query<ResultSetHeader>(
             `INSERT INTO pr_export_templates (pr_company_id, pr_template_name, pr_columns_json, pr_created_by)
              VALUES (?, ?, ?, ?)
@@ -108,6 +113,20 @@ export async function POST(request: NextRequest) {
                 pr_columns_json = VALUES(pr_columns_json),
                 pr_updated_at = CURRENT_TIMESTAMP`,
             [companyId, name, colsJson, createdBy]
+        );
+
+        const oldTpl = oldTplRows?.[0] ?? null;
+        await logActivity(
+            companyId,
+            'Export Templates',
+            'pr_export_templates',
+            oldTpl?.pr_template_id || result.insertId || name,
+            oldTpl ? 'UPDATE' : 'INSERT',
+            oldTpl,
+            { pr_template_id: oldTpl?.pr_template_id || result.insertId, pr_company_id: companyId, pr_template_name: name, pr_columns_json: columns, pr_created_by: createdBy },
+            user?.username || user?.userId || 'SYSTEM',
+            null,
+            'pr_export_templates_activity_logs'
         );
 
         return NextResponse.json({
@@ -142,7 +161,25 @@ export async function DELETE(request: NextRequest) {
         }
 
         await ensureExportTemplatesTable();
+        const [oldTplRows] = await pool.query<RowDataPacket[]>(
+            `SELECT * FROM pr_export_templates WHERE pr_template_name = ? LIMIT 1`,
+            [name]
+        );
         await pool.query(`DELETE FROM pr_export_templates WHERE pr_template_name = ?`, [name]);
+        if (oldTplRows.length > 0) {
+            await logActivity(
+                oldTplRows[0].pr_company_id ?? null,
+                'Export Templates',
+                'pr_export_templates',
+                oldTplRows[0].pr_template_id || name,
+                'DELETE',
+                oldTplRows[0],
+                null,
+                user?.username || user?.userId || 'SYSTEM',
+                null,
+                'pr_export_templates_activity_logs'
+            );
+        }
         return NextResponse.json({ success: true, message: 'Template deleted' });
     } catch (error: any) {
         console.error('Error deleting export template:', error);

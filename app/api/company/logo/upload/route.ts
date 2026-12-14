@@ -2,9 +2,18 @@ import { NextResponse } from 'next/server';
 import { writeFile, mkdir } from 'fs/promises';
 import { join } from 'path';
 import { existsSync } from 'fs';
+import { verifyAuth, checkPermission } from '@/app/api/utils/auth';
 
 export async function POST(request: Request) {
     try {
+        const { authenticated, user } = verifyAuth(request);
+        if (!authenticated) {
+            return NextResponse.json({ success: false, message: 'Unauthorized' }, { status: 401 });
+        }
+        const canUpload = (await checkPermission(user, 'COMPANY', 'edit')) || (await checkPermission(user, 'COMPANY', 'create'));
+        if (!canUpload) {
+            return NextResponse.json({ success: false, message: 'Permission Denied' }, { status: 403 });
+        }
         const contentType = request.headers.get('content-type') || '';
         let fileBuffer: Buffer | null = null;
         let fileExtension = 'png';

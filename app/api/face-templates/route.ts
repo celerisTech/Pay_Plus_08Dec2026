@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import pool, { RowDataPacket, ResultSetHeader } from "@/lib/db";
 import { verifyAuth } from "../utils/auth";
+import { logActivity } from "@/lib/activity-logger";
 
 export const dynamic = "force-dynamic";
 
@@ -78,10 +79,11 @@ export async function GET(req: NextRequest) {
    DELETE - Delete face templates (employee-wise or single template)
    ========================================== */
 export async function DELETE(req: NextRequest) {
-  const { authenticated } = verifyAuth(req);
+  const { authenticated, user } = verifyAuth(req);
   if (!authenticated) {
     return NextResponse.json({ message: "Unauthorized access" }, { status: 401 });
   }
+  const actorName = user?.username || user?.userId || "SYSTEM";
 
   try {
     const { searchParams } = new URL(req.url);
@@ -104,10 +106,29 @@ export async function DELETE(req: NextRequest) {
     }
 
     if (templateId) {
+      const [oldFaceRows]: [RowDataPacket[], any] = await pool.query(
+        `SELECT template_id, pr_company_id, employee_id, pose_label, model_version, quality_score, frame_path, created_at FROM face_templates WHERE template_id = ? LIMIT 1`,
+        [templateId]
+      );
       const [result]: [ResultSetHeader, any] = await pool.query(
         `DELETE FROM face_templates WHERE template_id = ?`,
         [templateId]
       );
+      if (result.affectedRows > 0) {
+        const oldFace = oldFaceRows?.[0] ?? null;
+        await logActivity(
+          oldFace?.pr_company_id ?? null,
+          "Face Templates",
+          "face_templates",
+          templateId,
+          "DELETE",
+          oldFace,
+          null,
+          actorName,
+          oldFace?.employee_id ?? null,
+          "face_templates_activity_logs"
+        );
+      }
       return NextResponse.json({
         success: true,
         message: "Face template deleted successfully",
@@ -131,10 +152,30 @@ export async function DELETE(req: NextRequest) {
     }
 
     const placeholders = idsToMatch.map(() => "?").join(",");
+    const [oldFaceRows]: [RowDataPacket[], any] = await pool.query(
+      `SELECT template_id, pr_company_id, employee_id, pose_label, model_version, quality_score, frame_path, created_at FROM face_templates WHERE employee_id IN (${placeholders})`,
+      idsToMatch
+    );
     const [result]: [ResultSetHeader, any] = await pool.query(
       `DELETE FROM face_templates WHERE employee_id IN (${placeholders})`,
       idsToMatch
     );
+    if (result.affectedRows > 0 && oldFaceRows.length > 0) {
+      for (const oldFace of oldFaceRows) {
+        await logActivity(
+          oldFace.pr_company_id ?? null,
+          "Face Templates",
+          "face_templates",
+          oldFace.template_id,
+          "DELETE",
+          oldFace,
+          null,
+          actorName,
+          oldFace.employee_id ?? (Number.isFinite(Number(employeeId)) ? Number(employeeId) : null),
+          "face_templates_activity_logs"
+        );
+      }
+    }
 
     return NextResponse.json({
       success: true,

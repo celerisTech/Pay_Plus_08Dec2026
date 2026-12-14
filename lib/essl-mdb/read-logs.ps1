@@ -304,8 +304,64 @@ try {
         } catch {}
     }
 
+    # Map DeviceId -> DeviceDirection from Devices table (e.g. 'altinout', 'inout', 'in', 'out')
+    $deviceDirectionMap = @{}
+    if ($existingTables.ContainsKey("Devices")) {
+        try {
+            $dCmd = $conn.CreateCommand()
+            $dCmd.CommandText = "SELECT DeviceId, DeviceDirection FROM [Devices]"
+            $dRdr = $dCmd.ExecuteReader()
+            while ($dRdr.Read()) {
+                if (-not $dRdr.IsDBNull(0)) {
+                    $dId = [int]$dRdr.GetValue(0)
+                    $dDir = if ($dRdr.IsDBNull(1)) { "" } else { $dRdr.GetValue(1).ToString().Trim().ToLower() }
+                    $deviceDirectionMap[$dId] = $dDir
+                }
+            }
+            $dRdr.Close()
+        } catch {}
+    }
+
+    function Parse-EsslDirectionToken([string]$raw) {
+        if (-not $raw) { return "" }
+        $s = $raw.Trim().ToLower()
+        if ($s -in @("in", "i", "0", "check-in", "checkin", "break-in", "ot-in")) { return "I" }
+        if ($s -in @("out", "o", "1", "check-out", "checkout", "break-out", "ot-out")) { return "O" }
+        return ""
+    }
+
+    function Resolve-EsslDeviceLogDirection([string]$directionVal, [string]$attDirVal, [string]$c4Val, [string]$c1Val, [string]$deviceDir) {
+        $d = Parse-EsslDirectionToken $directionVal
+        if ($d -ne "") { return $d }
+
+        $d = Parse-EsslDirectionToken $attDirVal
+        if ($d -ne "") { return $d }
+
+        # C4 stores the raw device punch state (0=IN, 1=OUT, 255=unspecified/AUTO).
+        # When C4 is 255/unspecified, fall through to C1 and Devices.DeviceDirection.
+        $c4Trim = if ($c4Val) { $c4Val.Trim() } else { "" }
+        $d = Parse-EsslDirectionToken $c4Trim
+        if ($d -ne "") { return $d }
+
+        # eTimeTrackLite writes a placeholder C1='out' when DeviceDirection='altinout'.
+        if ($deviceDir -ne "altinout") {
+            $d = Parse-EsslDirectionToken $c1Val
+            if ($d -ne "") { return $d }
+        }
+
+        if ($deviceDir -in @("in", "i")) { return "I" }
+        if ($deviceDir -in @("out", "o")) { return "O" }
+        return ""
+    }
+
     $attLogUserDates = New-Object System.Collections.Generic.HashSet[string]
-    if ($existingTables.ContainsKey("AttendanceLogs")) {
+    $attEntries = New-Object System.Collections.ArrayList
+    $spilledTargetDates = New-Object System.Collections.Generic.HashSet[string]
+    $attPunchDirByKeyTime = @{}
+    $attErrorMsg = ""
+    $hasAttTable = $existingTables.ContainsKey("AttendanceLogs")
+
+    if ($hasAttTable) {
         try {
             $statCmd = $conn.CreateCommand()
             $statCmd.CommandText = "SELECT COUNT(*), MAX(AttendanceDate) FROM [AttendanceLogs] WHERE Year(InTime) > 1900 OR Year(OutTime) > 1900"
@@ -318,11 +374,24 @@ try {
         } catch {}
 
         try {
+            $attColSchema = $conn.GetOleDbSchemaTable([System.Data.OleDb.OleDbSchemaGuid]::Columns, @($null, $null, "AttendanceLogs", $null))
+            $attCols = @{}
+            foreach ($colRow in $attColSchema.Rows) {
+                $cName = $colRow["COLUMN_NAME"].ToString()
+                $attCols[$cName.ToLower()] = $cName
+            }
+            $hasPunchRecordsCol = $attCols.ContainsKey("punchrecords")
+
+            # Include 1 day prior so an OutTime spilling from yesterday onto $FromDate is still detected.
+            $attFromLit = $from.AddDays(-1).ToString("yyyy-MM-dd HH:mm:ss")
             $aCmd = $conn.CreateCommand()
-            $aCmd.CommandText = "SELECT EmployeeId, AttendanceDate, InTime, OutTime FROM [AttendanceLogs] WHERE AttendanceDate >= #$fromLit# AND AttendanceDate < #$toLit# ORDER BY AttendanceDate, EmployeeId"
+            $attSelect = if ($hasPunchRecordsCol) {
+                "SELECT EmployeeId, AttendanceDate, InTime, OutTime, $($attCols['punchrecords']) FROM [AttendanceLogs]"
+            } else {
+                "SELECT EmployeeId, AttendanceDate, InTime, OutTime FROM [AttendanceLogs]"
+            }
+            $aCmd.CommandText = "$attSelect WHERE AttendanceDate >= #$attFromLit# AND AttendanceDate < #$toLit# ORDER BY AttendanceDate, EmployeeId"
             $aRdr = $aCmd.ExecuteReader()
-            $attInCount = 0
-            $attOutCount = 0
 
             while ($aRdr.Read()) {
                 $rawEmpId = if ($aRdr.IsDBNull(0)) { "" } else { $aRdr.GetValue(0).ToString().Trim() }
@@ -330,7 +399,23 @@ try {
                 if ($empCodeById.Count -gt 0 -and -not $empCodeById.ContainsKey($rawEmpId)) { continue }
 
                 $userId = if ($empCodeById.ContainsKey($rawEmpId)) { $empCodeById[$rawEmpId] } else { $rawEmpId }
+                $normU = ($userId -replace '^0+', '')
+                if ($normU -eq "") { $normU = $userId }
                 $attDateStr = if (-not $aRdr.IsDBNull(1)) { ([datetime]$aRdr.GetValue(1)).ToString("yyyy-MM-dd") } else { "" }
+
+                if ($hasPunchRecordsCol -and $attDateStr -ne "" -and -not $aRdr.IsDBNull(4)) {
+                    $prRaw = $aRdr.GetValue(4).ToString()
+                    if ($prRaw -ne "") {
+                        $prMatches = [regex]::Matches($prRaw, '(\d{1,2}):(\d{2})(?::\d{2})?\s*:\s*(in|out|i|o)\b', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+                        foreach ($m in $prMatches) {
+                            $hhmm = "$($m.Groups[1].Value.PadLeft(2, '0')):$($m.Groups[2].Value)"
+                            $tok = Parse-EsslDirectionToken $m.Groups[3].Value
+                            if ($tok -ne "") {
+                                $attPunchDirByKeyTime["$normU|$attDateStr|$hhmm"] = $tok
+                            }
+                        }
+                    }
+                }
 
                 $hasValidIn = $false
                 $inDt = [datetime]::MinValue
@@ -347,48 +432,36 @@ try {
                 }
 
                 # If OutTime spilled onto a different calendar date (e.g. next-day morning punch captured by eSSL),
-                # skip AttendanceLogs for this day so DeviceLogs provides the actual same-day punches (e.g. 08:46 & 18:47).
+                # skip AttendanceLogs for BOTH the source date and the target date so DeviceLogs supplies complete same-day punches for each.
                 $outCrossesDate = ($hasValidOut -and $attDateStr -ne "" -and $outDt.ToString("yyyy-MM-dd") -ne $attDateStr)
-                if ($outCrossesDate) { continue }
+                if ($outCrossesDate) {
+                    $spilledDateStr = $outDt.ToString("yyyy-MM-dd")
+                    [void]$spilledTargetDates.Add("$normU|$spilledDateStr")
+                    continue
+                }
+
+                # Ignore the lookback day itself after checking for spilled OutTimes
+                if ($attDateStr -ne "" -and $attDateStr -lt $FromDate) { continue }
 
                 if ($hasValidIn -or $hasValidOut) {
-                    if ($attDateStr -ne "") {
-                        [void]$attLogUserDates.Add("$userId|$attDateStr")
-                        $normU = ($userId -replace '^0+', '')
-                        if ($normU -ne "" -and $normU -ne $userId) {
-                            [void]$attLogUserDates.Add("$normU|$attDateStr")
-                        }
-                    }
-                }
-
-                if ($hasValidIn) {
-                    [void]$logs.Add(@{
-                        userId   = $userId
-                        logDate  = $inDt.ToString("yyyy-MM-dd HH:mm:ss")
-                        deviceId = 0
-                        inOut    = "I"
+                    [void]$attEntries.Add(@{
+                        userId      = $userId
+                        normKey     = "$normU|$attDateStr"
+                        attDateStr  = $attDateStr
+                        hasValidIn  = $hasValidIn
+                        inDt        = $inDt
+                        hasValidOut = $hasValidOut
+                        outDt       = $outDt
                     })
-                    $attInCount++
-                }
-
-                if ($hasValidOut -and (-not $hasValidIn -or $outDt -ne $inDt)) {
-                    [void]$logs.Add(@{
-                        userId   = $userId
-                        logDate  = $outDt.ToString("yyyy-MM-dd HH:mm:ss")
-                        deviceId = 0
-                        inOut    = "O"
-                    })
-                    $attOutCount++
                 }
             }
             $aRdr.Close()
-            [void]$tablesRead.Add("AttendanceLogs(IN=$attInCount,OUT=$attOutCount)")
         } catch {
-            [void]$tablesRead.Add("AttendanceLogs=ERROR:$($_.Exception.Message)")
+            $attErrorMsg = $_.Exception.Message
         }
     }
 
-    if ($wanted.Count -eq 0 -and $logs.Count -eq 0) {
+    if ($wanted.Count -eq 0 -and $attEntries.Count -eq 0 -and $attErrorMsg -eq "") {
         Write-Result @{
             success         = $true
             message         = "No monthly log tables exist for the selected range"
@@ -408,13 +481,45 @@ try {
         if ($ids) { $deviceFilter = " AND DeviceId IN ($ids)" }
     }
 
+    # Read raw DeviceLogs first so we can verify whether AttendanceLogs dropped any punches on each (userId, date)
+    $deviceRawRows = New-Object System.Collections.ArrayList
+    $deviceBoundsByKey = @{}
+    $deviceHasExplicitDirByKey = New-Object System.Collections.Generic.HashSet[string]
+    $deviceTableCounts = [ordered]@{}
+    $deviceTableErrors = @{}
+
     foreach ($table in $wanted) {
+        $deviceTableCounts[$table] = 0
         try {
+            $colSchema = $conn.GetOleDbSchemaTable([System.Data.OleDb.OleDbSchemaGuid]::Columns, @($null, $null, $table, $null))
+            $tableCols = @{}
+            foreach ($colRow in $colSchema.Rows) {
+                $cName = $colRow["COLUMN_NAME"].ToString()
+                $tableCols[$cName.ToLower()] = $cName
+            }
+
+            $selectCols = New-Object System.Collections.Generic.List[string]
+            [void]$selectCols.Add("UserId")
+            [void]$selectCols.Add("LogDate")
+            [void]$selectCols.Add("DeviceId")
+            $hasDirectionCol = $tableCols.ContainsKey("direction")
+            $hasAttDirCol = $tableCols.ContainsKey("attdirection")
+            $hasC1Col = $tableCols.ContainsKey("c1")
+            $hasC4Col = $tableCols.ContainsKey("c4")
+            if ($hasDirectionCol) { [void]$selectCols.Add($tableCols["direction"]) }
+            if ($hasAttDirCol) { [void]$selectCols.Add($tableCols["attdirection"]) }
+            if ($hasC1Col) { [void]$selectCols.Add($tableCols["c1"]) }
+            if ($hasC4Col) { [void]$selectCols.Add($tableCols["c4"]) }
+
             $cmd = $conn.CreateCommand()
-            $cmd.CommandText = "SELECT UserId, LogDate, DeviceId FROM [$table] WHERE LogDate >= #$fromLit# AND LogDate < #$toLit#$deviceFilter ORDER BY LogDate"
+            $cmd.CommandText = "SELECT $($selectCols -join ', ') FROM [$table] WHERE LogDate >= #$fromLit# AND LogDate < #$toLit#$deviceFilter ORDER BY LogDate"
             $rdr = $cmd.ExecuteReader()
 
-            $count = 0
+            $idxDir = if ($hasDirectionCol) { $rdr.GetOrdinal($tableCols["direction"]) } else { -1 }
+            $idxAttDir = if ($hasAttDirCol) { $rdr.GetOrdinal($tableCols["attdirection"]) } else { -1 }
+            $idxC1 = if ($hasC1Col) { $rdr.GetOrdinal($tableCols["c1"]) } else { -1 }
+            $idxC4 = if ($hasC4Col) { $rdr.GetOrdinal($tableCols["c4"]) } else { -1 }
+
             while ($rdr.Read()) {
                 $userId = if ($rdr.IsDBNull(0)) { "" } else { $rdr.GetValue(0).ToString().Trim() }
                 if ($userId -eq "") { continue }
@@ -422,22 +527,115 @@ try {
                 $logDate = $rdr.GetDateTime(1)
                 $logDateYmd = $logDate.ToString("yyyy-MM-dd")
                 $normUserId = ($userId -replace '^0+', '')
-                # Prefer exact AttendanceLogs IN/OUT whenever AttendanceLogs already has punches for this (userId, date)
-                if ($attLogUserDates.Contains("$userId|$logDateYmd") -or ($normUserId -ne "" -and $attLogUserDates.Contains("$normUserId|$logDateYmd"))) { continue }
-
+                if ($normUserId -eq "") { $normUserId = $userId }
+                $key = "$normUserId|$logDateYmd"
                 $deviceId = if ($rdr.IsDBNull(2)) { 0 } else { [int]$rdr.GetValue(2) }
 
-                [void]$logs.Add(@{
+                $dirVal = if ($idxDir -ge 0 -and -not $rdr.IsDBNull($idxDir)) { $rdr.GetValue($idxDir).ToString() } else { "" }
+                $attDirVal = if ($idxAttDir -ge 0 -and -not $rdr.IsDBNull($idxAttDir)) { $rdr.GetValue($idxAttDir).ToString() } else { "" }
+                $c1Val = if ($idxC1 -ge 0 -and -not $rdr.IsDBNull($idxC1)) { $rdr.GetValue($idxC1).ToString() } else { "" }
+                $c4Val = if ($idxC4 -ge 0 -and -not $rdr.IsDBNull($idxC4)) { $rdr.GetValue($idxC4).ToString() } else { "" }
+                $devDirSetting = if ($deviceDirectionMap.ContainsKey($deviceId)) { $deviceDirectionMap[$deviceId] } else { "" }
+                $resolvedInOut = Resolve-EsslDeviceLogDirection $dirVal $attDirVal $c4Val $c1Val $devDirSetting
+                if ($resolvedInOut -eq "") {
+                    $logHHmm = $logDate.ToString("HH:mm")
+                    $kt = "$key|$logHHmm"
+                    if ($attPunchDirByKeyTime.ContainsKey($kt)) {
+                        $resolvedInOut = $attPunchDirByKeyTime[$kt]
+                    }
+                }
+
+                if ($resolvedInOut -ne "") {
+                    [void]$deviceHasExplicitDirByKey.Add($key)
+                }
+
+                if (-not $deviceBoundsByKey.ContainsKey($key)) {
+                    $deviceBoundsByKey[$key] = @{ min = $logDate; max = $logDate }
+                } else {
+                    if ($logDate -lt $deviceBoundsByKey[$key].min) { $deviceBoundsByKey[$key].min = $logDate }
+                    if ($logDate -gt $deviceBoundsByKey[$key].max) { $deviceBoundsByKey[$key].max = $logDate }
+                }
+
+                [void]$deviceRawRows.Add(@{
+                    table    = $table
+                    key      = $key
                     userId   = $userId
                     logDate  = $logDate.ToString("yyyy-MM-dd HH:mm:ss")
                     deviceId = $deviceId
+                    inOut    = $resolvedInOut
                 })
-                $count++
             }
             $rdr.Close()
-            [void]$tablesRead.Add("$table=$count")
         } catch {
-            [void]$tablesRead.Add("$table=ERROR:$($_.Exception.Message)")
+            $deviceTableErrors[$table] = $_.Exception.Message
+        }
+    }
+
+    if ($hasAttTable) {
+        if ($attErrorMsg -ne "") {
+            [void]$tablesRead.Add("AttendanceLogs=ERROR:$attErrorMsg")
+        } else {
+            $attInCount = 0
+            $attOutCount = 0
+            foreach ($entry in $attEntries) {
+                $key = $entry.normKey
+                if ($entry.attDateStr -ne "" -and $spilledTargetDates.Contains($key)) { continue }
+                # If DeviceLogs has explicit punch directions (e.g. IN/IN or OUT/IN), always use DeviceLogs directly
+                if ($entry.attDateStr -ne "" -and $deviceHasExplicitDirByKey.Contains($key)) { continue }
+
+                # If DeviceLogs has punches outside AttendanceLogs' [InTime, OutTime] window (e.g. an early morning punch
+                # that eSSL reassigned to the previous day), prefer DeviceLogs so no punch is lost.
+                if ($entry.attDateStr -ne "" -and $deviceBoundsByKey.ContainsKey($key)) {
+                    $attMin = if ($entry.hasValidIn) { $entry.inDt } else { $entry.outDt }
+                    $attMax = if ($entry.hasValidOut) { $entry.outDt } else { $entry.inDt }
+                    $bounds = $deviceBoundsByKey[$key]
+                    if ($bounds.min -lt $attMin -or $bounds.max -gt $attMax) { continue }
+                }
+
+                if ($entry.attDateStr -ne "") {
+                    [void]$attLogUserDates.Add($key)
+                }
+
+                if ($entry.hasValidIn) {
+                    [void]$logs.Add(@{
+                        userId   = $entry.userId
+                        logDate  = $entry.inDt.ToString("yyyy-MM-dd HH:mm:ss")
+                        deviceId = 0
+                        inOut    = "I"
+                    })
+                    $attInCount++
+                }
+
+                if ($entry.hasValidOut -and (-not $entry.hasValidIn -or $entry.outDt -ne $entry.inDt)) {
+                    [void]$logs.Add(@{
+                        userId   = $entry.userId
+                        logDate  = $entry.outDt.ToString("yyyy-MM-dd HH:mm:ss")
+                        deviceId = 0
+                        inOut    = "O"
+                    })
+                    $attOutCount++
+                }
+            }
+            [void]$tablesRead.Add("AttendanceLogs(IN=$attInCount,OUT=$attOutCount)")
+        }
+    }
+
+    foreach ($row in $deviceRawRows) {
+        if ($attLogUserDates.Contains($row.key)) { continue }
+        [void]$logs.Add(@{
+            userId   = $row.userId
+            logDate  = $row.logDate
+            deviceId = $row.deviceId
+            inOut    = $row.inOut
+        })
+        $deviceTableCounts[$row.table] = [int]$deviceTableCounts[$row.table] + 1
+    }
+
+    foreach ($table in $wanted) {
+        if ($deviceTableErrors.ContainsKey($table)) {
+            [void]$tablesRead.Add("$table=ERROR:$($deviceTableErrors[$table])")
+        } else {
+            [void]$tablesRead.Add("$table=$($deviceTableCounts[$table])")
         }
     }
 

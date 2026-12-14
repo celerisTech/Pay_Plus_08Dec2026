@@ -301,48 +301,56 @@ function EmployeeInfoCard({ payrollData }: { payrollData: PayrollDetails }) {
     const fullName = formatEmployeeName(payrollData.pr_first_name, payrollData.pr_middle_name, payrollData.pr_last_name);
     return (
         <div className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden">
-            <div className="bg-[#0e2c4d] text-white px-4 py-3 font-semibold text-sm sm:text-base flex items-center gap-2.5">
-                <IdCard className="w-5 h-5 text-white" />
-                <span>Employee Information</span>
+            <div className="bg-[#0e2c4d] text-white px-3 py-1.5 font-semibold text-xs sm:text-sm flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                    <IdCard className="w-4 h-4 text-white" />
+                    <span>Employee Information</span>
+                </div>
+                {payrollData.pr_company_name && (
+                    <span className="text-[11px] font-medium text-blue-100 flex items-center gap-1">
+                        <Building2 className="w-3.5 h-3.5 text-blue-200" />
+                        {payrollData.pr_company_name}
+                    </span>
+                )}
             </div>
-            <div className="p-4 sm:p-5 bg-white">
+            <div className="px-2.5 py-1.5 bg-white">
                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-6 divide-y sm:divide-y-0 xl:divide-x divide-gray-200">
-                    <div className="flex items-center gap-3 px-3 py-2">
+                    <div className="flex items-center gap-2 px-2 py-0.5">
                         <IdCard className="w-5 h-5 text-gray-500 flex-shrink-0" />
                         <div>
                             <p className="text-xs text-gray-500 font-medium">Employee ID</p>
                             <p className="font-bold text-gray-900 mt-0.5">{payrollData.pr_employee_id}</p>
                         </div>
                     </div>
-                    <div className="flex items-center gap-3 px-3 py-2">
+                    <div className="flex items-center gap-2 px-2 py-0.5">
                         <User className="w-5 h-5 text-gray-500 flex-shrink-0" />
                         <div>
                             <p className="text-xs text-gray-500 font-medium">Employee Name</p>
                             <p className="font-bold text-gray-900 mt-0.5 uppercase">{fullName || 'N/A'}</p>
                         </div>
                     </div>
-                    <div className="flex items-center gap-3 px-3 py-2">
+                    <div className="flex items-center gap-2 px-2 py-0.5">
                         <Layers className="w-5 h-5 text-gray-500 flex-shrink-0" />
                         <div>
                             <p className="text-xs text-gray-500 font-medium">Department</p>
                             <p className="font-bold text-gray-900 mt-0.5">{payrollData.pr_department_name || 'N/A'}</p>
                         </div>
                     </div>
-                    <div className="flex items-center gap-3 px-3 py-2">
+                    <div className="flex items-center gap-2 px-2 py-0.5">
                         <Network className="w-5 h-5 text-gray-500 flex-shrink-0" />
                         <div>
                             <p className="text-xs text-gray-500 font-medium">Sub Department</p>
                             <p className="font-bold text-gray-900 mt-0.5">{payrollData.pr_subcategory_name || 'N/A'}</p>
                         </div>
                     </div>
-                    <div className="flex items-center gap-3 px-3 py-2">
+                    <div className="flex items-center gap-2 px-2 py-0.5">
                         <Briefcase className="w-5 h-5 text-gray-500 flex-shrink-0" />
                         <div>
                             <p className="text-xs text-gray-500 font-medium">Designation</p>
                             <p className="font-bold text-gray-900 mt-0.5">{payrollData.pr_designation_name || 'N/A'}</p>
                         </div>
                     </div>
-                    <div className="flex items-center gap-3 px-3 py-2">
+                    <div className="flex items-center gap-2 px-2 py-0.5">
                         <CreditCard className="w-5 h-5 text-gray-500 flex-shrink-0" />
                         <div>
                             <p className="text-xs text-gray-500 font-medium">PAN Number</p>
@@ -350,13 +358,6 @@ function EmployeeInfoCard({ payrollData }: { payrollData: PayrollDetails }) {
                         </div>
                     </div>
                 </div>
-                {payrollData.pr_company_name && (
-                    <div className="mt-3 pt-3 border-t border-gray-100 flex items-center gap-2 text-xs text-gray-500 px-3">
-                        <Building2 className="w-4 h-4 text-gray-400" />
-                        <span>Company:</span>
-                        <span className="font-semibold text-gray-800">{payrollData.pr_company_name}</span>
-                    </div>
-                )}
             </div>
         </div>
     );
@@ -366,9 +367,10 @@ interface AttendanceSummaryCardProps {
     payrollData: PayrollDetails;
     month: string;
     includeOT?: boolean;
+    dailyRecords?: any[];
 }
 
-function AttendanceSummaryCard({ payrollData, month, includeOT = true }: AttendanceSummaryCardProps) {
+function AttendanceSummaryCard({ payrollData, month, includeOT = true, dailyRecords = [] }: AttendanceSummaryCardProps) {
     const totalWorkingDays = toNum(payrollData.pr_total_working_days);
     const presentDays = toNum(payrollData.pr_present_days);
     const halfDays = toNum(payrollData.pr_half_days ?? payrollData.attendanceSummary?.halfDays);
@@ -420,8 +422,8 @@ function AttendanceSummaryCard({ payrollData, month, includeOT = true }: Attenda
 
     return (
         <div className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden">
-            <div className="bg-[#0e2c4d] text-white px-4 py-3 font-semibold text-sm sm:text-base flex items-center gap-2.5">
-                <CalendarCheck className="w-5 h-5 text-white" />
+            <div className="bg-[#0e2c4d] text-white px-3 py-1.5 font-semibold text-xs sm:text-sm flex items-center gap-2">
+                <CalendarCheck className="w-4 h-4 text-white" />
                 <span>Attendance Summary - {formatMonth(month)}</span>
                 {isHourly ? (
                     <span className="px-2.5 py-0.5 text-xs bg-amber-100 text-amber-800 font-semibold rounded-full border border-amber-200 ml-2">
@@ -437,10 +439,10 @@ function AttendanceSummaryCard({ payrollData, month, includeOT = true }: Attenda
                     </span>
                 ) : null}
             </div>
-            <div className="p-4 sm:p-5 bg-white">
-                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-4 xl:grid-cols-8 gap-3">
+            <div className="p-2 sm:p-2.5 bg-white">
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-4 xl:grid-cols-8 gap-2">
                     {/* Working Days */}
-                    <div className="flex items-center gap-3 p-3 bg-gray-50/80 rounded-xl border border-gray-100">
+                    <div className="flex items-center gap-2 px-2 py-1.5 bg-gray-50/80 rounded-lg border border-gray-100">
                         <Calendar className="w-5 h-5 text-gray-500 flex-shrink-0" />
                         <div>
                             <p className="text-xs text-gray-500 font-semibold uppercase tracking-wider">Working Days</p>
@@ -527,6 +529,116 @@ function AttendanceSummaryCard({ payrollData, month, includeOT = true }: Attenda
                         </div>
                     )}
                 </div>
+
+                {/* Daily Breakdown Grid */}
+                {(() => {
+                    const isRange = month.includes(' to ');
+                    let startStr = '';
+                    let endStr = '';
+                    if (isRange) {
+                        const [s, e] = month.split(' to ').map((v) => v.trim());
+                        startStr = s;
+                        endStr = e;
+                    } else if (/^\d{4}-\d{2}$/.test(month)) {
+                        const [y, m] = month.split('-').map(Number);
+                        const lastDay = new Date(y, m, 0).getDate();
+                        startStr = `${month}-01`;
+                        endStr = `${month}-${String(lastDay).padStart(2, '0')}`;
+                    }
+                    if (!startStr || !endStr) return null;
+
+                    const recordByDate = new Map<string, any>();
+                    dailyRecords.forEach((r) => {
+                        const d = String(r.pr_attendance_date || r.date || '').slice(0, 10);
+                        if (d) recordByDate.set(d, r);
+                    });
+
+                    const days: { dateStr: string; dayNum: number; weekday: string; code: string; cls: string; title: string }[] = [];
+                    const weekdayLabels = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+                    const todayIso = new Date().toLocaleDateString('en-CA');
+                    const cur = new Date(`${startStr}T00:00:00`);
+                    const end = new Date(`${endStr}T00:00:00`);
+
+                    while (cur <= end) {
+                        const y = cur.getFullYear();
+                        const m = String(cur.getMonth() + 1).padStart(2, '0');
+                        const d = String(cur.getDate()).padStart(2, '0');
+                        const dateStr = `${y}-${m}-${d}`;
+                        const weekday = weekdayLabels[cur.getDay()];
+                        const rec = recordByDate.get(dateStr);
+                        const st = String(rec?.pr_status || rec?.status || '').toUpperCase().trim();
+
+                        let code = '-';
+                        let cls = 'bg-gray-50 text-gray-500 border-gray-200';
+                        let title = `${dateStr}: Not Recorded`;
+
+                        if (st === 'PRESENT') {
+                            code = 'P';
+                            cls = 'bg-emerald-50 text-emerald-700 border-emerald-200';
+                            title = `${dateStr}: Present`;
+                        } else if (st === 'OD' || st === 'ON_DUTY') {
+                            code = 'OD';
+                            cls = 'bg-purple-50 text-purple-700 border-purple-200';
+                            title = `${dateStr}: On Duty`;
+                        } else if (st === 'WEEK_OFF' || st === 'WEEK-OFF' || st === 'WO' || st === 'WEEKOFF') {
+                            code = 'WO';
+                            cls = 'bg-sky-50 text-sky-700 border-sky-200';
+                            title = `${dateStr}: Week-Off`;
+                        } else if (st === 'HALF_DAY') {
+                            code = 'HD';
+                            cls = 'bg-amber-50 text-amber-700 border-amber-200';
+                            title = `${dateStr}: Half-Day`;
+                        } else if (st === 'HOLIDAY' || st === 'H') {
+                            code = 'H';
+                            cls = 'bg-indigo-50 text-indigo-700 border-indigo-200';
+                            title = `${dateStr}: Holiday`;
+                        } else if (st.includes('LEAVE') || st === 'CL' || st === 'SL' || st === 'EL' || st === 'PL') {
+                            code = 'L';
+                            cls = 'bg-yellow-50 text-yellow-700 border-yellow-200';
+                            title = `${dateStr}: ${rec?.pr_status || 'Leave'}`;
+                        } else if (st === 'ABSENT' || st.includes('MISSED')) {
+                            code = 'A';
+                            cls = 'bg-rose-50 text-rose-700 border-rose-200';
+                            title = `${dateStr}: ${rec?.pr_status || 'Absent'}`;
+                        } else if (dateStr > todayIso) {
+                            code = '-';
+                            cls = 'bg-gray-50 text-gray-400 border-gray-200';
+                        }
+
+                        days.push({ dateStr, dayNum: cur.getDate(), weekday, code, cls, title });
+                        cur.setDate(cur.getDate() + 1);
+                    }
+
+                    return (
+                        <div className="mt-2 pt-2 border-t border-gray-200">
+                            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                                <span className="text-xs font-bold uppercase tracking-wider text-gray-500">
+                                    Daily Breakdown - {formatMonth(month)}
+                                </span>
+                                <div className="flex flex-wrap items-center gap-3 text-xs text-gray-600 font-medium">
+                                    <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-emerald-200 inline-block" /> Present</span>
+                                    <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-purple-200 inline-block" /> On Duty</span>
+                                    <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-sky-200 inline-block" /> Week-Off</span>
+                                    <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-rose-200 inline-block" /> Absent</span>
+                                    <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-yellow-200 inline-block" /> Leave</span>
+                                    <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-amber-200 inline-block" /> Half-Day</span>
+                                    <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-indigo-200 inline-block" /> Holiday</span>
+                                </div>
+                            </div>
+                            <div className="overflow-x-auto">
+                                <div className="grid gap-0 min-w-[760px]" style={{ gridTemplateColumns: `repeat(${days.length}, minmax(0, 1fr))` }}>
+                                    {days.map((d) => (
+                                        <div key={d.dateStr} title={d.title} className={`border ${d.cls} text-center py-0.5 px-0.5`}>
+                                            <div className="text-[11px] font-bold leading-tight">{d.dayNum}</div>
+                                            <div className="text-[10px] font-semibold leading-tight opacity-85">{d.weekday}</div>
+                                            <div className="mt-1 pt-1 border-t border-current/15 text-xs font-extrabold">{d.code}</div>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        </div>
+                    );
+                })()}
             </div>
         </div>
     );
@@ -916,6 +1028,7 @@ export default function PayrollViewPage() {
 
     const [loading, setLoading] = useState(true);
     const [payrollData, setPayrollData] = useState<PayrollDetails | null>(null);
+    const [dailyRecords, setDailyRecords] = useState<any[]>([]);
     const [exporting, setExporting] = useState(false);
     const [selectedMonthsCount, setSelectedMonthsCount] = useState<number>(1);
     const [includeAdvanceGiven, setIncludeAdvanceGiven] = useState(
@@ -954,6 +1067,35 @@ export default function PayrollViewPage() {
             const result = await response.json();
             if (result.success) {
                 setPayrollData(result.data);
+                // Fetch daily attendance breakdown for the selected month/range
+                try {
+                    let fromDate = '';
+                    let toDate = '';
+                    if (month.includes(' to ')) {
+                        const [s, e] = month.split(' to ').map((v: string) => v.trim());
+                        fromDate = s;
+                        toDate = e;
+                    } else if (/^\d{4}-\d{2}$/.test(month)) {
+                        const [y, m] = month.split('-').map(Number);
+                        const lastDay = new Date(y, m, 0).getDate();
+                        fromDate = `${month}-01`;
+                        toDate = `${month}-${String(lastDay).padStart(2, '0')}`;
+                    }
+                    if (fromDate && toDate) {
+                        const cId = result.data?.pr_company_id || '';
+                        const attEmpId = result.data?.pr_employee_id || employeeId;
+                        const attRes = await authenticatedFetch(
+                            `/api/attendance?employeeId=${encodeURIComponent(String(attEmpId))}&startDate=${fromDate}&endDate=${toDate}${cId ? `&companyId=${cId}` : ''}`
+                        );
+                        if (attRes.ok) {
+                            const attJson = await attRes.json();
+                            const rows = Array.isArray(attJson) ? attJson : (attJson.records || attJson.data || attJson.attendance || []);
+                            setDailyRecords(rows);
+                        }
+                    }
+                } catch {
+                    // Non-fatal: daily breakdown grid falls back to '-' if attendance fetch fails
+                }
             } else {
                 showMessage(result.message || 'Payroll not found', 'error');
             }
@@ -1089,7 +1231,7 @@ export default function PayrollViewPage() {
                     setIncludeAdvanceDeduction={setIncludeAdvanceDeduction}
                 />
                 <EmployeeInfoCard payrollData={payrollData} />
-                <AttendanceSummaryCard payrollData={payrollData} month={month} includeOT={includeOT} />
+                <AttendanceSummaryCard payrollData={payrollData} month={month} includeOT={includeOT} dailyRecords={dailyRecords} />
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
                     <EarningsCard
                         payrollData={payrollData}

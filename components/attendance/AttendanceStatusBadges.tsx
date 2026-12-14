@@ -240,8 +240,8 @@ export function DayBox({
     OD: 'bg-purple-100/90 text-purple-800 border border-purple-300 font-bold',
     ON_DUTY: 'bg-purple-100/90 text-purple-800 border border-purple-300 font-bold',
     'On Duty': 'bg-purple-100/90 text-purple-800 border border-purple-300 font-bold',
-    H: 'bg-indigo-100/90 text-indigo-800 border border-indigo-200',
-    HOLIDAY: 'bg-indigo-100/90 text-indigo-800 border border-indigo-200',
+    H: 'bg-fuchsia-100/90 text-fuchsia-800 border border-fuchsia-300 font-bold',
+    HOLIDAY: 'bg-fuchsia-100/90 text-fuchsia-800 border border-fuchsia-300 font-bold',
     HD: 'bg-orange-100/90 text-orange-800 border border-orange-200',
     HALF_DAY: 'bg-orange-100/90 text-orange-800 border border-orange-200',
     MISSED: 'bg-pink-200/90 text-pink-900 border border-pink-300 font-black',
@@ -285,6 +285,15 @@ export function DayBox({
     upperStatus === 'WEEKLY OFF' ||
     upperStatus === 'WO' ||
     isAllocatedOff;
+  const isOnDuty = upperStatus === 'OD' || upperStatus === 'ON_DUTY' || upperStatus === 'ON DUTY';
+  const formatDynamicLeaveCode = (raw: string) => {
+    const cleaned = raw.trim().toUpperCase();
+    if (!cleaned) return '';
+    if (cleaned.length <= 3 && !cleaned.includes(' ') && !cleaned.includes('_')) return cleaned;
+    const parts = cleaned.split(/[\s_]+/).filter(Boolean);
+    if (parts.length >= 2) return parts.map((p) => p[0]).join('').slice(0, 3);
+    return cleaned.slice(0, 2);
+  };
   const currentStatus = isMissedStatus
     ? 'M'
     : upperStatus === 'NOT_MARKED'
@@ -299,13 +308,15 @@ export function DayBox({
               ? 'HD'
               : isWeekOff
                 ? 'WO'
-                : (status || '').charAt(0).toUpperCase();
+                : isOnDuty
+                  ? 'OD'
+                  : formatDynamicLeaveCode(status || '');
 
   return (
     <div
       title={boxTitle}
       className={`flex flex-col items-center border-r border-gray-300 last:border-r-0 flex-1 min-w-[28px] max-w-[45px] py-1 ${
-        colorMap[status] || colorMap[upperStatus] || 'bg-[#eef0f2] text-gray-500'
+        colorMap[status] || colorMap[upperStatus] || colorMap[currentStatus] || 'bg-[#eef0f2] text-gray-500'
       }`}
     >
       <span className="text-[12px] font-bold opacity-70">{format(day, 'd')}</span>
@@ -379,10 +390,10 @@ export function WeekDayStatusIcon({
   if (upperStatus === 'HOLIDAY' || upperStatus === 'H') {
     return (
       <div
-        className="mx-auto w-7 h-7 rounded-full border-[1.5px] border-indigo-500 bg-indigo-50 flex items-center justify-center shadow-sm"
+        className="mx-auto w-7 h-7 rounded-full border-[1.5px] border-fuchsia-500 bg-fuchsia-50 flex items-center justify-center shadow-sm"
         title={detail || 'Holiday'}
       >
-        <span className="text-[12px] font-black text-indigo-700">H</span>
+        <span className="text-[12px] font-black text-fuchsia-700">H</span>
       </div>
     );
   }
@@ -424,13 +435,28 @@ export function WeekDayStatusIcon({
     );
   }
 
+  const isOnDuty = upperStatus === 'OD' || upperStatus === 'ON_DUTY' || upperStatus === 'ON DUTY';
+  const cleaned = (status || '').trim().toUpperCase();
+  const parts = cleaned.split(/[\s_]+/).filter(Boolean);
+  const badgeLabel = isOnDuty
+    ? 'OD'
+    : cleaned.length <= 3 && parts.length === 1
+      ? cleaned
+      : parts.length >= 2
+        ? parts.map((p) => p[0]).join('').slice(0, 3)
+        : cleaned.slice(0, 2);
+
+  const badgeClasses = isOnDuty
+    ? 'border-purple-500 bg-white text-purple-500'
+    : 'border-amber-500 bg-amber-50 text-amber-700';
+
   return (
     <div
-      className="mx-auto w-7 h-7 rounded-full border-[1.5px] border-purple-500 flex items-center justify-center bg-white shadow-sm"
+      className={`mx-auto w-7 h-7 rounded-full border-[1.5px] flex items-center justify-center shadow-sm ${badgeClasses}`}
       title={status}
     >
-      <span className="text-[12px] font-black text-purple-500">
-        {status.substring(0, 1).toUpperCase()}
+      <span className="text-[12px] font-black">
+        {badgeLabel}
       </span>
     </div>
   );

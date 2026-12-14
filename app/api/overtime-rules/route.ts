@@ -20,6 +20,23 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const companyId = searchParams.get('companyId');
     const employeeId = searchParams.get('employeeId');
+    const historyEmployeeId = searchParams.get('historyEmployeeId');
+
+    if (historyEmployeeId) {
+        try {
+            const [logs] = await pool.query<RowDataPacket[]>(
+                `SELECT *
+                 FROM pr_employee_master_activity_logs
+                 WHERE (pr_employee_id = ? OR record_id = ?)
+                   AND module_name = 'Overtime Rules'
+                 LIMIT 50`,
+                [historyEmployeeId, String(historyEmployeeId)]
+            ).catch(() => [[] as RowDataPacket[]]);
+            return Response.json({ success: true, activityLogs: logs });
+        } catch {
+            return Response.json({ success: true, activityLogs: [] });
+        }
+    }
 
     try {
         let query = `
@@ -204,6 +221,16 @@ export async function POST(req: NextRequest) {
             if (existing.length > 0) {
                 skippedCount++;
                 continue; // Skip if exists for this effective date
+            }
+
+            // When creating a new active company-wide rule, mark existing active company-wide rules as inactive
+            if (!empId && !isFutureRule) {
+                await pool.query(
+                    `UPDATE pr_overtime_rules
+                     SET pr_is_active = 0
+                     WHERE pr_company_id = ? AND pr_employee_id IS NULL AND pr_attendance_id IS NULL AND pr_is_active = 1`,
+                    [pr_company_id]
+                );
             }
 
             // Insert new rule

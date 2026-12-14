@@ -8,6 +8,7 @@ import {
   type UnmappedPunchRecord,
   type UnmappedUserSummary,
 } from '@/lib/biometric-device/employee-matcher';
+import { resolveBiometricPunchLogicalShift, shiftYMD } from '@/lib/shift-attendance';
 import type {
   AnalysisResult, DeviceEventLog, DeviceLog, DeviceUser, EmployeeComparison, EmployeeIssue, LogAnalysisRow,
 } from './types';
@@ -631,6 +632,20 @@ export async function importLogs(opts: LogImportOptions): Promise<LogImportResul
       await conn.rollback();
       throw err;
     }
+
+    if (result.affectedDays.length > 0) {
+      try {
+        const { syncFaceAttendance } = await import('@/lib/face-attendance-sync');
+        await syncFaceAttendance({
+          companyId: opts.companyId,
+          fromDate: result.affectedDays[0],
+          toDate: result.affectedDays[result.affectedDays.length - 1],
+          forceReconcile: true,
+        });
+      } catch (faceErr: any) {
+        console.warn('[Find Device Import] Face attendance re-merge warning:', faceErr?.message);
+      }
+    }
     return result;
   });
 }
@@ -655,18 +670,74 @@ async function upsertDailyAttendance(conn: DBConnection, companyId: number, ctx:
   const nowStr = new Date().toISOString().slice(0, 19).replace('T', ' ');
   let updated = 0;
 
+  // Load active shift assignments so cross-midnight night-shift morning punches pair onto previous night shift date
+  const shiftsByEmp = new Map<number, any[]>();
+  try {
+    const [shiftRows] = await conn.query<any[]>(
+      `SELECT sa.pr_employee_id,
+              DATE_FORMAT(sa.pr_from_date, '%Y-%m-%d') AS pr_from_date,
+              DATE_FORMAT(sa.pr_to_date, '%Y-%m-%d') AS pr_to_date,
+              s.pr_start_time, s.pr_end_time, s.pr_is_night_shift,
+              s.pr_is_saturday_short_day, s.pr_short_days,
+              s.pr_saturday_start_time, s.pr_saturday_end_time,
+              e.pr_employee_id AS matched_biz_id
+       FROM pr_shift_assignment sa
+       INNER JOIN pr_shift_master s ON sa.pr_shift_id = s.pr_shift_id
+       INNER JOIN pr_employee_master e ON (sa.pr_employee_id = e.id OR sa.pr_employee_id = e.pr_employee_id)
+       WHERE e.pr_company_id = ? AND sa.pr_is_active = 1 AND s.pr_is_active = 1
+       ORDER BY sa.pr_from_date DESC`,
+      [companyId],
+    );
+    for (const sr of shiftRows || []) {
+      const k = Number(sr.matched_biz_id || sr.pr_employee_id);
+      if (!shiftsByEmp.has(k)) shiftsByEmp.set(k, []);
+      shiftsByEmp.get(k)!.push(sr);
+    }
+  } catch {}
+  const getEmpShiftForDate = (empId: number, dStr: string) =>
+    (shiftsByEmp.get(empId) || []).find((sa) => (!sa.pr_from_date || sa.pr_from_date <= dStr) && (!sa.pr_to_date || dStr <= sa.pr_to_date)) || null;
+
+  const prevMinDay = shiftYMD(minDay, -1);
+
   for (let i = 0; i < empIds.length; i += 200) {
     const ids = empIds.slice(i, i + 200);
-    const [agg] = await conn.query<{ employee_id: number; d: string; first_in: string; last_out: string; cnt: number }[]>(
-      `SELECT employee_id, DATE(log_time) AS d, MIN(log_time) AS first_in, MAX(log_time) AS last_out, COUNT(*) AS cnt
+    const [rawLogs] = await conn.query<{ employee_id: number; d: string; t: string; log_str: string }[]>(
+      `SELECT employee_id,
+              DATE_FORMAT(log_time, '%Y-%m-%d') AS d,
+              TIME_FORMAT(log_time, '%H:%i:%s') AS t,
+              DATE_FORMAT(log_time, '%Y-%m-%d %H:%i:%s') AS log_str
        FROM biometric_logs
-       WHERE pr_company_id = ? AND employee_id IN (?) AND log_time >= ? AND log_time < DATE_ADD(?, INTERVAL 1 DAY)
-       GROUP BY employee_id, DATE(log_time)`,
+       WHERE pr_company_id = ? AND employee_id IN (?) AND log_time >= ? AND log_time < DATE_ADD(?, INTERVAL 2 DAY)
+       ORDER BY log_time ASC`,
       [companyId, ids, minDay, maxDay],
     );
+
+    const grouped = new Map<string, { employee_id: number; d: string; times: string[]; cnt: number }>();
+    const expandedWanted = new Set(wanted);
+    for (const row of rawLogs) {
+      const empId = Number(row.employee_id);
+      const origDay = String(row.d).slice(0, 10);
+      const t = String(row.t);
+      const logical = resolveBiometricPunchLogicalShift({
+        punchDate: origDay,
+        punchTime: t,
+        getShiftForDate: (dStr) => getEmpShiftForDate(empId, dStr),
+      });
+      if (logical.isSpilloverFromPrevNight && wanted.has(`${empId}|${origDay}`)) {
+        expandedWanted.add(`${empId}|${logical.attendanceDate}`);
+      }
+      const key = `${empId}|${logical.attendanceDate}`;
+      if (!grouped.has(key)) {
+        grouped.set(key, { employee_id: empId, d: logical.attendanceDate, times: [], cnt: 0 });
+      }
+      const bucket = grouped.get(key)!;
+      bucket.times.push(String(row.log_str));
+      bucket.cnt += 1;
+    }
+
     const [current] = await conn.query<{ pr_employee_id: number; pr_attendance_date: string; pr_status: string | null }[]>(
       'SELECT pr_employee_id, pr_attendance_date, pr_status FROM pr_attendance WHERE pr_company_id = ? AND pr_employee_id IN (?) AND pr_attendance_date BETWEEN ? AND ?',
-      [companyId, ids, minDay, maxDay],
+      [companyId, ids, prevMinDay, maxDay],
     );
     const existingDaySet = new Set(
       current.map((c) => `${c.pr_employee_id}|${String(c.pr_attendance_date).slice(0, 10)}`),
@@ -676,21 +747,24 @@ async function upsertDailyAttendance(conn: DBConnection, companyId: number, ctx:
     );
 
     const rows: (string | number | null)[][] = [];
-    for (const a of agg) {
-      const day = String(a.d).slice(0, 10);
+    for (const a of grouped.values()) {
+      const day = a.d;
       const key = `${Number(a.employee_id)}|${day}`;
       const emp = ctx.byEmployeeId.get(Number(a.employee_id));
-      if (!wanted.has(key) || protectedDays.has(key) || !emp) continue;
+      if (!expandedWanted.has(key) || protectedDays.has(key) || !emp) continue;
       if (emp.pr_date_of_joining && day < String(emp.pr_date_of_joining).slice(0, 10)) continue;
 
-      const cnt = Number(a.cnt);
-      const first = new Date(String(a.first_in).replace(' ', 'T'));
-      const last = new Date(String(a.last_out).replace(' ', 'T'));
+      const sortedTimes = a.times.slice().sort();
+      const firstStr = sortedTimes[0];
+      const lastStr = sortedTimes[sortedTimes.length - 1];
+      const cnt = a.cnt;
+      const first = new Date(firstStr.replace(' ', 'T'));
+      const last = new Date(lastStr.replace(' ', 'T'));
       const hours = cnt >= 2 ? Math.round(((last.getTime() - first.getTime()) / 3600000) * 100) / 100 : 0;
       const status = cnt < 2 ? (day === today ? 'PRESENT' : 'ABSENT') : hours >= companyHours ? 'PRESENT' : hours >= companyHours / 2 ? 'HALF_DAY' : 'ABSENT';
       const detail = cnt < 2 ? 'Check-in only, no check-out' : `Worked ${Math.floor(hours)}h ${Math.round((hours % 1) * 60)}m`;
       rows.push([
-        emp.pr_employee_id, companyId, day, String(a.first_in).slice(11, 19), cnt >= 2 ? String(a.last_out).slice(11, 19) : null,
+        emp.pr_employee_id, companyId, day, firstStr.slice(11, 19), cnt >= 2 ? lastStr.slice(11, 19) : null,
         hours, Math.max(0, Math.round((hours - companyHours) * 100) / 100), companyHours, status, detail, nowStr, 'FIND_DEVICE_IMPORT',
       ]);
     }

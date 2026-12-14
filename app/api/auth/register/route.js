@@ -21,48 +21,21 @@ export async function POST(request) {
             return NextResponse.json({ success: false, message: 'Mobile number must be numeric and exactly 10 digits.' }, { status: 400 });
         }
 
-        // Check if request is from mobile and enforce MOBILE_ACCESS & MOBILE_REGISTRATION permissions
+        // Self-registration from mobile/public is disabled; accounts must be created by Company Admin in User Management
         const clientTypeHeader = (request.headers.get('x-client-type') || '').toLowerCase();
         const userAgent = (request.headers.get('user-agent') || '').toLowerCase();
-        const isMobileClient = clientTypeHeader === 'mobile' 
-            || body.clientType === 'mobile' 
-            || userAgent.includes('okhttp') 
-            || userAgent.includes('expo') 
+        const isMobileClient = clientTypeHeader === 'mobile'
+            || body.clientType === 'mobile'
+            || userAgent.includes('okhttp')
+            || userAgent.includes('expo')
             || userAgent.includes('react-native');
 
-        if (isMobileClient) {
-            const targetRole = String(role).trim().toUpperCase();
-            const checks = await executeQuery(`
-                SELECT pm.pr_module_code, MAX(COALESCE(rp.pr_can_view, 0)) as can_view
-                FROM pr_module_master pm
-                LEFT JOIN pr_role_permission rp 
-                    ON (pm.pr_module_id = rp.pr_module_id OR pm.pr_module_id = rp.pr_permission_id)
-                   AND (UPPER(rp.pr_role_name) = UPPER(?) OR rp.role_id = (SELECT id FROM roles WHERE UPPER(name) = UPPER(?) LIMIT 1))
-                WHERE pm.pr_module_code IN ('MOBILE_ACCESS', 'MOBILE_REGISTRATION')
-                GROUP BY pm.pr_module_code
-            `, [targetRole, targetRole]);
-
-            const accessRow = checks.find(c => c.pr_module_code === 'MOBILE_ACCESS');
-            const regRow = checks.find(c => c.pr_module_code === 'MOBILE_REGISTRATION');
-
-            const isMobileAccessAllowed = accessRow ? Number(accessRow.can_view) === 1 : false;
-            const isSelfRegAllowed = regRow ? Number(regRow.can_view) === 1 : false;
-
-            if (!isMobileAccessAllowed) {
-                return NextResponse.json({
-                    success: false,
-                    mobileAccessDisabled: true,
-                    message: 'Mobile access has been disabled by your administrator. Please contact HR or your administrator.'
-                }, { status: 403 });
-            }
-
-            if (!isSelfRegAllowed) {
-                return NextResponse.json({
-                    success: false,
-                    registrationDisabled: true,
-                    message: 'Mobile application account creation is currently disabled. Please contact your administrator.'
-                }, { status: 403 });
-            }
+        if (isMobileClient || !body.isAdminCreated) {
+            return NextResponse.json({
+                success: false,
+                registrationDisabled: true,
+                message: 'Self-registration is disabled. Please contact your HR or company administrator to create your account.'
+            }, { status: 403 });
         }
 
         // 1. Resolve and verify employee from pr_employee_master

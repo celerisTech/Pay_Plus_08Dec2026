@@ -86,8 +86,10 @@ export default function PermissionsPage() {
     const [companies, setCompanies] = useState<any[]>([]);
     const [employees, setEmployees] = useState<any[]>([]);
     const [departments, setDepartments] = useState<any[]>([]);
+    const [subdepartments, setSubdepartments] = useState<any[]>([]);
     const [selectedCompanyId, setSelectedCompanyId] = useState<string>('');
     const [selectedDepartmentId, setSelectedDepartmentId] = useState<string>('');
+    const [selectedSubdepartmentId, setSelectedSubdepartmentId] = useState<string>('');
     const [selectedEmployeeId, setSelectedEmployeeId] = useState<string>('');
     const [employeeSearchTerm, setEmployeeSearchTerm] = useState('');
     const [isEmployeeDropdownOpen, setIsEmployeeDropdownOpen] = useState(false);
@@ -113,8 +115,16 @@ export default function PermissionsPage() {
     });
 
     const filteredEmployees = useMemo(() => {
-        return employees.filter((emp: any) => matchesEmployeeFilter(emp, employeeSearchTerm));
-    }, [employees, employeeSearchTerm]);
+        return employees.filter((emp: any) => {
+            if (
+                selectedSubdepartmentId &&
+                String(emp.pr_subcategory_id ?? emp.pr_subdepartment_id ?? '') !== selectedSubdepartmentId
+            ) {
+                return false;
+            }
+            return matchesEmployeeFilter(emp, employeeSearchTerm);
+        });
+    }, [employees, employeeSearchTerm, selectedSubdepartmentId]);
 
     if (!hasPermission('PERMISSIONS', 'view')) {
         return <div className="p-8 text-center text-red-500 font-bold">Access Denied</div>;
@@ -127,24 +137,53 @@ export default function PermissionsPage() {
         }
     }, [selectedCompanyId]);
 
-    // Escape key handler
+    useEffect(() => {
+        setSelectedSubdepartmentId('');
+        setSelectedEmployeeId('');
+        if (selectedDepartmentId) {
+            fetchSubdepartments(selectedDepartmentId);
+        } else {
+            setSubdepartments([]);
+        }
+    }, [selectedDepartmentId]);
+
+    // Escape key handler: close open modal/dropdown first, otherwise navigate back
     useEffect(() => {
         const handleKeyDown = (event: KeyboardEvent) => {
-            if (event.key === 'Escape') {
-                router.push('/');
+            if (event.key !== 'Escape') return;
+            if (editPermissionModal.isOpen) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                setEditPermissionModal((prev: any) => ({ ...prev, isOpen: false }));
+                return;
             }
+            if (deleteModalOpen) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                setDeleteModalOpen(false);
+                setIdToDelete(null);
+                return;
+            }
+            if (isEmployeeDropdownOpen) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                setIsEmployeeDropdownOpen(false);
+                return;
+            }
+            event.preventDefault();
+            router.push('/');
         };
-        window.addEventListener('keydown', handleKeyDown);
-        return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [router]);
+        window.addEventListener('keydown', handleKeyDown, true);
+        return () => window.removeEventListener('keydown', handleKeyDown, true);
+    }, [router, editPermissionModal.isOpen, deleteModalOpen, isEmployeeDropdownOpen]);
 
     // Set default dates to current month
     useEffect(() => {
         const now = new Date();
         const firstDay = new Date(now.getFullYear(), now.getMonth(), 1);
         const lastDay = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-        setStartDate(firstDay.toISOString().split('T')[0]);
-        setEndDate(lastDay.toISOString().split('T')[0]);
+        setStartDate(formatDateToYYYYMMDD(firstDay));
+        setEndDate(formatDateToYYYYMMDD(lastDay));
     }, []);
 
     // Close dropdown when clicking outside
@@ -217,6 +256,21 @@ export default function PermissionsPage() {
         }
     };
 
+    const fetchSubdepartments = async (departmentId: string) => {
+        try {
+            const res = await authenticatedFetch(`/api/department-subcategory?departmentId=${departmentId}`);
+            const data = await res.json();
+            if (res.ok && data.success) {
+                setSubdepartments(data.data || []);
+            } else {
+                setSubdepartments([]);
+            }
+        } catch (err) {
+            console.error('Failed to fetch subdepartments:', err);
+            setSubdepartments([]);
+        }
+    };
+
     const fetchEmployees = async (companyId: string, departmentId?: string) => {
         try {
             let url = `/api/employee?company_id=${companyId}`;
@@ -251,8 +305,17 @@ export default function PermissionsPage() {
             const data = await res.json();
             
             if (res.ok) {
-                console.log('Fetched permissions successfully:', data.data?.length || 0, 'records');
-                setPermissions(data.data || []);
+                let list = data.data || [];
+                if (selectedSubdepartmentId && !selectedEmployeeId) {
+                    const allowedEmpIds = new Set(
+                        employees
+                            .filter((emp: any) => String(emp.pr_subcategory_id ?? emp.pr_subdepartment_id ?? '') === selectedSubdepartmentId)
+                            .map((emp: any) => String(emp.pr_employee_id ?? emp.id))
+                    );
+                    list = list.filter((p: any) => allowedEmpIds.has(String(p.pr_employee_id)));
+                }
+                console.log('Fetched permissions successfully:', list.length || 0, 'records');
+                setPermissions(list);
             } else {
                 console.error('Failed to fetch permissions:', data.message);
                 await showAlert(data.message || 'Failed to fetch permissions', 'error');
@@ -409,7 +472,7 @@ export default function PermissionsPage() {
 
         return permissions.map((perm) => (
             <tr key={perm.pr_permission_id} className="hover:bg-gray-50/50 transition-colors">
-                <td className="px-6 py-4 whitespace-nowrap">
+                <td className="px-6 py-4 whitespace-nowrap border border-gray-200">
                     <div className="flex items-center gap-3">
                         <div className="w-8 h-8 bg-blue-100 rounded-full flex items-center justify-center">
                             <span className="text-sm font-bold text-blue-700">
@@ -424,37 +487,37 @@ export default function PermissionsPage() {
                         </div>
                     </div>
                 </td>
-                <td className="px-6 py-4 whitespace-nowrap">
+                <td className="px-6 py-4 whitespace-nowrap border border-gray-200">
                     <p className="text-sm font-medium text-gray-900">
                         {formatDateForDisplay(perm.pr_date)}
                     </p>
                 </td>
-                <td className="px-6 py-4 whitespace-nowrap">
+                <td className="px-6 py-4 whitespace-nowrap border border-gray-200">
                     <p className="text-sm text-gray-900">
                         {formatTime(perm.pr_from_time)} - {formatTime(perm.pr_to_time)}
                     </p>
                 </td>
-                <td className="px-6 py-4 whitespace-nowrap">
+                <td className="px-6 py-4 whitespace-nowrap border border-gray-200">
                     <span className="px-2 py-1 bg-gray-100 rounded text-sm font-medium text-gray-800">
                         {perm.pr_duration_minutes} mins
                     </span>
                 </td>
-                <td className="px-6 py-4 whitespace-nowrap">
+                <td className="px-6 py-4 whitespace-nowrap border border-gray-200">
                     <span className="text-sm text-gray-700">
                         {perm.pr_category_name || '-'}
                     </span>
                 </td>
-                <td className="px-6 py-4">
+                <td className="px-6 py-4 border border-gray-200">
                     <p className="text-sm text-gray-600 max-w-xs truncate">
                         {perm.pr_reason || '-'}
                     </p>
                 </td>
-                <td className="px-6 py-4 whitespace-nowrap">
+                <td className="px-6 py-4 whitespace-nowrap border border-gray-200">
                     <span className={`px-3 py-1 rounded-full text-xs font-semibold ${getStatusBadge(perm.pr_status)}`}>
                         {perm.pr_status}
                     </span>
                 </td>
-                <td className="px-6 py-4 whitespace-nowrap">
+                <td className="px-6 py-4 whitespace-nowrap border border-gray-200">
                     <div className="flex items-center gap-2">
                         {hasPermission('PERMISSIONS', 'edit') && (
                             <button
@@ -593,14 +656,14 @@ export default function PermissionsPage() {
                     {/* Filters */}
                     <div className="p-2 border-b border-gray-200">
                         <h3 className="text-lg font-semibold text-gray-800 mb-2">Filters</h3>
-                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
+                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-7 gap-3 items-end">
                              {/* Department Filter */}
                             <div>
                                 <label className="block text-sm font-medium text-gray-700 mb-2">Department</label>
                                 <select
                                     value={selectedDepartmentId}
                                     onChange={(e) => setSelectedDepartmentId(e.target.value)}
-                                    className="w-full px-4 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-sm"
+                                    className="w-full px-3 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-sm"
                                     disabled={!selectedCompanyId}
                                 >
                                     <option value="">All Departments</option>
@@ -609,6 +672,31 @@ export default function PermissionsPage() {
                                             {dept.pr_department_name}
                                         </option>
                                     ))}
+                                </select>
+                            </div>
+
+                            {/* Sub-Department Filter */}
+                            <div>
+                                <label className="block text-sm font-medium text-gray-700 mb-2">Sub-Department</label>
+                                <select
+                                    value={selectedSubdepartmentId}
+                                    onChange={(e) => {
+                                        setSelectedSubdepartmentId(e.target.value);
+                                        setSelectedEmployeeId('');
+                                    }}
+                                    disabled={!selectedCompanyId || !selectedDepartmentId}
+                                    className="w-full px-3 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-sm disabled:bg-gray-100 disabled:text-gray-400"
+                                >
+                                    <option value="">All Sub-Departments</option>
+                                    {subdepartments.map((sd: any) => {
+                                        const sdId = sd.pr_subcategory_id ?? sd.pr_subdepartment_id ?? sd.id;
+                                        const sdName = sd.pr_subcategory_name ?? sd.pr_subdepartment_name ?? sd.name;
+                                        return (
+                                            <option key={sdId} value={String(sdId)}>
+                                                {sdName}
+                                            </option>
+                                        );
+                                    })}
                                 </select>
                             </div>
 
@@ -752,11 +840,11 @@ export default function PermissionsPage() {
                                 />
                             </div>
 
-                            <div className="lg:col-span-6 flex justify-end mt-2">
+                            <div className="flex items-end">
                                 <button
                                     onClick={fetchPermissions}
                                     disabled={loading || !selectedCompanyId}
-                                    className="px-8 py-2.5 bg-blue-600 text-white rounded-xl font-bold hover:bg-blue-700 transition-all shadow-md hover:shadow-lg disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
+                                    className="w-full px-4 py-2.5 bg-blue-600 text-white rounded-lg font-bold hover:bg-blue-700 transition-all shadow-sm disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
                                 >
                                     {loading ? (
                                         <svg className="animate-spin h-4 w-4 text-white" fill="none" viewBox="0 0 24 24">
@@ -803,24 +891,25 @@ export default function PermissionsPage() {
                     </div>
 
                     {/* Table */}
-                    <div className="hidden md:block overflow-x-auto">
+                    <div className="hidden md:block p-4">
                         {loading ? (
                             <div className="p-12 text-center">
                                 <div className="inline-block animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600"></div>
                                 <p className="mt-4 text-gray-600">Loading permissions...</p>
                             </div>
                         ) : (
-                            <table className="w-full">
+                            <div className="overflow-x-auto border border-gray-300 rounded-lg">
+                            <table className="w-full border-collapse">
                                 <thead className="bg-gray-50">
                                     <tr>
-                                        <th className="px-6 py-4 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Employee</th>
-                                        <th className="px-6 py-4 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Date</th>
-                                        <th className="px-6 py-4 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Time</th>
-                                        <th className="px-6 py-4 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Duration</th>
-                                        <th className="px-6 py-4 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Type</th>
-                                        <th className="px-6 py-4 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Reason</th>
-                                        <th className="px-6 py-4 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Status</th>
-                                        <th className="px-6 py-4 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">Actions</th>
+                                        <th className="px-6 py-3.5 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border border-gray-200">Employee</th>
+                                        <th className="px-6 py-3.5 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border border-gray-200">Date</th>
+                                        <th className="px-6 py-3.5 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border border-gray-200">Time</th>
+                                        <th className="px-6 py-3.5 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border border-gray-200">Duration</th>
+                                        <th className="px-6 py-3.5 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border border-gray-200">Type</th>
+                                        <th className="px-6 py-3.5 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border border-gray-200">Reason</th>
+                                        <th className="px-6 py-3.5 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border border-gray-200">Status</th>
+                                        <th className="px-6 py-3.5 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider border border-gray-200">Actions</th>
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-gray-200">
@@ -841,6 +930,7 @@ export default function PermissionsPage() {
                                     )}
                                 </tbody>
                             </table>
+                            </div>
                         )}
                     </div>
 

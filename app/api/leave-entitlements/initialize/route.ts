@@ -10,7 +10,7 @@ export async function POST(request: Request) {
     if (!authenticated) {
         return NextResponse.json({ success: false, message: 'Unauthorized access' }, { status: 401 });
     }
-    if (!(await checkPermission(user, 'LEAVE_ENTITLEMENT', 'create'))) {
+    if (!(await checkPermission(user, 'LEAVE_APPLY', 'create'))) {
         return NextResponse.json({ success: false, message: 'Permission denied' }, { status: 403 });
     }
     const connection = await pool.getConnection();

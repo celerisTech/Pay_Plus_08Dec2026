@@ -757,7 +757,7 @@ export default function EditEmployeePage() {
                     pr_subcategory_name: ensureString(emp.pr_subcategory_name),
                     pr_designation_id: ensureString(emp.pr_designation_id),
                     pr_employee_type: ensureString(emp.pr_employee_type),
-                    pr_salary_type: (data.salaryStructure?.pr_salary_type ? String(data.salaryStructure.pr_salary_type).toUpperCase().trim() : '') || ensureString(emp.pr_salary_type) || (Number(data.salaryStructure?.pr_hourly_rate) > 0 ? 'HOURLY' : Number(data.salaryStructure?.pr_daily_rate) > 0 ? 'DAILY' : Number(data.salaryStructure?.pr_weekly_rate) > 0 ? 'WEEKLY' : (Number(data.salaryStructure?.pr_ctc_monthly) > 0 ? 'MONTHLY' : '')),
+                    pr_salary_type: (data.salaryStructure?.pr_salary_type ? String(data.salaryStructure.pr_salary_type).toUpperCase().trim() : '') || ensureString(emp.pr_salary_type).toUpperCase().trim() || (Number(data.salaryStructure?.pr_hourly_rate) > 0 ? 'HOURLY' : Number(data.salaryStructure?.pr_daily_rate) > 0 ? 'DAILY' : Number(data.salaryStructure?.pr_weekly_rate) > 0 ? 'WEEKLY' : (Number(data.salaryStructure?.pr_ctc_monthly) > 0 ? 'MONTHLY' : '')),
                     pr_date_of_joining: ensureDate(emp.pr_date_of_joining),
                     pr_has_previous_experience: !!emp.pr_has_previous_experience,
                     pr_salary_currency: ensureString(emp.pr_salary_currency) || 'INR',
@@ -2510,11 +2510,9 @@ export default function EditEmployeePage() {
                     }
                 }
 
-                // 6b. PAN Number (required)
+                 // 6b. PAN Number (optional, validate format if provided)
                 const panVal = (employee.pr_pan_number || '').trim().toUpperCase();
-                if (!panVal) {
-                    errs.push({ field: 'pr_pan_number', message: 'PAN Number is required' });
-                } else if (!/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(panVal)) {
+                if (panVal && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(panVal)) {
                     errs.push({ field: 'pr_pan_number', message: 'Invalid PAN Number format (e.g., ABCDE1234F)' });
                 }
 
@@ -2864,17 +2862,15 @@ export default function EditEmployeePage() {
                 isClickScrolling.current = true;
                 setCurrentStep(stepIdx);
 
-                if (stepIdx !== 6) {
-                    let warningMessage = '';
-                    if (stepErrors.length === 1) {
-                        warningMessage = `In "${stepName}" step: ${stepErrors[0].message}`;
-                    } else {
-                        warningMessage = `In "${stepName}" step, the following required fields are not filled:\n\n` +
-                            stepErrors.map(e => `• ${e.message}`).join('\n');
-                    }
-
-                    await showAlert(warningMessage, 'warning', `Validation Warning - ${stepName}`);
+                let warningMessage = '';
+                if (stepErrors.length === 1) {
+                    warningMessage = `In "${stepName}" step: ${stepErrors[0].message}`;
+                } else {
+                    warningMessage = `In "${stepName}" step, the following required fields are not filled:\n\n` +
+                        stepErrors.map(e => `• ${e.message}`).join('\n');
                 }
+
+                await showAlert(warningMessage, 'warning', `Validation Warning - ${stepName}`);
 
                 setTimeout(() => {
                     const firstField = stepErrors[0].field;
@@ -3221,6 +3217,27 @@ export default function EditEmployeePage() {
         if (redirect && !isOtUpdate) {
             if (!await validateEmployeeForm()) {
                 return false;
+            }
+            const isDriverEmp = employee.pr_employee_type === 'DRIVER' || employee.pr_salary_type === 'TRIP';
+            if (!isDriverEmp && employee.pr_salary_type && !salaryStructureRef.current?.hasSalaryData()) {
+                const goToSalary = await showConfirm(
+                    'Salary amount (CTC / Rate) is not entered in Step 7 (Salary Details).\n\nWithout a salary amount, this employee will not appear in Salary Calculation.\n\nWould you like to enter Salary Details now?',
+                    'Salary Details Not Entered',
+                    'Enter Salary Now',
+                    'Save Without Salary'
+                );
+                if (goToSalary) {
+                    isClickScrolling.current = true;
+                    setCurrentStep(6);
+                    setTimeout(() => {
+                        const el = document.querySelector('[name="ctc"]') as HTMLElement;
+                        if (el) {
+                            el.focus();
+                            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        }
+                    }, 150);
+                    return false;
+                }
             }
         }
 
@@ -3829,7 +3846,7 @@ export default function EditEmployeePage() {
 
                             <div>
                                 <label className="block text-xs font-bold text-gray-800 mb-1">
-                                    PAN Number <span className="text-red-500">*</span>
+                                    PAN Number
                                 </label>
                                 <input
                                     type="text"
@@ -3839,7 +3856,6 @@ export default function EditEmployeePage() {
                                         ...e,
                                         target: { ...e.target, name: 'pr_pan_number', value: e.target.value.toUpperCase() }
                                     } as React.ChangeEvent<HTMLInputElement>)}
-                                    required
                                     maxLength={10}
                                     placeholder="ABCDE1234F"
                                     className={`w-full px-3 py-1.5 border rounded bg-gray-50/80 focus:bg-white text-gray-900 font-semibold font-mono uppercase text-sm h-[34px] shadow-sm focus:ring-2 focus:ring-purple-500 focus:border-transparent ${errors.pr_pan_number ? 'border-red-500 bg-red-50' : 'border-gray-300'}`}
@@ -4032,7 +4048,19 @@ export default function EditEmployeePage() {
                                 <select
                                     name="pr_salary_type"
                                     value={employee.pr_salary_type}
-                                    onChange={handleEmployeeChange}
+                                    onChange={async (e) => {
+                                        const { name, value: newVal, type } = e.target;
+                                        if (employee.pr_salary_type && newVal && employee.pr_salary_type !== newVal) {
+                                            const ok = await showConfirm(
+                                                `Changing Salary Type from ${employee.pr_salary_type} to ${newVal} will only apply to future/uncalculated months. Any already calculated & locked months under ${employee.pr_salary_type} cannot be recalculated under ${newVal}. Do you want to continue?`,
+                                                'Change Salary Type',
+                                                'OK',
+                                                'Cancel'
+                                            );
+                                            if (!ok) return;
+                                        }
+                                        handleEmployeeChange({ target: { name, value: newVal, type } } as React.ChangeEvent<HTMLSelectElement>);
+                                    }}
                                     className={`w-full px-3 py-1.5 border rounded bg-gray-50/80 focus:bg-white text-gray-900 font-semibold text-sm h-[34px] shadow-sm focus:ring-2 focus:ring-purple-500 focus:border-transparent ${errors.pr_salary_type ? 'border-red-500 bg-red-50' : 'border-gray-300'}`}
                                 >
                                     <option value="">Select Salary Type</option>

@@ -151,8 +151,12 @@ export default function RulesPage() {
             if (res.ok) {
                 setCompanies(data.data || []);
                 // Default to first company if available and none selected
-                if (!selectedCompanyIdRef.current && data.data && data.data.length > 0) {
-                    setSelectedCompanyId(String(data.data[0].pr_company_id));
+                if (data.data && data.data.length > 0) {
+                    const defaultId = String(data.data[0].pr_company_id);
+                    if (!selectedCompanyIdRef.current) {
+                        setSelectedCompanyId(defaultId);
+                    }
+                    setFormData((prev) => (prev.pr_company_id ? prev : { ...prev, pr_company_id: defaultId }));
                 }
             }
         } catch (err) {
@@ -269,11 +273,12 @@ export default function RulesPage() {
     }, [hasChanges]);
 
     const handleSubmit = async () => {
-        if (!formData.pr_company_id) {
+        const effectiveCompanyId = formData.pr_company_id || selectedCompanyId || (companies[0]?.pr_company_id ? String(companies[0].pr_company_id) : '');
+        if (!effectiveCompanyId) {
             await showAlert('Please select a company', 'error');
             return;
         }
-        if (!editingRuleId && rules.some(r => Number(r.pr_company_id) === Number(formData.pr_company_id))) {
+        if (!editingRuleId && rules.some(r => Number(r.pr_company_id) === Number(effectiveCompanyId))) {
             await showAlert('A rule already exists for this company. Please edit the existing rule instead of creating a second one.', 'error');
             return;
         }
@@ -281,6 +286,7 @@ export default function RulesPage() {
         const effectiveDatePayload = applyAllHistory ? null : (effectiveFromDate || getTodayYMD());
         const payload = {
             ...formData,
+            pr_company_id: effectiveCompanyId,
             pr_max_permissions_count: Number(formData.pr_max_permissions_count) || 0,
             pr_permission_penalty_days: Number(formData.pr_permission_penalty_days) || 0,
             pr_late_occurrence_threshold: Number(formData.pr_late_occurrence_threshold) || 0,
@@ -321,7 +327,7 @@ export default function RulesPage() {
         });
         setRuleHistory((prev) => {
             const targetDate = effectiveDatePayload || '1970-01-01';
-            const companyIdNum = Number(formData.pr_company_id);
+            const companyIdNum = Number(effectiveCompanyId);
             const nextEntry: RuleHistoryEntry = {
                 pr_history_id: -Date.now(),
                 pr_company_id: companyIdNum,
@@ -593,7 +599,7 @@ export default function RulesPage() {
                                 <p className="text-gray-500 text-xs mt-0.5">Configure late and early exit penalty cycle settings</p>
                             </div>
                             <div className="text-[11px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 px-2.5 py-1 rounded-lg">
-                                Cycle: Late Every {(Number(formData.pr_max_permissions_count) || 0) + (Number(formData.pr_late_occurrence_threshold) || 0)} &bull; Exit Every {(Number(formData.pr_max_permissions_count) || 0) + (Number(formData.pr_early_exit_occurrence_threshold) || 0)}
+                                Cycle: Late Every {(Number(formData.pr_max_permissions_count) || 0) + (Number(formData.pr_late_occurrence_threshold) || 0)} &bull; {Number(formData.pr_early_exit_occurrence_threshold) >= 999 ? 'Exit Off' : `Exit Every ${(Number(formData.pr_max_permissions_count) || 0) + (Number(formData.pr_early_exit_occurrence_threshold) || 0)}`}
                             </div>
                         </div>
 
@@ -636,15 +642,59 @@ export default function RulesPage() {
                                     />
                                 </div>
                                 <div>
-                                    <label className="block text-xs font-semibold text-gray-700 mb-1.5">Early Exit Threshold</label>
-                                    <input
-                                        type="number"
-                                        min="1"
-                                        max="30"
-                                        value={formData.pr_early_exit_occurrence_threshold}
-                                        onChange={(e) => setFormData({ ...formData, pr_early_exit_occurrence_threshold: e.target.value })}
-                                        className="w-full h-9 px-3 text-sm border border-gray-300 rounded-lg bg-white focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
-                                    />
+                                    <div className="flex items-center justify-between mb-1.5">
+                                        <label className="block text-xs font-semibold text-gray-700">Early Exit Threshold</label>
+                                        <button
+                                            type="button"
+                                            onClick={() =>
+                                                setFormData({
+                                                    ...formData,
+                                                    pr_early_exit_occurrence_threshold:
+                                                        Number(formData.pr_early_exit_occurrence_threshold) < 999 ? 999 : 1,
+                                                })
+                                            }
+                                            className="inline-flex items-center gap-1.5 cursor-pointer select-none"
+                                        >
+                                            <span
+                                                className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+                                                    Number(formData.pr_early_exit_occurrence_threshold) < 999
+                                                        ? 'bg-blue-600'
+                                                        : 'bg-gray-300'
+                                                }`}
+                                            >
+                                                <span
+                                                    className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
+                                                        Number(formData.pr_early_exit_occurrence_threshold) < 999
+                                                            ? 'translate-x-3.5'
+                                                            : 'translate-x-0.5'
+                                                    }`}
+                                                />
+                                            </span>
+                                            <span
+                                                className={`text-[11px] font-semibold ${
+                                                    Number(formData.pr_early_exit_occurrence_threshold) < 999
+                                                        ? 'text-blue-600'
+                                                        : 'text-gray-500'
+                                                }`}
+                                            >
+                                                {Number(formData.pr_early_exit_occurrence_threshold) < 999 ? 'Enabled' : 'Disabled'}
+                                            </span>
+                                        </button>
+                                    </div>
+                                    {Number(formData.pr_early_exit_occurrence_threshold) < 999 ? (
+                                        <input
+                                            type="number"
+                                            min="1"
+                                            max="30"
+                                            value={formData.pr_early_exit_occurrence_threshold}
+                                            onChange={(e) => setFormData({ ...formData, pr_early_exit_occurrence_threshold: e.target.value })}
+                                            className="w-full h-9 px-3 text-sm border border-gray-300 rounded-lg bg-white focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+                                        />
+                                    ) : (
+                                        <div className="w-full h-9 px-3 flex items-center text-xs font-medium text-gray-400 border border-gray-200 rounded-lg bg-gray-100">
+                                            Early Exit Penalty Disabled
+                                        </div>
+                                    )}
                                 </div>
                             </div>
 
@@ -727,7 +777,7 @@ export default function RulesPage() {
                                 ) : (
                                     <button
                                         onClick={handleSubmit}
-                                        disabled={saving || (Boolean(editingRuleId) && !hasChanges)}
+                                        disabled={saving || (Boolean(editingRuleId) && !hasChanges && !applyAllHistory && effectiveFromDate === getTodayYMD())}
                                         className="bg-blue-600 text-white text-sm font-semibold px-5 py-2 rounded-lg hover:bg-blue-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                                     >
                                         {saving ? 'Saving...' : editingRuleId ? 'Update' : 'Add Rule'}
@@ -834,13 +884,22 @@ export default function RulesPage() {
                                         </div>
                                         <div className="bg-gray-50 border border-gray-200/80 rounded-xl p-3.5">
                                             <span className="text-[11px] font-semibold text-gray-500 uppercase tracking-wide block">Early Exit Cycle</span>
-                                            <span className="text-base font-bold text-gray-900 mt-1 block">Every {rule.pr_max_permissions_count + rule.pr_early_exit_occurrence_threshold}</span>
-                                            <span className="text-[11px] text-gray-500">Threshold: {rule.pr_early_exit_occurrence_threshold}</span>
+                                            {rule.pr_early_exit_occurrence_threshold >= 999 ? (
+                                                <>
+                                                    <span className="text-base font-bold text-gray-400 mt-1 block">Disabled</span>
+                                                    <span className="text-[11px] text-gray-400">Early Exit Penalty Off</span>
+                                                </>
+                                            ) : (
+                                                <>
+                                                    <span className="text-base font-bold text-gray-900 mt-1 block">Every {rule.pr_max_permissions_count + rule.pr_early_exit_occurrence_threshold}</span>
+                                                    <span className="text-[11px] text-gray-500">Threshold: {rule.pr_early_exit_occurrence_threshold}</span>
+                                                </>
+                                            )}
                                         </div>
                                     </div>
 
                                     <p className="text-[11px] text-gray-500 pt-1">
-                                        Uses Shift Master Grace In / Grace Out. Counters run continuously across months and reset to 0 after each penalty.
+                                        Uses Shift Master Grace In / Grace Out. Counters reset at the start of each month and after each penalty.
                                     </p>
 
                                     {(() => {

@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import pool, { RowDataPacket, ResultSetHeader, DBConnection, runWithDatabase, ensureCompanyAutoSundayCol, ensureCompanyRoundingCol, ensureCompanySalaryPrepCols, ensureCompanyAttendanceSettingsCols } from '@/lib/db';
+import pool, { RowDataPacket, ResultSetHeader, DBConnection, runWithDatabase, ensureCompanyAutoSundayCol, ensureCompanyRoundingCol, ensureCompanySalaryPrepCols, ensureCompanyAttendanceSettingsCols, ensureCompanySalaryComponentsConfigCol } from '@/lib/db';
 import { verifyAuth, checkPermission } from '../utils/auth';
 import { ensureCelerisSchema, provisionCompanyDatabase, findCompaniesByMobileOrUsername, hasBusinessIdColumn } from '@/lib/celeris-licensing';
 import { sanitizeDatabaseName } from '@/lib/offline-db-provisioner';
@@ -8,6 +8,7 @@ import { parseCompanyWritePayload, toNullableString, toNullableBoolInt } from '@
 import { normalizeHolidayDateStr, parseAutoSundayHistory } from '@/lib/holiday-utils';
 import { logActivity } from '@/lib/activity-logger';
 import { parseExportFormats, serializeExportFormats } from '@/lib/export-formats';
+import { parseCompanySalaryComponentsConfig, serializeCompanySalaryComponentsConfig, validateCompanySalaryComponentsConfig } from '@/lib/salary-components-config';
 import { normalizeCompanyDeviceAccess } from '@/lib/device-access';
 
 export const dynamic = 'force-dynamic';
@@ -58,6 +59,13 @@ export async function POST(request: Request) {
             return NextResponse.json({ success: false, message: parsed.message }, { status: 400 });
         }
         const companyPayload = parsed.data;
+        const parsedSalaryConfig = parseCompanySalaryComponentsConfig(data.pr_salary_components_config);
+        if (parsedSalaryConfig) {
+            const cfgCheck = validateCompanySalaryComponentsConfig(parsedSalaryConfig);
+            if (!cfgCheck.valid) {
+                return NextResponse.json({ success: false, message: cfgCheck.errors[0] }, { status: 400 });
+            }
+        }
 
         const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
 
@@ -156,6 +164,7 @@ export async function POST(request: Request) {
             companyPayload.pr_daily_prep_cycle,
             companyPayload.pr_hourly_prep_cycle,
             serializeExportFormats(data.pr_export_formats),
+            serializeCompanySalaryComponentsConfig(data.pr_salary_components_config),
             toNullableBoolInt(data.pr_auto_sunday_week_off) ?? 0,
             normalizeHolidayDateStr(data.pr_auto_sunday_week_off_until) || null,
             (toNullableBoolInt(data.pr_auto_sunday_week_off) ?? 0) === 1 ? '[{"from":null,"to":null}]' : '[]',
@@ -174,6 +183,7 @@ export async function POST(request: Request) {
             await ensureCompanySalaryPrepCols(pool);
             await ensureCompanyAttendanceSettingsCols(pool);
             await ensureCompanyExportFormatsCol(pool);
+            await ensureCompanySalaryComponentsConfigCol(pool);
             await ensureCompanyTanCol(pool);
             const includeBusinessId = businessId ? await hasBusinessIdColumn(pool) : false;
             const cols = [
@@ -186,7 +196,7 @@ export async function POST(request: Request) {
                 'pr_logo_url', 'pr_payslip_format', 'pr_working_days_per_month', 'pr_salary_calculation_basis',
                 'pr_net_payable_rounding',
                 'pr_salary_prep_day', 'pr_salary_prep_month_type',
-                'pr_salary_prep_week_day', 'pr_daily_prep_cycle', 'pr_hourly_prep_cycle', 'pr_export_formats',
+                'pr_salary_prep_week_day', 'pr_daily_prep_cycle', 'pr_hourly_prep_cycle', 'pr_export_formats', 'pr_salary_components_config',
                 'pr_auto_sunday_week_off', 'pr_auto_sunday_week_off_until', 'pr_auto_sunday_week_off_history', 'pr_device_access',
                 'pr_enable_24h_duty_split', 'pr_protect_manual_attendance_sync',
                 'pr_full_day_hours', 'pr_created_at', 'pr_created_by', 'pr_is_active'
@@ -374,6 +384,7 @@ export async function GET(request: Request) {
             await ensureCompanySalaryPrepCols(pool);
             await ensureCompanyAttendanceSettingsCols(pool);
             await ensureCompanyExportFormatsCol(pool);
+            await ensureCompanySalaryComponentsConfigCol(pool);
             const isRootSuperAdmin = user.userId === 1 || 
                                      user.is_super_admin === 1 || 
                                      user.role?.toLowerCase() === 'super admin' ||
@@ -458,6 +469,7 @@ export async function GET(request: Request) {
                 pr_daily_prep_cycle: r.pr_daily_prep_cycle === 'Weekly' ? 'Weekly' : 'Monthly',
                 pr_hourly_prep_cycle: r.pr_hourly_prep_cycle === 'Weekly' ? 'Weekly' : 'Monthly',
                 pr_export_formats: parseExportFormats(r.pr_export_formats),
+                pr_salary_components_config: parseCompanySalaryComponentsConfig(r.pr_salary_components_config),
                 pr_auto_sunday_week_off: Number(r.pr_auto_sunday_week_off || 0) === 1 ? 1 : 0,
                 pr_auto_sunday_week_off_until: normalizeHolidayDateStr(r.pr_auto_sunday_week_off_until) || null,
                 pr_auto_sunday_week_off_history: parseAutoSundayHistory(r.pr_auto_sunday_week_off_history),

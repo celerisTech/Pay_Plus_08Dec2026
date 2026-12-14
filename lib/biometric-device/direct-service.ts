@@ -11,6 +11,7 @@ import {
   type BiometricMethod,
 } from '@/lib/biometric-device/method-cache';
 import { raceWithSyncAbort, SyncCancelledError, throwIfSyncAborted } from '@/lib/biometric-device/sync-lock';
+import { stageTemporaryAttendance } from '@/lib/biometric-device/staging-sync';
 import { normalizeDirectionalPunches, RawDirectionalPunch } from '@/lib/punch-normalization';
 import {
   createBiometricEmployeeMatcher,
@@ -19,7 +20,13 @@ import {
   type UnmappedUserSummary,
 } from '@/lib/biometric-device/employee-matcher';
 import { formatEmployeeName } from '@/lib/utils/employeeFilter';
-import { isWithinShiftGraceWindow, timeToMinutes } from '@/lib/shift-attendance';
+import {
+  getShiftNightCutoffMinutes,
+  isWithinShiftGraceWindow,
+  resolveBiometricPunchLogicalShift,
+  shiftYMD,
+  timeToMinutes,
+} from '@/lib/shift-attendance';
 import { ensurePenaltySchema, recalculateEmployeesFromEarliestDates } from '@/lib/late-penalty-service';
 import { isDateMatchingShortDay } from '@/lib/shift-days';
 export interface BiometricDeviceConfig {
@@ -38,6 +45,9 @@ export interface SyncBiometricOptions {
   clearDeviceLogs?: boolean;
   username?: string;
   signal?: AbortSignal;
+  syncTimingId?: number | null;
+  syncDate?: string;
+  syncTime?: string;
 }
 
 export interface DeviceSyncStatus {
@@ -377,6 +387,9 @@ export async function syncDirectBiometric(
     clearDeviceLogs = false,
     username = 'SYSTEM',
     signal,
+    syncTimingId = null,
+    syncDate = '',
+    syncTime = '',
   } = options;
 
   let conn: DBConnection | null = null;
@@ -395,6 +408,10 @@ export async function syncDirectBiometric(
 
     const normFrom = normalizeDateParam(fromDate);
     const normTo = normalizeDateParam(toDate);
+    const todayYmdForFetch = toYMD(new Date());
+    const fetchTo = normTo
+      ? (shiftYMD(normTo, 1) <= todayYmdForFetch ? shiftYMD(normTo, 1) : normTo)
+      : undefined;
 
     for (const dev of deviceList) {
       throwIfSyncAborted(signal);
@@ -411,7 +428,7 @@ export async function syncDirectBiometric(
           probeOnly: false,
           signal,
           fromDate: normFrom,
-          toDate: normTo,
+          toDate: fetchTo,
         }),
         signal
       );
@@ -474,14 +491,15 @@ export async function syncDirectBiometric(
       };
     }
 
-    // Filter by date range if provided (normalized to YYYY-MM-DD for accurate chronological filtering)
+    // Filter by date range if provided (including +1 day morning window for cross-midnight night shifts)
+    const normToSpillover = normTo ? shiftYMD(normTo, 1) : undefined;
     let filteredLogs = allFetchedLogs;
     if (normFrom || normTo) {
       filteredLogs = allFetchedLogs.filter((log) => {
         const d = toYMD(log.recordTime);
         if (!d) return false;
         if (normFrom && d < normFrom) return false;
-        if (normTo && d > normTo) return false;
+        if (normToSpillover && d > normToSpillover) return false;
         return true;
       });
     }
@@ -555,6 +573,17 @@ export async function syncDirectBiometric(
       shiftsByEmpKey.get(k)!.push(sa);
     });
 
+    const getShiftRowForEmpDate = (emp: any, dStr: string) => {
+      if (!emp) return null;
+      const candidates = [
+        ...(shiftsByEmpKey.get(String(emp.id)) || []),
+        ...(emp.pr_employee_id != null && String(emp.pr_employee_id) !== String(emp.id)
+          ? (shiftsByEmpKey.get(String(emp.pr_employee_id)) || [])
+          : []),
+      ];
+      return candidates.find((sa) => (!sa.pr_from_date || sa.pr_from_date <= dStr) && (!sa.pr_to_date || dStr <= sa.pr_to_date)) || null;
+    };
+
     const employeeMatcher = createBiometricEmployeeMatcher({
       companyId,
       employees,
@@ -567,7 +596,7 @@ export async function syncDirectBiometric(
     const legacyBiometricRows: any[][] = [];
     const unmappedRecords: UnmappedPunchRecord[] = [];
     const affectedDates = new Set<string>();
-    const punchesByEmpDate = new Map<string, Array<{ time: string; tag: string; rawState?: number; verifyMethod?: string }>>();
+    const punchesByEmpDate = new Map<string, Array<{ time: string; tag: string; dayOffset: number; rawState?: number; verifyMethod?: string }>>();
 
     let skippedDuplicateCount = 0;
     let invalidTimestampCount = 0;
@@ -588,15 +617,31 @@ export async function syncDirectBiometric(
       const recordYear = recordDateObj.getFullYear();
       const isInvalidTimestamp = recordYear < 2010 || recordYear > 9999;
       if (isInvalidTimestamp) {
+        if (normTo && dateStr > normTo) continue;
         invalidTimestampCount++;
-      } else {
-        affectedDates.add(dateStr);
       }
 
       // Strict matching: explicit pr_biometric_user_mapping -> pr_employee_id (never pr_employee_master.id)
       const matchRes = employeeMatcher.resolve(devUserId);
       const matchedEmployee = matchRes.matched ? matchRes.employee : null;
       const resolvedEmpMasterId = matchedEmployee ? matchedEmployee.id : null;
+
+      const logicalShift = matchedEmployee && !isInvalidTimestamp
+        ? resolveBiometricPunchLogicalShift({
+            punchDate: dateStr,
+            punchTime: timeStr,
+            getShiftForDate: (d) => getShiftRowForEmpDate(matchedEmployee, d),
+          })
+        : { attendanceDate: dateStr, dayOffset: 0, isSpilloverFromPrevNight: false };
+
+      // Ignore next-day logs beyond normTo unless they complete an overnight shift on/before normTo
+      if (normTo && dateStr > normTo && (!logicalShift.isSpilloverFromPrevNight || logicalShift.attendanceDate > normTo)) {
+        continue;
+      }
+
+      if (!isInvalidTimestamp && (!normTo || logicalShift.attendanceDate <= normTo)) {
+        affectedDates.add(logicalShift.attendanceDate);
+      }
 
       const punchState = log.inOutMode !== undefined ? Number(log.inOutMode) : undefined;
       const punchDirection = log.punchDirection || mapPunchDirection(punchState);
@@ -650,18 +695,21 @@ export async function syncDirectBiometric(
 
       // Group valid punches for attendance calculation, filtering out invalid timestamps and hardware duplicates
       if (!isInvalidTimestamp) {
-        const key = `${matchedEmployee.id}|${dateStr}`;
+        const key = `${matchedEmployee.id}|${logicalShift.attendanceDate}`;
         if (!punchesByEmpDate.has(key)) {
           punchesByEmpDate.set(key, []);
         }
         const existingPunches = punchesByEmpDate.get(key)!;
-        const isDuplicatePunch = existingPunches.some((p) => p.time === timeStr);
+        const isDuplicatePunch = existingPunches.some(
+          (p) => p.time === timeStr && p.dayOffset === logicalShift.dayOffset
+        );
         if (isDuplicatePunch) {
           duplicatePunchesDeduplicated++;
         } else {
           existingPunches.push({
             time: timeStr,
             tag: punchDirection,
+            dayOffset: logicalShift.dayOffset,
             rawState: punchState,
             verifyMethod,
           });
@@ -695,6 +743,25 @@ export async function syncDirectBiometric(
         newInsertedCount += Number(res?.affectedRows || 0);
       }
       skippedDuplicateCount = rawPunchesRows.length - newInsertedCount;
+    }
+
+    if (syncTimingId && rawPunchesRows.length > 0) {
+      try {
+        const tempRows = rawPunchesRows.map((r: any[]) => {
+          const ts = String(r[3] || '');
+          const [pDate = syncDate, pTime = '00:00:00'] = ts.split(/[T ]/);
+          return {
+            employeeId: String(r[2] || r[1] || ''),
+            punchDate: pDate.slice(0, 10),
+            punchTime: pTime.slice(0, 8),
+            punchType: r[5] ? String(r[5]) : null,
+            deviceId: r[7] ? String(r[7]) : null,
+          };
+        });
+        await stageTemporaryAttendance(syncTimingId, syncDate, syncTime, username, tempRows);
+      } catch (stageErr) {
+        console.error('[Direct Biometric Sync] Staging temp attendance warning:', stageErr);
+      }
     }
 
     // 2. Insert into legacy biometric_logs for backwards compatibility
@@ -743,7 +810,7 @@ export async function syncDirectBiometric(
     const protectedEmpDateKeys = new Set<string>();
     const dbRawPunchesByEmpDate = new Map<
       string,
-      Array<{ time: string; tag: string; rawState?: number }>
+      Array<{ time: string; tag: string; dayOffset: number; rawState?: number }>
     >();
 
     const affectedMasterIds = new Set<number>();
@@ -818,7 +885,7 @@ export async function syncDirectBiometric(
         }
       }
 
-      // Merge previously synced raw punches from pr_biometric_raw_punches and biometric_logs
+      // Merge previously stored raw punches (including +1 day morning checkouts for night shifts)
       const [storedRawRows]: any = await conn.query(
         `SELECT pr_employee_id,
                 DATE_FORMAT(pr_punch_time, '%Y-%m-%d') AS punch_date,
@@ -830,18 +897,27 @@ export async function syncDirectBiometric(
            AND pr_sync_status = 'SYNCED'
            AND pr_employee_id IN (?)
            AND pr_punch_time >= ?
-           AND pr_punch_time < DATE_ADD(?, INTERVAL 1 DAY)
+           AND pr_punch_time < DATE_ADD(?, INTERVAL 2 DAY)
          ORDER BY pr_punch_time ASC`,
         [companyId, Array.from(affectedMasterIds), minAttDate, maxAttDate]
       );
 
       for (const r of storedRawRows || []) {
-        if (!r.pr_employee_id || !r.punch_date || !r.punch_time || !affectedAttDates.has(r.punch_date)) continue;
-        const k = `${Number(r.pr_employee_id)}|${r.punch_date}`;
+        if (!r.pr_employee_id || !r.punch_date || !r.punch_time) continue;
+        const mId = Number(r.pr_employee_id);
+        const empObj = employees.find((e) => e.id === mId);
+        const logical = resolveBiometricPunchLogicalShift({
+          punchDate: r.punch_date,
+          punchTime: String(r.punch_time),
+          getShiftForDate: (d) => getShiftRowForEmpDate(empObj, d),
+        });
+        if (!affectedAttDates.has(logical.attendanceDate)) continue;
+        const k = `${mId}|${logical.attendanceDate}`;
         if (!dbRawPunchesByEmpDate.has(k)) dbRawPunchesByEmpDate.set(k, []);
         dbRawPunchesByEmpDate.get(k)!.push({
           time: String(r.punch_time),
           tag: String(r.pr_punch_direction || mapPunchDirection(r.pr_punch_state) || 'IN'),
+          dayOffset: logical.dayOffset,
           rawState: r.pr_punch_state !== null && r.pr_punch_state !== undefined ? Number(r.pr_punch_state) : undefined,
         });
       }
@@ -855,17 +931,25 @@ export async function syncDirectBiometric(
          FROM biometric_logs
          WHERE pr_company_id = ?
            AND log_time >= ?
-           AND log_time < DATE_ADD(?, INTERVAL 1 DAY)
+           AND log_time < DATE_ADD(?, INTERVAL 2 DAY)
          ORDER BY log_time ASC`,
         [companyId, minAttDate, maxAttDate]
       );
 
       for (const b of storedBioRows || []) {
-        if (!b.employee_id || !b.punch_date || !b.punch_time || !affectedAttDates.has(b.punch_date)) continue;
+        if (!b.employee_id || !b.punch_date || !b.punch_time) continue;
         const devId = String(b.employee_id).trim();
         const bioMatch = employeeMatcher.resolve(devId);
         const resolvedMasterId = bioMatch.matched ? bioMatch.employee?.id : undefined;
         if (!resolvedMasterId || !affectedMasterIds.has(resolvedMasterId)) continue;
+
+        const empObj = employees.find((e) => e.id === resolvedMasterId);
+        const logical = resolveBiometricPunchLogicalShift({
+          punchDate: b.punch_date,
+          punchTime: String(b.punch_time),
+          getShiftForDate: (d) => getShiftRowForEmpDate(empObj, d),
+        });
+        if (!affectedAttDates.has(logical.attendanceDate)) continue;
 
         const c1 = String(b.col1 || '').trim().toUpperCase();
         const c4 = b.col4 !== null && b.col4 !== undefined ? String(b.col4).trim() : '';
@@ -875,11 +959,12 @@ export async function syncDirectBiometric(
             ? mapPunchDirection(c4)
             : (c1 === '0' ? 'IN' : 'IN');
 
-        const k = `${resolvedMasterId}|${b.punch_date}`;
+        const k = `${resolvedMasterId}|${logical.attendanceDate}`;
         if (!dbRawPunchesByEmpDate.has(k)) dbRawPunchesByEmpDate.set(k, []);
         dbRawPunchesByEmpDate.get(k)!.push({
           time: String(b.punch_time),
           tag: bioTag,
+          dayOffset: logical.dayOffset,
           rawState: c4 !== '' && !isNaN(Number(c4)) ? Number(c4) : undefined,
         });
       }
@@ -908,7 +993,7 @@ export async function syncDirectBiometric(
           : []),
       ];
       const activeShift = empShiftCandidates.find(
-        (sa) => sa.pr_from_date <= punchDate && punchDate <= sa.pr_to_date
+        (sa) => (!sa.pr_from_date || sa.pr_from_date <= punchDate) && (!sa.pr_to_date || punchDate <= sa.pr_to_date)
       );
       const isShortDay = activeShift
         ? isDateMatchingShortDay(punchDate, activeShift.pr_short_days, activeShift.pr_is_saturday_short_day)
@@ -919,24 +1004,31 @@ export async function syncDirectBiometric(
           ? Number(activeShift.pr_saturday_full_day_hours)
           : resolvedCompanyFullDayHours;
 
-      // Merge current batch punches with previously stored DB punches for the same employee + date
-      // Priority on exact HH:MM:SS match: current batch > pr_biometric_raw_punches > biometric_logs
-      const mergedByTime = new Map<string, { time: string; tag: string; rawState?: number }>();
+      // Merge current batch punches with previously stored DB punches for the same employee + shift date
+      const mergedByTime = new Map<string, { time: string; tag: string; dayOffset: number; rawState?: number }>();
       for (const p of rawPunches) {
-        if (!mergedByTime.has(p.time)) {
-          mergedByTime.set(p.time, { time: p.time, tag: p.tag, rawState: p.rawState });
+        const mKey = `${p.dayOffset}|${p.time}`;
+        if (!mergedByTime.has(mKey)) {
+          mergedByTime.set(mKey, { time: p.time, tag: p.tag, dayOffset: p.dayOffset, rawState: p.rawState });
         }
       }
       const storedForDay = dbRawPunchesByEmpDate.get(key) || [];
       for (const sp of storedForDay) {
-        if (!mergedByTime.has(sp.time)) {
-          mergedByTime.set(sp.time, { time: sp.time, tag: sp.tag, rawState: sp.rawState });
+        const mKey = `${sp.dayOffset}|${sp.time}`;
+        if (!mergedByTime.has(mKey)) {
+          mergedByTime.set(mKey, { time: sp.time, tag: sp.tag, dayOffset: sp.dayOffset, rawState: sp.rawState });
         }
       }
 
-      const sortedPunches: Array<{ time: string; tag: string; rawState?: number }> = Array.from(
+      const sortedPunches: Array<{ time: string; tag: string; dayOffset: number; rawState?: number }> = Array.from(
         mergedByTime.values()
-      ).sort((a, b) => a.time.localeCompare(b.time));
+      ).sort((a, b) => (a.dayOffset - b.dayOffset) || a.time.localeCompare(b.time));
+
+      const isActiveNightShift = Boolean(
+        (activeShift && ((activeShift.pr_is_night_shift === 1 && !isShortDay) ||
+          (activeShift.pr_start_time && activeShift.pr_end_time && timeToMinutes(activeShift.pr_end_time) < timeToMinutes(activeShift.pr_start_time) && !isShortDay))) ||
+        sortedPunches.some((p) => p.dayOffset > 0)
+      );
 
       // Normalize punches with 5-minute accidental-direction correction:
       // - Morning accidental OUT followed by IN within 5 mins -> uses the IN punch
@@ -946,7 +1038,9 @@ export async function syncDirectBiometric(
         sortedPunches.map((p): RawDirectionalPunch => ({
           time: p.time,
           tag: p.tag === 'OUT' ? 'OUT' : p.tag === 'IN' ? 'IN' : '',
-        }))
+          dayOffset: p.dayOffset,
+        })),
+        { isNight: isActiveNightShift }
       );
 
       const inPunches = normalized.punches.filter((p) => p.tag === 'IN');
@@ -962,15 +1056,17 @@ export async function syncDirectBiometric(
         if (normalized.insideSeconds > 0) {
           workHours = Math.round((normalized.insideSeconds / 3600) * 100) / 100;
         } else {
-          // Fallback: Calculate work hours between Check-in and Check-out
+          // Fallback: Calculate work hours between Check-in and Check-out (cross-midnight aware)
           // HH:MM only — ignore :SS seconds to match Report, Attendance UI & Payroll calculations
           const [inH, inM] = checkInTime.split(':').map(Number);
           const [outH, outM] = checkOutTime.split(':').map(Number);
           const inSecs = (inH || 0) * 3600 + (inM || 0) * 60;
           const outSecs = (outH || 0) * 3600 + (outM || 0) * 60;
+          let diffSecs = outSecs - inSecs;
+          if (diffSecs < 0) diffSecs += 86400;
 
-          if (outSecs > inSecs) {
-            workHours = Math.round(((outSecs - inSecs) / 3600) * 100) / 100;
+          if (diffSecs > 0) {
+            workHours = Math.round((diffSecs / 3600) * 100) / 100;
           }
         }
 
@@ -1086,9 +1182,14 @@ export async function syncDirectBiometric(
         absentCount++;
       }
 
-      // Store structured JSON punch records preserving exact original tags
+      // Store structured JSON punch records preserving exact original tags and overnight offsets
       const punchRecordsJson = JSON.stringify(
-        sortedPunches.map((p) => ({ time: p.time, tag: p.tag, direction: p.tag }))
+        sortedPunches.map((p) => ({
+          time: p.time,
+          tag: p.tag,
+          direction: p.tag,
+          ...(p.dayOffset ? { dayOffset: p.dayOffset } : {}),
+        }))
       );
 
       const empKeyForAtt = emp.pr_employee_id || emp.id;
@@ -1126,8 +1227,9 @@ export async function syncDirectBiometric(
     }
 
     const sortedDatesList = Array.from(affectedDates).sort();
-    const minDay = normFrom || sortedDatesList[0] || todayStr;
-    const maxDay = normTo || sortedDatesList[sortedDatesList.length - 1] || todayStr;
+    const rowDates = attendanceRowsToUpsert.map((r) => String(r[2])).filter(Boolean).sort();
+    const minDay = [normFrom, sortedDatesList[0], rowDates[0]].filter(Boolean).sort()[0] || todayStr;
+    const maxDay = [normTo, sortedDatesList[sortedDatesList.length - 1], rowDates[rowDates.length - 1]].filter(Boolean).sort().pop() || todayStr;
 
     // High-Speed Bulk Upsert for pr_attendance in optimal chunks (500 rows per chunk)
     // Replaces hundreds of slow sequential round trips to the remote MySQL database with instant bulk operations
@@ -1189,6 +1291,19 @@ export async function syncDirectBiometric(
           entries: directRecalcEntries,
           conn,
         });
+      }
+
+      // Re-merge any Face App punches in the synced range so direct device sync never drops Face App punches
+      try {
+        const { syncFaceAttendance } = await import('@/lib/face-attendance-sync');
+        await syncFaceAttendance({
+          companyId,
+          fromDate: minDay,
+          toDate: maxDay,
+          forceReconcile: true,
+        });
+      } catch (faceErr: any) {
+        console.warn('[Direct Biometric Sync] Face attendance re-merge warning:', faceErr?.message);
       }
 
       try {

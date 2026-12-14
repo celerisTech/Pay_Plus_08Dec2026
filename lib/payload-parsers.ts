@@ -8,6 +8,8 @@
 import { parseShortDays, serializeShortDays } from './shift-days';
 import { CompanyDeviceAccessValue, normalizeCompanyDeviceAccess } from './device-access';
 
+import { serializeCompanySalaryComponentsConfig } from './salary-components-config';
+
 export function isBlank(val: unknown): boolean {
     if (val === undefined || val === null) return true;
     if (typeof val === 'string' && val.trim() === '') return true;
@@ -278,7 +280,15 @@ export function parseShiftWritePayload(
     const startTime = String(data.pr_start_time).trim();
     const endTime = String(data.pr_end_time).trim();
 
-    const isActuallyNightShift = endTime < startTime;
+    const toMins = (t: string): number | null => {
+        const parts = t.split(':').map((p) => parseInt(p, 10));
+        if (parts.length < 2 || Number.isNaN(parts[0]) || Number.isNaN(parts[1])) return null;
+        return parts[0] * 60 + parts[1];
+    };
+    const startMinsNum = toMins(startTime);
+    const endMinsNum = toMins(endTime);
+    const isActuallyNightShift =
+        startMinsNum !== null && endMinsNum !== null ? endMinsNum < startMinsNum : endTime < startTime;
     const requestedNightShift = toNullableBoolInt(data?.pr_is_night_shift);
     if (requestedNightShift === 1 && !isActuallyNightShift) {
         return {
@@ -392,9 +402,12 @@ export function toSalaryInsertValues(
     employeeId: number,
     data: any
 ): Array<number | string | null> {
-    const conveyancePercent = toNullableFloat(data?.pr_conveyance_percent ?? 5);
-    const medicalPercent = toNullableFloat(data?.pr_medical_percent ?? 5);
-    const ltaPercent = toNullableFloat(data?.pr_lta_percent ?? 10);
+    const conveyancePercent = toNullableFloat(data?.pr_conveyance_percent ?? 0);
+    const medicalPercent = toNullableFloat(data?.pr_medical_percent ?? 0);
+    const daPercent = toNullableFloat(data?.pr_da_percent ?? 0);
+    const ltaPercent = toNullableFloat(data?.pr_lta_percent ?? 0);
+    const otherAllowancePercent = toNullableFloat(data?.pr_other_allowance_percent ?? 0);
+    const componentsConfig = serializeCompanySalaryComponentsConfig(data?.pr_components_config);
     const deductionBasis = toNullableString(data?.pr_deduction_basis || 'TOTAL_SALARY');
     const isTotalSalary = deductionBasis === 'TOTAL_SALARY';
     const pfIncludeAttendance = isTotalSalary ? 0 : toNullableBoolInt(data?.pr_pf_include_attendance ?? 0);
@@ -409,9 +422,11 @@ export function toSalaryInsertValues(
         toNullableFloat(data?.pr_hra_percent ?? 20),
         conveyancePercent,
         medicalPercent,
-        0, // pr_da_percent removed
+        daPercent,
         ltaPercent,
+        otherAllowancePercent,
         toNullableFloat(data?.pr_special_allowance_percent ?? 0),
+        componentsConfig,
         0, // pr_bonus_percent removed
         toNullableFloat(data?.pr_pf_percent ?? 0),
         toNullableFloat(data?.pr_pf_amount ?? 0),

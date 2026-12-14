@@ -34,33 +34,7 @@ export async function GET(req: Request) {
                 leaveParams.push(managerEmployeeId);
             }
         }
-        // 2. Pending Account Creation Requests (Users self-registered from mobile waiting for admin approval)
-        let accountQuery = `
-            SELECT COUNT(*) as count 
-            FROM pr_users u
-            LEFT JOIN pr_employee_master emp ON u.pr_employee_id = emp.pr_employee_id
-            WHERE u.pr_role != 'SUPERADMIN'
-              AND (
-                  UPPER(COALESCE(u.pr_account_status, '')) = 'PENDING'
-                  OR (
-                      u.pr_is_active = 0
-                      AND u.pr_account_status IS NULL
-                      AND NOT EXISTS (SELECT 1 FROM user_roles ur WHERE ur.user_id = u.pr_user_id)
-                  )
-              )
-        `;
-        const accountParams: any[] = [];
-        if (!isSuperAdmin) {
-            if (companyId) {
-                accountQuery += ` AND (u.pr_company_id = ? OR u.pr_company_id IS NULL)`;
-                accountParams.push(companyId);
-            }
-            if (managerEmployeeId) {
-                accountQuery += ` AND emp.pr_reporting_to = ?`;
-                accountParams.push(managerEmployeeId);
-            }
-        }
-        // 3. Pending Password Change Requests (Users requested password update from mobile: pr_password_update_status = 'PENDING')
+        // 2. Pending Password Change Requests (Users requested password update from mobile: pr_password_update_status = 'PENDING')
         let passwordQuery = `
             SELECT COUNT(*) as count
             FROM pr_users u
@@ -79,20 +53,19 @@ export async function GET(req: Request) {
             }
         }
 
-        // Independent counts: run in parallel (one round trip instead of three)
-        const [leaveResult, accountResult, passwordResult]: any[] = await Promise.all([
+        // Independent counts: run in parallel
+        const [leaveResult, passwordResult]: any[] = await Promise.all([
             executeQuery(leaveQuery, leaveParams),
-            executeQuery(accountQuery, accountParams),
             executeQuery(passwordQuery, passwordParams).catch((pwErr: any) => {
                 console.warn('[pending-requests/summary] Password requests count skipped:', pwErr);
                 return [];
             }),
         ]);
         const leaveRequests = Number(leaveResult?.[0]?.count || 0);
-        const accountRequests = Number(accountResult?.[0]?.count || 0);
+        const accountRequests = 0;
         const passwordRequests = Number(passwordResult?.[0]?.count || 0);
 
-        const totalPending = leaveRequests + accountRequests + passwordRequests;
+        const totalPending = leaveRequests + passwordRequests;
 
         const res = NextResponse.json({
             success: true,

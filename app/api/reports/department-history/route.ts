@@ -23,6 +23,11 @@ import {
     normalizeDirectionalPunches,
     RawDirectionalPunch,
 } from '@/lib/punch-normalization';
+import {
+    getShiftNightCutoffMinutes,
+    shiftYMD,
+    toEffectiveShiftTiming,
+} from '@/lib/shift-attendance';
 
 export const dynamic = 'force-dynamic';
 
@@ -734,7 +739,7 @@ export async function GET(request: NextRequest) {
         }
 
         // Targeted biometric_logs query ONLY for the small subset of incomplete rows (0 queries in the common case)
-        const bioLogsByKey = new Map<string, { id: number; seq: number; label: string; time: string; tag: string }[]>();
+        const bioLogsByKey = new Map<string, { id: number; seq: number; label: string; time: string; tag: string; mins: number }[]>();
         if (bioLookupEmpKeys.size > 0 && bioMinDate && bioMaxDate) {
             const [logs] = await pool.query<RowDataPacket[]>(
                 `SELECT biometric_log_id, employee_id,
@@ -765,14 +770,15 @@ export async function GET(request: NextRequest) {
                  WHERE pr_company_id = ?
                    AND employee_id IN (?)
                    AND log_time >= ?
-                   AND log_time < DATE_ADD(?, INTERVAL 1 DAY)
+                   AND log_time < DATE_ADD(?, INTERVAL 2 DAY)
                  ORDER BY log_time ASC, biometric_log_id ASC`,
                 [companyIdNum, Array.from(bioLookupEmpKeys), bioMinDate, bioMaxDate]
             );
             logs.forEach((l, seq) => {
                 const key = `${l.employee_id}|${l.logDate}`;
                 const list = bioLogsByKey.get(key);
-                const entry = { id: l.biometric_log_id, seq, label: l.label, time: l.punchTime, tag: l.punchTag };
+                const pTime = String(l.punchTime || '');
+                const entry = { id: l.biometric_log_id, seq, label: l.label, time: pTime, tag: l.punchTag, mins: parseMinutes(pTime) };
                 if (list) list.push(entry);
                 else bioLogsByKey.set(key, [entry]);
             });
@@ -787,7 +793,29 @@ export async function GET(request: NextRequest) {
                     : compFullDayHours || Number(a.pr_full_day_hours) || Number(emp?.pr_full_day_hours) || 0;
 
             const shiftPolicy = findShiftForRow(emp, a.pr_employee_id, rDate);
-            const isNightShift = Boolean(shiftPolicy?.pr_is_night_shift);
+            const effectiveShiftTiming = shiftPolicy
+                ? toEffectiveShiftTiming(
+                    {
+                        pr_start_time: shiftPolicy.pr_start_time,
+                        pr_end_time: shiftPolicy.pr_end_time,
+                        pr_is_night_shift: shiftPolicy.pr_is_night_shift,
+                        pr_is_saturday_short_day: shiftPolicy.pr_is_saturday_short_day,
+                        pr_short_days: shiftPolicy.pr_short_days != null ? String(shiftPolicy.pr_short_days) : null,
+                        pr_saturday_start_time: shiftPolicy.pr_saturday_start_time,
+                        pr_saturday_end_time: shiftPolicy.pr_saturday_end_time,
+                    },
+                    rDate
+                )
+                : null;
+            const detailLowerInit = String(a.attendanceDetail || '').toLowerCase();
+            const isNightShift =
+                Boolean(effectiveShiftTiming && getShiftNightCutoffMinutes(effectiveShiftTiming) !== null) ||
+                detailLowerInit.includes('night') ||
+                detailLowerInit.includes('+1 day') ||
+                Boolean(hasAttendancePunchTime(a.checkIn) && hasAttendancePunchTime(a.checkOut) && parseMinutes(String(a.checkOut)) < parseMinutes(String(a.checkIn)));
+            const nightCutoffMins = isNightShift
+                ? (getShiftNightCutoffMinutes(effectiveShiftTiming) ?? 720)
+                : null;
 
             let checkIn: string | null = a.checkIn || null;
             let checkOut: string | null = a.checkOut || null;
@@ -862,7 +890,17 @@ export async function GET(request: NextRequest) {
                 if (sessionJson) {
                     punchRecords = sessionJson;
                     const parsed = JSON.parse(sessionJson) as Array<{ time: string; tag: 'IN' | 'OUT' }>;
-                    const norm = normalizeDirectionalPunches(parsed.map((p) => ({ time: p.time, tag: p.tag })));
+                    let sOff = 0;
+                    let sPrevM: number | null = null;
+                    const norm = normalizeDirectionalPunches(
+                        parsed.map((p) => {
+                            const m = parseMinutes(p.time);
+                            if (sPrevM !== null && m < sPrevM - 1) sOff += 1;
+                            sPrevM = m;
+                            return { time: p.time, tag: p.tag, dayOffset: sOff };
+                        }),
+                        { isNight: isNightShift || sOff > 0 }
+                    );
                     if (norm.firstIn) checkIn = norm.firstIn;
                     if (norm.lastOut) checkOut = norm.lastOut;
                     if (norm.firstIn && norm.lastOut) {
@@ -874,77 +912,113 @@ export async function GET(request: NextRequest) {
             } else if (!isManualOrEdited && (!punchRecords || punchRecords === '') && (hasInInit || hasOutInit)) {
                 const empKeys = [...new Set([emp?.pr_employee_id ?? emp?.id, a.pr_employee_id].filter((v) => v != null))];
                 const seen = new Set<number>();
+                const nextRDate = isNightShift ? shiftYMD(rDate, 1) : '';
                 const bioLogs = empKeys
-                    .flatMap((ek) => bioLogsByKey.get(`${ek}|${rDate}`) || [])
+                    .flatMap((ek) => {
+                        const dayLogs = (bioLogsByKey.get(`${ek}|${rDate}`) || [])
+                            .filter((l) => nightCutoffMins === null || l.mins >= nightCutoffMins)
+                            .map((l) => ({ ...l, dayOffset: 0 }));
+                        if (!isNightShift || !nextRDate) return dayLogs;
+                        const morningLogs = (bioLogsByKey.get(`${ek}|${nextRDate}`) || [])
+                            .filter((l) => l.mins < (nightCutoffMins ?? 720))
+                            .map((l) => ({ ...l, dayOffset: 1 }));
+                        return dayLogs.concat(morningLogs);
+                    })
                     .filter((l) => (seen.has(l.id) ? false : (seen.add(l.id), true)))
-                    .sort((x, y) => x.seq - y.seq);
+                    .sort((x, y) => (x.dayOffset - y.dayOffset) || (x.seq - y.seq));
                 if (bioLogs.length > 0) {
                     punchRecords = bioLogs.map((l) => l.label).join(', ');
                 }
             }
 
             if (punchRecords && punchRecords !== '-' && !savedSessions.length) {
-                let parts: string[] = [];
+                let partsWithOff: Array<{ label: string; explicitOffset?: number }> = [];
                 const prTrimmed = String(punchRecords).trim();
                 if (prTrimmed.startsWith('[')) {
                     try {
                         const parsedArr = JSON.parse(prTrimmed);
                         if (Array.isArray(parsedArr)) {
-                            parts = parsedArr
-                                .map((p: { time?: string; punch_time?: string; tag?: string; direction?: string }) => {
+                            partsWithOff = parsedArr
+                                .map((p: { time?: string; punch_time?: string; tag?: string; direction?: string; dayOffset?: number; date?: string; punch_date?: string }): { label: string; explicitOffset?: number } | null => {
                                     const t = p?.time || p?.punch_time || '';
                                     const d = (p?.tag || p?.direction || '').toString().toUpperCase();
                                     const tag = d === 'OUT' || d === 'O' ? 'OUT' : d === 'IN' || d === 'I' ? 'IN' : '';
-                                    return t ? (tag ? `${t} (${tag})` : String(t)) : '';
+                                    if (!t) return null;
+                                    const expOff = typeof p?.dayOffset === 'number' && p.dayOffset > 0
+                                        ? p.dayOffset
+                                        : ((p?.date || p?.punch_date) && String(p?.date || p?.punch_date).split('T')[0] > rDate ? 1 : undefined);
+                                    return { label: tag ? `${t} (${tag})` : String(t), explicitOffset: expOff };
                                 })
-                                .filter(Boolean);
+                                .filter((x): x is { label: string; explicitOffset?: number } => x !== null);
                         }
                     } catch {}
                 }
-                if (parts.length === 0) {
-                    parts = prTrimmed.split(',').map((s) => s.trim()).filter(Boolean);
+                if (partsWithOff.length === 0) {
+                    partsWithOff = prTrimmed.split(',').map((s) => s.trim()).filter(Boolean).map((label) => ({ label }));
                 }
+                const parts = partsWithOff.map((x) => x.label);
                 if (parts.length > 0) {
-                    const firstIsOut = parts[0].toUpperCase().includes('(OUT)') || parts[0].toUpperCase().includes('(O)');
-                    const firstPunch = parts[0].replace(/\([IiOo]\)/g, '').replace(/\(IN\)/gi, '').replace(/\(OUT\)/gi, '').trim();
-                    const lastPunch = parts[parts.length - 1].replace(/\([IiOo]\)/g, '').replace(/\(IN\)/gi, '').replace(/\(OUT\)/gi, '').trim();
-
-                    if (parts.length === 1) {
-                        if (firstIsOut) {
-                            if (!checkOut || checkOut === '-' || checkOut === '00:00:00') checkOut = firstPunch;
-                            if (checkIn === firstPunch) checkIn = null;
-                        } else if (!checkIn || checkIn === '-' || checkIn === '00:00:00') {
-                            checkIn = firstPunch;
-                        }
-                    } else {
-                        if (!checkIn || checkIn === '-' || checkIn === '00:00:00') checkIn = firstPunch;
-                        const hasExplicitOut = parts.some((p) => p.toUpperCase().includes('(OUT)') || p.toUpperCase().includes('(O)'));
-                        if ((!checkOut || checkOut === '-' || checkOut === '00:00:00') && hasExplicitOut) {
-                            const outPart = parts.slice().reverse().find((p) => p.toUpperCase().includes('(OUT)') || p.toUpperCase().includes('(O)'));
-                            if (outPart) {
-                                const cleanOut = outPart.replace(/\([IiOo]\)/g, '').replace(/\(IN\)/gi, '').replace(/\(OUT\)/gi, '').trim();
-                                if (cleanOut && cleanOut !== firstPunch) checkOut = cleanOut;
-                            }
-                        } else if (!checkOut || checkOut === '-' || checkOut === '00:00:00') {
-                            if (lastPunch && lastPunch !== firstPunch) checkOut = lastPunch;
-                        }
-                    }
-
-                    const parsedDirectional = parts
-                        .map((partStr): RawDirectionalPunch | null => {
+                    let curPartOff = 0;
+                    let prevPartM: number | null = null;
+                    const parsedDirectional = partsWithOff
+                        .map(({ label: partStr, explicitOffset }): RawDirectionalPunch | null => {
                             const u = partStr.toUpperCase();
                             const isOut = u.includes('(OUT)') || u.includes('(O)');
                             const isIn = u.includes('(IN)') || u.includes('(I)');
                             const t = partStr.replace(/\([IiOo]\)/g, '').replace(/\(IN\)/gi, '').replace(/\(OUT\)/gi, '').trim();
                             if (!t) return null;
-                            return { time: t, tag: isOut ? 'OUT' : isIn ? 'IN' : '' };
+                            const m = parseMinutes(t);
+                            if (typeof explicitOffset === 'number') curPartOff = explicitOffset;
+                            else if (isNightShift && nightCutoffMins !== null) curPartOff = m < nightCutoffMins ? 1 : 0;
+                            else if (prevPartM !== null && m < prevPartM - 1) curPartOff += 1;
+                            prevPartM = m;
+                            return { time: t, tag: isOut ? 'OUT' : isIn ? 'IN' : '', dayOffset: curPartOff };
                         })
                         .filter((p): p is RawDirectionalPunch => p !== null);
                     const allExplicit = parsedDirectional.length > 0 && parsedDirectional.every((p) => p.tag === 'IN' || p.tag === 'OUT');
-                    const normBio = allExplicit ? normalizeDirectionalPunches(parsedDirectional, { isNight: isNightShift }) : null;
+                    const normBio = allExplicit
+                        ? normalizeDirectionalPunches(parsedDirectional, {
+                            isNight: isNightShift || parsedDirectional.some((p) => (p.dayOffset || 0) > 0),
+                        })
+                        : null;
+
                     if (normBio) {
-                        if ((!checkIn || checkIn === '-' || checkIn === '00:00:00') && normBio.firstIn) checkIn = normBio.firstIn;
-                        if ((!checkOut || checkOut === '-' || checkOut === '00:00:00') && normBio.lastOut) checkOut = normBio.lastOut;
+                        if (normBio.firstIn) {
+                            if (!checkIn || checkIn === '-' || checkIn === '00:00:00') checkIn = normBio.firstIn;
+                        } else if (normBio.lastOut) {
+                            checkIn = null;
+                        }
+                        if (normBio.lastOut) {
+                            if (!checkOut || checkOut === '-' || checkOut === '00:00:00') checkOut = normBio.lastOut;
+                        } else if (normBio.firstIn) {
+                            checkOut = null;
+                        }
+                    } else {
+                        const firstIsOut = parts[0].toUpperCase().includes('(OUT)') || parts[0].toUpperCase().includes('(O)');
+                        const firstPunch = parts[0].replace(/\([IiOo]\)/g, '').replace(/\(IN\)/gi, '').replace(/\(OUT\)/gi, '').trim();
+                        const lastPunch = parts[parts.length - 1].replace(/\([IiOo]\)/g, '').replace(/\(IN\)/gi, '').replace(/\(OUT\)/gi, '').trim();
+
+                        if (parts.length === 1) {
+                            if (firstIsOut) {
+                                if (!checkOut || checkOut === '-' || checkOut === '00:00:00') checkOut = firstPunch;
+                                if (checkIn === firstPunch) checkIn = null;
+                            } else if (!checkIn || checkIn === '-' || checkIn === '00:00:00') {
+                                checkIn = firstPunch;
+                            }
+                        } else {
+                            if ((!checkIn || checkIn === '-' || checkIn === '00:00:00') && !firstIsOut) checkIn = firstPunch;
+                            const hasExplicitOut = parts.some((p) => p.toUpperCase().includes('(OUT)') || p.toUpperCase().includes('(O)'));
+                            if ((!checkOut || checkOut === '-' || checkOut === '00:00:00') && hasExplicitOut) {
+                                const outPart = parts.slice().reverse().find((p) => p.toUpperCase().includes('(OUT)') || p.toUpperCase().includes('(O)'));
+                                if (outPart) {
+                                    const cleanOut = outPart.replace(/\([IiOo]\)/g, '').replace(/\(IN\)/gi, '').replace(/\(OUT\)/gi, '').trim();
+                                    if (cleanOut && (cleanOut !== firstPunch || firstIsOut)) checkOut = cleanOut;
+                                }
+                            } else if (!checkOut || checkOut === '-' || checkOut === '00:00:00') {
+                                const lastIsExplicitIn = /\((IN|I)\)/i.test(parts[parts.length - 1] || '');
+                                if (lastPunch && lastPunch !== firstPunch && !lastIsExplicitIn) checkOut = lastPunch;
+                            }
+                        }
                     }
 
                     if (checkIn && checkOut && checkIn !== '-' && checkOut !== '-' && checkIn !== checkOut) {

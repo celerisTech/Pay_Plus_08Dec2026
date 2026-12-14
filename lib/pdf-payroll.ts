@@ -797,9 +797,13 @@ export function renderSingleHalfPagePayslip(doc: jsPDF, data: PayrollData, start
     // Build complete Earnings list matching web screen (fixed structure when available + LOP in Deductions)
     const usesFixedEarnings = (data as any).fixed_basic_salary !== undefined;
     const dispBasic = safeNum((data as any).fixed_basic_salary ?? data.pr_basic_salary);
+    const dispDa = safeNum((data as any).fixed_da ?? data.pr_da);
     const dispHra = safeNum((data as any).fixed_hra ?? data.pr_hra);
-    const dispConv = safeNum((data as any).fixed_conveyance ?? ((data as any).pr_conveyance !== undefined ? (data as any).pr_conveyance : data.pr_da));
-    const dispMed = safeNum((data as any).fixed_medical ?? ((data as any).pr_medical !== undefined ? (data as any).pr_medical : data.pr_lta));
+    const dispConv = safeNum((data as any).fixed_conveyance ?? (data as any).pr_conveyance);
+    const dispMed = safeNum((data as any).fixed_medical ?? (data as any).pr_medical ?? data.pr_lta);
+    const rawLta = safeNum((data as any).fixed_lta ?? data.pr_lta);
+    const dispLta = rawLta > 0 && Math.abs(rawLta - dispMed) > 0.01 ? rawLta : 0;
+    const dispOther = safeNum((data as any).fixed_other_allowance ?? (data as any).pr_other_allowance);
     const dispSpec = safeNum((data as any).fixed_special_allowance ?? data.pr_special_allowance);
     const dispBonus = safeNum((data as any).fixed_bonus ?? data.pr_bonus);
     const dispLopDed = usesFixedEarnings ? safeNum((data as any).effective_lop_deduction ?? (data as any).pr_lop_deduction) : 0;
@@ -808,10 +812,13 @@ export function renderSingleHalfPagePayslip(doc: jsPDF, data: PayrollData, start
         ['Basic Salary', dispBasic],
     ];
     if (hasComponents) {
-        earnItems.push(['HRA', dispHra]);
-        earnItems.push(['Conveyance / Travel Allowance', dispConv]);
-        earnItems.push(['Medical / Other Allowance', dispMed]);
-        earnItems.push(['Special Allowance', dispSpec]);
+        if (dispDa > 0) earnItems.push(['Dearness Allowance (DA)', dispDa]);
+        if (dispHra > 0) earnItems.push(['HRA', dispHra]);
+        if (dispConv > 0) earnItems.push(['Conveyance / Travel Allowance', dispConv]);
+        if (dispMed > 0) earnItems.push(['Medical Allowance', dispMed]);
+        if (dispLta > 0) earnItems.push(['LTA', dispLta]);
+        if (dispOther > 0) earnItems.push(['Other Allowance', dispOther]);
+        if (dispSpec > 0) earnItems.push(['Special Allowance', dispSpec]);
     }
     const otRateVal = safeNum((data as any).pr_ot_rate_per_hour);
     const otHrsVal = safeNum(data.pr_ot_hours);
@@ -868,12 +875,10 @@ export function renderSingleHalfPagePayslip(doc: jsPDF, data: PayrollData, start
         rightRows.push(['LOP Days', String(lopDays)]);
     }
 
-    if (isOtAssigned) {
-        const otHoursVal = (data as any).includeOT !== false ? safeNum(data.pr_ot_hours) : 0;
+    const otHoursVal = (isOtAssigned && (data as any).includeOT !== false) ? safeNum(data.pr_ot_hours) : 0;
+    if (otHoursVal > 0 || otAmountVal > 0) {
         const otRate = safeNum((data as any).pr_ot_rate_per_hour);
         rightRows.push(['OT Hours', `${formatHoursToHM(otHoursVal)}${otRate > 0 && otHoursVal > 0 ? ` (@ Rs. ${otRate}/hr)` : ''}`]);
-    } else {
-        rightRows.push(['OT Hours', 'OT Not Assigned to this Employee']);
     }
 
     rightRows.push(['Monthly CTC', ctcStr]);
@@ -1034,48 +1039,35 @@ export function renderSingleHalfPagePayslip(doc: jsPDF, data: PayrollData, start
 
     let currentY = Math.max(earnFinalY, dedFinalY) + 2.5;
 
-    // 4C. Separate Overtime Amount Strip (shown on all payslips, outside Earnings)
-    const otStripH = 6.5;
-    if (isOtAssigned) {
+    // 4C. Separate Overtime Amount Strip (shown only when OT is present)
+    if (isOtAssigned && otIncluded && (otHrsVal > 0 || otAmountVal > 0)) {
+        const otStripH = 6.5;
         doc.setFillColor(239, 246, 255);
-    } else {
-        doc.setFillColor(CARD_BG_LIGHT[0], CARD_BG_LIGHT[1], CARD_BG_LIGHT[2]);
-    }
-    doc.rect(leftMargin, currentY, contentWidth, otStripH, 'F');
+        doc.rect(leftMargin, currentY, contentWidth, otStripH, 'F');
 
-    doc.setFillColor(isOtAssigned ? VIBRANT_BLUE[0] : 156, isOtAssigned ? VIBRANT_BLUE[1] : 163, isOtAssigned ? VIBRANT_BLUE[2] : 175);
-    doc.circle(leftMargin + 4.5, currentY + 3.25, 0.9, 'F');
+        doc.setFillColor(VIBRANT_BLUE[0], VIBRANT_BLUE[1], VIBRANT_BLUE[2]);
+        doc.circle(leftMargin + 4.5, currentY + 3.25, 0.9, 'F');
 
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(7.5);
-    doc.setTextColor(TEXT_DARK[0], TEXT_DARK[1], TEXT_DARK[2]);
-    doc.text('Overtime Amount', leftMargin + 7.5, currentY + 4.2);
-    const otLabelEndX = leftMargin + 7.5 + doc.getTextWidth('Overtime Amount') + 2.5;
-
-    const otSubtitle = !isOtAssigned
-        ? 'OT Not Assigned to this Employee'
-        : !otIncluded
-            ? 'Overtime excluded from calculation'
-            : `${formatHoursToHM(otHrsVal)}${otRateVal > 0 ? ` @ Rs. ${otRateVal}/hr` : ''}`;
-
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.0);
-    doc.setTextColor(TEXT_MUTED[0], TEXT_MUTED[1], TEXT_MUTED[2]);
-    doc.text(`(${otSubtitle})`, otLabelEndX, currentY + 4.2);
-
-    if (!isOtAssigned) {
         doc.setFont('helvetica', 'bold');
-        doc.setFontSize(7.2);
+        doc.setFontSize(7.5);
+        doc.setTextColor(TEXT_DARK[0], TEXT_DARK[1], TEXT_DARK[2]);
+        doc.text('Overtime Amount', leftMargin + 7.5, currentY + 4.2);
+        const otLabelEndX = leftMargin + 7.5 + doc.getTextWidth('Overtime Amount') + 2.5;
+
+        const otSubtitle = `${formatHoursToHM(otHrsVal)}${otRateVal > 0 ? ` @ Rs. ${otRateVal}/hr` : ''}`;
+
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(7.0);
         doc.setTextColor(TEXT_MUTED[0], TEXT_MUTED[1], TEXT_MUTED[2]);
-        doc.text('Not Assigned', rightMargin - 4, currentY + 4.2, { align: 'right' });
-    } else {
+        doc.text(`(${otSubtitle})`, otLabelEndX, currentY + 4.2);
+
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(8.0);
         doc.setTextColor(VIBRANT_BLUE[0], VIBRANT_BLUE[1], VIBRANT_BLUE[2]);
         doc.text(`+ Rs. ${formatCurrencyRupee(otAmountVal)}`, rightMargin - 4, currentY + 4.3, { align: 'right' });
-    }
 
-    currentY += otStripH + 2.5;
+        currentY += otStripH + 2.5;
+    }
 
     // 5. Employer Contributions Strip (PF & ESI Employer)
     const pfEmployer = safeNum(data.pr_pf_employer);
@@ -1311,9 +1303,13 @@ export function renderFormat2Payslip(doc: jsPDF, data: PayrollData): void {
 
     const usesFixedEarningsT2 = (data as any).fixed_basic_salary !== undefined;
     const dispBasicT2 = safeNum((data as any).fixed_basic_salary ?? data.pr_basic_salary);
+    const dispDaT2 = safeNum((data as any).fixed_da ?? data.pr_da);
     const dispHraT2 = safeNum((data as any).fixed_hra ?? data.pr_hra);
-    const dispConvT2 = safeNum((data as any).fixed_conveyance ?? ((data as any).pr_conveyance !== undefined ? (data as any).pr_conveyance : data.pr_da));
-    const dispMedT2 = safeNum((data as any).fixed_medical ?? ((data as any).pr_medical !== undefined ? (data as any).pr_medical : data.pr_lta));
+    const dispConvT2 = safeNum((data as any).fixed_conveyance ?? (data as any).pr_conveyance);
+    const dispMedT2 = safeNum((data as any).fixed_medical ?? (data as any).pr_medical ?? data.pr_lta);
+    const rawLtaT2 = safeNum((data as any).fixed_lta ?? data.pr_lta);
+    const dispLtaT2 = rawLtaT2 > 0 && Math.abs(rawLtaT2 - dispMedT2) > 0.01 ? rawLtaT2 : 0;
+    const dispOtherT2 = safeNum((data as any).fixed_other_allowance ?? (data as any).pr_other_allowance);
     const dispSpecT2 = safeNum((data as any).fixed_special_allowance ?? data.pr_special_allowance);
     const dispBonusT2 = safeNum((data as any).fixed_bonus ?? data.pr_bonus);
     const dispLopDedT2 = usesFixedEarningsT2 ? safeNum((data as any).effective_lop_deduction ?? (data as any).pr_lop_deduction) : 0;
@@ -1321,9 +1317,12 @@ export function renderFormat2Payslip(doc: jsPDF, data: PayrollData): void {
     const earnItems: [string, number][] = [];
     if (dispBasicT2 > 0) earnItems.push(['BASIC', dispBasicT2]);
     if (hasComponentsT2) {
+        if (dispDaT2 > 0) earnItems.push(['DA', dispDaT2]);
         if (dispConvT2 > 0) earnItems.push(['CONVEYANCE', dispConvT2]);
         if (dispHraT2 > 0) earnItems.push(['HRA', dispHraT2]);
         if (dispMedT2 > 0) earnItems.push(['MEDICAL', dispMedT2]);
+        if (dispLtaT2 > 0) earnItems.push(['LTA', dispLtaT2]);
+        if (dispOtherT2 > 0) earnItems.push(['OTHER ALLOW', dispOtherT2]);
         if (dispSpecT2 > 0) earnItems.push(['SPL ALLOW', dispSpecT2]);
         if (dispBonusT2 > 0) earnItems.push(['BONUS', dispBonusT2]);
     }
@@ -1416,21 +1415,8 @@ export function renderFormat2Payslip(doc: jsPDF, data: PayrollData): void {
     doc.text('Net Pay', 37.5, netPayY + 5, { align: 'center' });
     doc.text(formatNumber(netSalaryVal), 92.5, netPayY + 5, { align: 'center' });
 
-    if (!isOtAssignedT2) {
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(8.0);
-        doc.text('OVERTIME', 147.5, netPayY + 5, { align: 'center' });
-        doc.setFont('helvetica', 'normal');
-        doc.setFontSize(7.5);
-        doc.text('Not Assigned', 182.5, netPayY + 5, { align: 'center' });
-    } else if (!otIncludedT2) {
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(8.0);
-        doc.text('OVERTIME', 147.5, netPayY + 5, { align: 'center' });
-        doc.setFont('helvetica', 'normal');
-        doc.text('0.00', 182.5, netPayY + 5, { align: 'center' });
-    } else {
-        const otHrsT2 = safeNum(data.pr_ot_hours);
+    const otHrsT2 = (isOtAssignedT2 && otIncludedT2) ? safeNum(data.pr_ot_hours) : 0;
+    if (otHrsT2 > 0 || otAmountT2 > 0) {
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(8.0);
         doc.text(`OT (${formatHoursToHM(otHrsT2)})`, 147.5, netPayY + 5, { align: 'center' });

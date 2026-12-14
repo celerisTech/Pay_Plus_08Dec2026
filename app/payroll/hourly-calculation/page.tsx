@@ -142,7 +142,105 @@ export default function HourlyPayrollCalculatePage() {
     const [calculating, setCalculating] = useState(false);
     const [saving, setSaving] = useState(false);
     const [payrollData, setPayrollData] = useState<any | null>(null);
+    const [accumulatedUnpaidOt, setAccumulatedUnpaidOt] = useState<number>(0);
+    const [otPayoutChoice, setOtPayoutChoice] = useState<'full' | 'partial' | 'skip'>('full');
+    const [partialOtInput, setPartialOtInput] = useState<string>('');
+    const [otPayoutMode, setOtPayoutMode] = useState<'auto_include' | 'ask_before_salary' | 'standalone_only'>('ask_before_salary');
+    const [showOtPromptModal, setShowOtPromptModal] = useState(false);
+    const [otPromptHandledMonth, setOtPromptHandledMonth] = useState<string>('');
+    const otReturnSkipMonthRef = useRef<string | null>(null);
     const [prepStatus, setPrepStatus] = useState<PreparationStatusState | null>(null);
+    const isSalaryPrepDateToday = Boolean(
+        prepStatus && !prepStatus.loading && prepStatus.isScheduleEnabled && prepStatus.isDueToday
+    );
+
+    useEffect(() => {
+        if (!selectedCompany) return;
+        const monthKey = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
+        const hasFromParam = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('from') === 'ot-payout';
+        if (hasFromParam && otReturnSkipMonthRef.current === null) {
+            otReturnSkipMonthRef.current = monthKey;
+        }
+        const skipPopupForReturn = hasFromParam && otReturnSkipMonthRef.current === monthKey;
+        let cancelled = false;
+        authenticatedFetch(`/api/payroll/ot-payout/settings?companyId=${selectedCompany}`)
+            .then(r => r.json())
+            .then(d => {
+                if (cancelled || !d?.success || !d.mode) return;
+                setOtPayoutMode(d.mode);
+                if (d.mode === 'auto_include') {
+                    setIncludeOT(true);
+                    setShowOtPromptModal(false);
+                } else if (d.mode === 'standalone_only') {
+                    setIncludeOT(false);
+                    setOtPayoutChoice('skip');
+                    const savedChoice = typeof window !== 'undefined'
+                        ? sessionStorage.getItem(`otPromptHandled_${selectedCompany}_hourly_${monthKey}`)
+                        : null;
+                    if (!savedChoice && otPromptHandledMonth !== monthKey && !skipPopupForReturn) {
+                        setShowOtPromptModal(isSalaryPrepDateToday);
+                    } else if (savedChoice || skipPopupForReturn) {
+                        setOtPromptHandledMonth(monthKey);
+                        setShowOtPromptModal(false);
+                    }
+                } else if (d.mode === 'ask_before_salary') {
+                    const savedChoice = typeof window !== 'undefined'
+                        ? sessionStorage.getItem(`otPromptHandled_${selectedCompany}_hourly_${monthKey}`)
+                        : null;
+                    if (savedChoice === 'yes') {
+                        setIncludeOT(true);
+                        setOtPromptHandledMonth(monthKey);
+                        setShowOtPromptModal(false);
+                    } else if (savedChoice === 'no') {
+                        setIncludeOT(false);
+                        setOtPayoutChoice('skip');
+                        setOtPromptHandledMonth(monthKey);
+                        setShowOtPromptModal(false);
+                    } else if (otPromptHandledMonth !== monthKey && !skipPopupForReturn) {
+                        setShowOtPromptModal(isSalaryPrepDateToday);
+                    } else if (skipPopupForReturn) {
+                        setOtPromptHandledMonth(monthKey);
+                        setShowOtPromptModal(false);
+                    }
+                }
+            })
+            .catch(() => {});
+        return () => { cancelled = true; };
+    }, [selectedCompany, selectedYear, selectedMonth, otPromptHandledMonth, setIncludeOT, isSalaryPrepDateToday]);
+
+    useEffect(() => {
+        const empId = payrollData?.employeeId || (selectedEmployeeIds.length === 1 ? Number(selectedEmployeeIds[0]) : 0);
+        if (!empId || !selectedCompany) {
+            setAccumulatedUnpaidOt(0);
+            return;
+        }
+        const monthStr = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
+        let cancelled = false;
+        (async () => {
+            try {
+                const res = await authenticatedFetch(
+                    `/api/payroll/ot-payout?companyId=${selectedCompany}&employeeId=${empId}&month=${monthStr}`
+                );
+                const data = await res.json();
+                if (!cancelled && data.success) {
+                    setAccumulatedUnpaidOt(Number(data.unpaidBalance || 0));
+                    if (data.salaryDecision === 'skip') {
+                        setOtPayoutChoice('skip');
+                    } else if (data.salaryDecision === 'partial') {
+                        setOtPayoutChoice('partial');
+                        setPartialOtInput(String(data.salaryDecisionAmount ?? 0));
+                    } else if (data.salaryDecision === 'full') {
+                        setOtPayoutChoice('full');
+                    }
+                }
+            } catch {
+                // ignore
+            }
+        })();
+        return () => {
+            cancelled = true;
+        };
+    }, [payrollData?.employeeId, selectedEmployeeIds, selectedCompany, selectedYear, selectedMonth]);
     const isPeriodLocked = Boolean(prepStatus?.isPrepared);
     const lockedEmployeeIdSet = useMemo(() => {
         const set = new Set<number>();
@@ -184,7 +282,7 @@ export default function HourlyPayrollCalculatePage() {
 
     // Cascading subdepartments
     useEffect(() => {
-        if (selectedDepartment) {
+        if (selectedDepartment && selectedDepartment !== 'UNASSIGNED') {
             fetchWithCache(`/api/department-subcategory?department_id=${selectedDepartment}`)
                 .then(data => {
                     if (data?.success) setSubdepartments(data.data || []);
@@ -436,6 +534,13 @@ export default function HourlyPayrollCalculatePage() {
         if (!confirmed) return;
 
         setSaving(true);
+        const effectiveIncludeOT = includeOT && otPayoutChoice !== 'skip';
+        const rawOtAmt = Number(payrollData.otAmount || 0);
+        const effectiveApprovedOt = !effectiveIncludeOT
+            ? 0
+            : otPayoutChoice === 'partial'
+                ? Math.max(0, Number(partialOtInput || 0))
+                : rawOtAmt;
         try {
             const res = await authenticatedFetch('/api/payroll/hourly', {
                 method: 'POST',
@@ -444,9 +549,11 @@ export default function HourlyPayrollCalculatePage() {
                     employeeId: parseInt(selectedEmployeeIds[0]),
                     fromDate,
                     toDate,
-                    includeOT,
+                    includeOT: effectiveIncludeOT,
                     includeAdvanceGiven,
                     includeAdvanceDeduction,
+                    approvedOtAmount: effectiveApprovedOt,
+                    approvedOtHours: effectiveApprovedOt > 0 ? (payrollData.otEligibleHours || payrollData.otHours || 0) : 0,
                     save: true
                 })
             });
@@ -851,6 +958,7 @@ export default function HourlyPayrollCalculatePage() {
                                         className="w-full px-3.5 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-amber-500 bg-white"
                                     >
                                         <option value="">All Departments</option>
+                                        <option value="UNASSIGNED">No Department (Unassigned)</option>
                                         {departments.map(d => (
                                             <option key={d.pr_department_id} value={d.pr_department_id}>
                                                 {d.pr_department_name}
@@ -872,7 +980,7 @@ export default function HourlyPayrollCalculatePage() {
                                             setSelectedEmployeeIds([]);
                                             setPayrollData(null);
                                         }}
-                                        disabled={!selectedDepartment}
+                                        disabled={!selectedDepartment || selectedDepartment === 'UNASSIGNED'}
                                         className="w-full px-3.5 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-amber-500 bg-white disabled:bg-gray-50"
                                     >
                                         <option value="">All Sub Departments</option>
@@ -1171,11 +1279,20 @@ export default function HourlyPayrollCalculatePage() {
                         {/* PARTITION 2 & 3: Earnings / Deductions + Net Salary */}
                         {(() => {
                             const dispBasic = payrollData.fixedBasicSalary ?? payrollData.basicSalary ?? 0;
-                            const dispOtAmount = payrollData.otAmount || 0;
-                            const dispGross = payrollData.fixedGrossSalary ?? Math.max(0, Math.round(((payrollData.grossSalary || 0) - dispOtAmount) * 100) / 100);
+                            const rawOtAmount = Number(payrollData.otAmount || 0);
+                            const effectiveIncludeOT = includeOT && otPayoutChoice !== 'skip';
+                            const dispOtAmount = !effectiveIncludeOT
+                                ? 0
+                                : otPayoutChoice === 'partial'
+                                    ? Math.max(0, Number(partialOtInput || 0))
+                                    : rawOtAmount;
+                            const dispGross = payrollData.fixedGrossSalary ?? Math.max(0, Math.round(((payrollData.grossSalary || 0) - rawOtAmount) * 100) / 100);
                             const dispLop = payrollData.lopDeduction || 0;
                             const dispTotalDed = payrollData.displayTotalDeductions ?? Math.round(((payrollData.totalDeductions || 0) + dispLop) * 100) / 100;
                             const afterDedAmount = Math.max(0, Math.round((dispGross - dispTotalDed) * 100) / 100);
+                            const adjustedNetSalary = otPayoutChoice === 'full' && effectiveIncludeOT
+                                ? Number(payrollData.netSalary || 0)
+                                : Math.max(0, Math.round((Number(payrollData.grossSalary || 0) - rawOtAmount - Number(payrollData.totalDeductions || 0) + dispOtAmount) * 100) / 100);
 
                             return (
                                 <>
@@ -1296,12 +1413,25 @@ export default function HourlyPayrollCalculatePage() {
                                         <span className="text-sm font-bold text-gray-900 uppercase tracking-wide flex items-center gap-2 flex-wrap">
                                             Overtime Amount
                                             <span className="text-xs font-semibold bg-blue-100 text-blue-700 px-2 py-0.5 rounded">Added After Deductions</span>
+                                            {otPayoutChoice === 'partial' && effectiveIncludeOT && (
+                                                <span className="text-xs bg-purple-100 text-purple-700 px-2 py-0.5 rounded font-semibold">Partial OT Payout</span>
+                                            )}
+                                            {otPayoutChoice === 'skip' && (
+                                                <span className="text-xs bg-amber-100 text-amber-800 px-2 py-0.5 rounded font-semibold">Skipped (Carried Forward)</span>
+                                            )}
                                         </span>
                                         <span className="text-xs text-blue-700 font-medium block mt-0.5">
                                             {payrollData.otRatePerHour && payrollData.otRatePerHour > 0
                                                 ? `${formatHoursToHM(payrollData.otHours || 0)} @ ${payrollData.hasSplitRates && payrollData.appliedRates && payrollData.appliedRates.length > 1 ? `Split Rates ₹${payrollData.appliedRates.join(' / ₹')}` : `₹${payrollData.otRatePerHour.toFixed(2)}/hr`}`
                                                 : payrollData.otMessage || 'Calculated overtime pay (excluded from Regular Gross Salary)'}
                                         </span>
+                                        {accumulatedUnpaidOt > 0 && (
+                                            <span className="text-xs font-semibold text-purple-700 bg-purple-100 px-2 py-0.5 rounded inline-block mt-1">
+                                                Accumulated Unpaid OT: ₹{accumulatedUnpaidOt.toFixed(2)}
+                                                {dispOtAmount > 0 && ` → Remaining after pay: ₹${Math.max(0, accumulatedUnpaidOt - dispOtAmount).toFixed(2)}`}
+                                                {' '}(Manage in OT Payout)
+                                            </span>
+                                        )}
                                     </div>
                                 </div>
                                 <span className="text-xl sm:text-2xl font-black text-blue-600 shrink-0">+ ₹{dispOtAmount.toFixed(2)}</span>
@@ -1316,7 +1446,7 @@ export default function HourlyPayrollCalculatePage() {
                                         Net Salary (Take Home)
                                     </div>
                                     <div className="text-3xl sm:text-4xl font-black text-green-600">
-                                        ₹{payrollData.netSalary?.toFixed(2)}
+                                        ₹{adjustedNetSalary.toFixed(2)}
                                     </div>
                                     <div className="text-xs text-gray-600 font-medium">
                                         Based on {payrollData.totalWorkHours || 0} clocked hours
@@ -1350,7 +1480,7 @@ export default function HourlyPayrollCalculatePage() {
                                     grossSalary={dispGross}
                                     totalDeductions={dispTotalDed}
                                     otAmount={dispOtAmount}
-                                    netSalary={payrollData.netSalary || 0}
+                                    netSalary={adjustedNetSalary}
                                     netLabel="Net Payable"
                                 />
                                 {canCreateHourly && (
@@ -1408,6 +1538,127 @@ export default function HourlyPayrollCalculatePage() {
                                 </div>
                             </div>
                         )}
+                    </div>
+                )}
+
+                {/* OT Payout Prompt Modal (ask_before_salary mode) */}
+                {showOtPromptModal && (
+                    <div className="fixed inset-0 bg-black/50 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+                        <div className="bg-white rounded-2xl p-6 shadow-2xl max-w-md w-full border border-gray-200 space-y-4">
+                            <div className="flex items-start gap-3">
+                                <div className="p-2.5 rounded-xl bg-purple-100 text-purple-700">
+                                    <Clock className="w-5 h-5" />
+                                </div>
+                                <div>
+                                    <h3 className="text-base font-bold text-gray-900">
+                                        {otPayoutMode === 'standalone_only'
+                                            ? `OT is Skipped for ${selectedYear}-${String(selectedMonth).padStart(2, '0')}`
+                                            : `Include OT Payout for ${`${selectedYear}-${String(selectedMonth).padStart(2, '0')}`}?`}
+                                    </h3>
+                                    <p className="text-xs text-gray-500 mt-1">
+                                        {otPayoutMode === 'standalone_only'
+                                            ? 'OT is currently set to Skip for this month. Do you want to keep it skipped, or go to OT Payout to manage it?'
+                                            : 'Choose whether to manage and pay OT now, or skip and carry forward the earned OT balance to future months.'}
+                                    </p>
+                                </div>
+                            </div>
+                            <div className="flex flex-col sm:flex-row gap-2 pt-2">
+                                {otPayoutMode === 'standalone_only' ? (
+                                    <>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                const monthKey = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
+                                                if (typeof window !== 'undefined') {
+                                                    sessionStorage.setItem(`otPromptHandled_${selectedCompany}_hourly_${monthKey}`, 'no');
+                                                }
+                                                setOtPromptHandledMonth(monthKey);
+                                                setShowOtPromptModal(false);
+                                                setIncludeOT(false);
+                                                setOtPayoutChoice('skip');
+                                                authenticatedFetch('/api/payroll/ot-payout', {
+                                                    method: 'POST',
+                                                    headers: { 'Content-Type': 'application/json' },
+                                                    body: JSON.stringify({
+                                                        action: 'sync_company_month',
+                                                        companyId: selectedCompany,
+                                                        month: monthKey,
+                                                    }),
+                                                }).catch(() => {});
+                                            }}
+                                            className="flex-1 px-4 py-2.5 text-xs font-semibold rounded-xl bg-purple-600 text-white hover:bg-purple-700 transition-colors"
+                                        >
+                                            Yes, Keep Skipped
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                const monthKey = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
+                                                if (typeof window !== 'undefined') {
+                                                    sessionStorage.setItem(`otPromptHandled_${selectedCompany}_hourly_${monthKey}`, 'yes');
+                                                }
+                                                setOtPromptHandledMonth(monthKey);
+                                                setShowOtPromptModal(false);
+                                                const rtPath = typeof window !== 'undefined' && window.location.pathname.startsWith('/payroll/salary-calculation')
+                                                    ? '/payroll/salary-calculation?type=hourly'
+                                                    : '/payroll/hourly-calculation';
+                                                router.push(`/payroll/ot-payout?type=hourly&returnTo=${encodeURIComponent(rtPath)}`);
+                                            }}
+                                            className="flex-1 px-4 py-2.5 text-xs font-semibold rounded-xl bg-gray-100 text-gray-700 hover:bg-gray-200 transition-colors"
+                                        >
+                                            No, Manage OT Payout
+                                        </button>
+                                    </>
+                                ) : (
+                                    <>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                const monthKey = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
+                                                if (typeof window !== 'undefined') {
+                                                    sessionStorage.setItem(`otPromptHandled_${selectedCompany}_hourly_${monthKey}`, 'yes');
+                                                }
+                                                setOtPromptHandledMonth(monthKey);
+                                                setShowOtPromptModal(false);
+                                                setIncludeOT(true);
+                                                const rtPath = typeof window !== 'undefined' && window.location.pathname.startsWith('/payroll/salary-calculation')
+                                                    ? '/payroll/salary-calculation?type=hourly'
+                                                    : '/payroll/hourly-calculation';
+                                                router.push(`/payroll/ot-payout?type=hourly&returnTo=${encodeURIComponent(rtPath)}`);
+                                            }}
+                                            className="flex-1 px-4 py-2.5 text-xs font-semibold rounded-xl bg-purple-600 text-white hover:bg-purple-700 transition-colors"
+                                        >
+                                            Yes, Manage OT Payout
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                const monthKey = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
+                                                if (typeof window !== 'undefined') {
+                                                    sessionStorage.setItem(`otPromptHandled_${selectedCompany}_hourly_${monthKey}`, 'no');
+                                                }
+                                                setOtPromptHandledMonth(monthKey);
+                                                setShowOtPromptModal(false);
+                                                setIncludeOT(false);
+                                                setOtPayoutChoice('skip');
+                                                authenticatedFetch('/api/payroll/ot-payout', {
+                                                    method: 'POST',
+                                                    headers: { 'Content-Type': 'application/json' },
+                                                    body: JSON.stringify({
+                                                        action: 'sync_company_month',
+                                                        companyId: selectedCompany,
+                                                        month: monthKey,
+                                                    }),
+                                                }).catch(() => {});
+                                            }}
+                                            className="flex-1 px-4 py-2.5 text-xs font-semibold rounded-xl bg-gray-100 text-gray-700 hover:bg-gray-200 transition-colors"
+                                        >
+                                            No, Skip & Carry Forward
+                                        </button>
+                                    </>
+                                )}
+                            </div>
+                        </div>
                     </div>
                 )}
             </div>

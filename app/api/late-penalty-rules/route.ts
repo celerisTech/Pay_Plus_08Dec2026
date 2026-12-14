@@ -2,7 +2,11 @@ import { NextRequest, NextResponse } from 'next/server';
 import pool, { RowDataPacket, ResultSetHeader } from '@/lib/db';
 import { verifyAuth, checkPermission } from '../utils/auth';
 import { logActivity } from '@/lib/activity-logger';
-import { recalculateCompanyPenaltyTimelines } from '@/lib/late-penalty-service';
+import {
+    ensurePenaltySchema,
+    recalculateCompanyPenaltyTimelines,
+    recordPenaltyRuleHistoryChange,
+} from '@/lib/late-penalty-service';
 
 export const dynamic = 'force-dynamic';
 
@@ -46,7 +50,21 @@ export async function GET(request: NextRequest) {
 
         const [rows] = await pool.query<RowDataPacket[]>(query, params);
 
-        const res = NextResponse.json({ success: true, data: rows });
+        await ensurePenaltySchema();
+        let historyQuery = `
+      SELECT h.*, DATE_FORMAT(h.pr_effective_from, '%Y-%m-%d') AS pr_effective_from
+      FROM pr_late_penalty_rule_history h
+      WHERE 1=1
+    `;
+        const historyParams: any[] = [];
+        if (companyId) {
+            historyQuery += ' AND h.pr_company_id = ?';
+            historyParams.push(companyId);
+        }
+        historyQuery += ' ORDER BY h.pr_effective_from DESC, h.pr_history_id DESC LIMIT 50';
+        const [historyRows] = await pool.query<RowDataPacket[]>(historyQuery, historyParams);
+
+        const res = NextResponse.json({ success: true, data: rows, history: historyRows });
         res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
         res.headers.set('Pragma', 'no-cache');
         res.headers.set('Expires', '0');
@@ -157,6 +175,22 @@ export async function POST(request: NextRequest) {
                 );
             }
 
+            await recordPenaltyRuleHistoryChange({
+                companyId: Number(pr_company_id),
+                ruleId: Number(existing[0].pr_rule_id),
+                effectiveFromDate: fromDate,
+                previousRule: oldRows[0] || null,
+                nextRule: {
+                    maxFreeCount: Number(pr_max_permissions_count),
+                    penaltyDays: Number(pr_permission_penalty_days),
+                    lateThreshold: Number(pr_late_occurrence_threshold),
+                    earlyExitThreshold: Number(pr_early_exit_occurrence_threshold),
+                    permissionExceededAction: pr_permission_exceeded_action,
+                    isActive: Boolean(pr_is_active),
+                },
+                userId: Number(user.userId) || null,
+            });
+
             const recalcResult = await recalculateCompanyPenaltyTimelines({
                 companyId: Number(pr_company_id),
                 fromDate,
@@ -204,6 +238,22 @@ export async function POST(request: NextRequest) {
                     'pr_late_penalty_rules_activity_logs'
                 );
             }
+
+            await recordPenaltyRuleHistoryChange({
+                companyId: Number(pr_company_id),
+                ruleId: Number(result.insertId),
+                effectiveFromDate: fromDate,
+                previousRule: null,
+                nextRule: {
+                    maxFreeCount: Number(pr_max_permissions_count),
+                    penaltyDays: Number(pr_permission_penalty_days),
+                    lateThreshold: Number(pr_late_occurrence_threshold),
+                    earlyExitThreshold: Number(pr_early_exit_occurrence_threshold),
+                    permissionExceededAction: pr_permission_exceeded_action,
+                    isActive: Boolean(pr_is_active),
+                },
+                userId: Number(user.userId) || null,
+            });
 
             const recalcResult = await recalculateCompanyPenaltyTimelines({
                 companyId: Number(pr_company_id),
@@ -311,6 +361,21 @@ export async function PUT(request: NextRequest) {
                 null,
                 'pr_late_penalty_rules_activity_logs'
             );
+            await recordPenaltyRuleHistoryChange({
+                companyId: Number(oldRows[0].pr_company_id),
+                ruleId: Number(ruleId),
+                effectiveFromDate: fromDate,
+                previousRule: oldRows[0],
+                nextRule: {
+                    maxFreeCount: Number(pr_max_permissions_count),
+                    penaltyDays: Number(pr_permission_penalty_days),
+                    lateThreshold: Number(pr_late_occurrence_threshold),
+                    earlyExitThreshold: Number(pr_early_exit_occurrence_threshold),
+                    permissionExceededAction: pr_permission_exceeded_action,
+                    isActive: Boolean(pr_is_active),
+                },
+                userId: Number(user.userId) || null,
+            });
             const recalcResult = await recalculateCompanyPenaltyTimelines({
                 companyId: Number(oldRows[0].pr_company_id),
                 fromDate,
@@ -381,6 +446,14 @@ export async function DELETE(request: NextRequest) {
                 null,
                 'pr_late_penalty_rules_activity_logs'
             );
+            await recordPenaltyRuleHistoryChange({
+                companyId: Number(oldRows[0].pr_company_id),
+                ruleId: Number(ruleId),
+                effectiveFromDate: fromDate,
+                previousRule: oldRows[0],
+                nextRule: null,
+                userId: Number(user.userId) || null,
+            });
             const recalcResult = await recalculateCompanyPenaltyTimelines({
                 companyId: Number(oldRows[0].pr_company_id),
                 fromDate,

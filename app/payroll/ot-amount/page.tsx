@@ -43,6 +43,8 @@ interface EmployeeSummaryRow {
     totalOtHours: number;
     totalOtMinutes: number;
     totalOtAmount: number;
+    paidOtAmount?: number;
+    remainingOtAmount?: number;
     otRatePerHour: number;
     hasSplitRates: boolean;
     appliedRates: number[];
@@ -2350,6 +2352,8 @@ export default function OTReportPage() {
                                                     <th className="py-3.5 px-3 text-center">OT Rate</th>
                                                     <th className="py-3.5 px-3 text-center">OT Hours</th>
                                                     <th className="py-3.5 px-4 text-center">OT Amount</th>
+                                                    <th className="py-3.5 px-4 text-center">Paid OT</th>
+                                                    <th className="py-3.5 px-4 text-center">Remaining</th>
                                                     <th className="py-3.5 px-4 text-right">Details</th>
                                                 </tr>
                                             </thead>
@@ -2437,6 +2441,12 @@ export default function OTReportPage() {
                                                                         <td className={`py-3 px-4 text-center font-bold tabular-nums whitespace-nowrap ${hasOt ? 'text-emerald-600' : 'text-slate-400'}`}>
                                                                             {row.isCalculated ? formatINR(otAmount) : '—'}
                                                                         </td>
+                                                                        <td className="py-3 px-4 text-center font-semibold tabular-nums whitespace-nowrap text-blue-600">
+                                                                            {row.isCalculated ? formatINR(emp.paidOtAmount || 0) : '—'}
+                                                                        </td>
+                                                                        <td className={`py-3 px-4 text-center font-bold tabular-nums whitespace-nowrap ${(emp.remainingOtAmount ?? otAmount) > 0 ? 'text-amber-600' : 'text-slate-400'}`}>
+                                                                            {row.isCalculated ? formatINR(emp.remainingOtAmount ?? otAmount) : '—'}
+                                                                        </td>
                                                                         <td className="py-3 px-4 text-right whitespace-nowrap">
                                                                             <span className="inline-flex items-center gap-1 text-xs sm:text-sm font-semibold text-indigo-600 group-hover:translate-x-0.5 transition-transform">
                                                                                 Details
@@ -2508,6 +2518,8 @@ export default function OTReportPage() {
                                                     <th className="py-3.5 px-3 text-center">OT Rate</th>
                                                     <th className="py-3.5 px-3 text-center">OT Hours</th>
                                                     <th className="py-3.5 px-4 text-center">OT Amount</th>
+                                                    <th className="py-3.5 px-4 text-center">Paid OT</th>
+                                                    <th className="py-3.5 px-4 text-center">Remaining</th>
                                                     <th className="py-3.5 px-4 text-right">Details</th>
                                                 </tr>
                                             </thead>
@@ -2579,6 +2591,12 @@ export default function OTReportPage() {
                                                             </td>
                                                             <td className={`py-3.5 px-4 text-center font-bold tabular-nums whitespace-nowrap ${hasOt ? 'text-emerald-600' : 'text-slate-400'}`}>
                                                                 {row.isCalculated ? formatINR(otAmount) : '—'}
+                                                            </td>
+                                                            <td className="py-3.5 px-4 text-center font-semibold tabular-nums whitespace-nowrap text-blue-600">
+                                                                {row.isCalculated ? formatINR(emp.paidOtAmount || 0) : '—'}
+                                                            </td>
+                                                            <td className={`py-3.5 px-4 text-center font-bold tabular-nums whitespace-nowrap ${(emp.remainingOtAmount ?? otAmount) > 0 ? 'text-amber-600' : 'text-slate-400'}`}>
+                                                                {row.isCalculated ? formatINR(emp.remainingOtAmount ?? otAmount) : '—'}
                                                             </td>
                                                             <td className="py-3.5 px-4 text-right whitespace-nowrap">
                                                                 <span className="inline-flex items-center gap-1 text-sm font-semibold text-indigo-600 group-hover:translate-x-0.5 transition-transform">

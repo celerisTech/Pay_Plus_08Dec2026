@@ -949,8 +949,14 @@ export default function ShiftMasterView({
                                 <th className="px-6 py-3.5 text-left text-[11px] font-semibold text-gray-500 uppercase tracking-wider">
                                     Schedule
                                 </th>
+                                <th className="px-5 py-3.5 text-center text-[11px] font-semibold text-gray-500 uppercase tracking-wider">
+                                    Grace (In / Out)
+                                </th>
+                                <th className="px-5 py-3.5 text-center text-[11px] font-semibold text-gray-500 uppercase tracking-wider">
+                                    Break
+                                </th>
                                 <th className="px-6 py-3.5 text-center text-[11px] font-semibold text-gray-500 uppercase tracking-wider">
-                                    Night Shift
+                                    Shift Type
                                 </th>
                                 <th className="px-6 py-3.5 text-center text-[11px] font-semibold text-gray-500 uppercase tracking-wider">
                                     Status
@@ -963,7 +969,7 @@ export default function ShiftMasterView({
                         <tbody className="divide-y divide-gray-200 bg-white">
                             {loading ? (
                                 <tr>
-                                    <td colSpan={6} className="px-4 py-12 text-center text-gray-500">
+                                    <td colSpan={8} className="px-4 py-12 text-center text-gray-500">
                                         <div className="flex flex-col items-center justify-center min-h-[140px] w-full">
                                             <div className="w-9 h-9 border-3 border-gray-200 border-t-blue-600 rounded-full animate-spin"></div>
                                             <p className="mt-3 text-xs font-semibold text-gray-500 animate-pulse">Loading shifts...</p>
@@ -972,7 +978,7 @@ export default function ShiftMasterView({
                                 </tr>
                             ) : shifts.length === 0 ? (
                                 <tr>
-                                    <td colSpan={6} className="px-4 py-12 text-center text-gray-500">
+                                    <td colSpan={8} className="px-4 py-12 text-center text-gray-500">
                                         <div className="flex flex-col items-center justify-center">
                                             <svg className="w-10 h-10 text-gray-300 mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
@@ -1010,6 +1016,21 @@ export default function ShiftMasterView({
                                                     <span>{formatShortDaysLabel(shift.pr_short_days, shift.pr_is_saturday_short_day, true) || 'Sat'}: {formatShiftTime(shift.pr_saturday_start_time || '09:30')} - {formatShiftTime(shift.pr_saturday_end_time || '16:00')} (Full Day)</span>
                                                 </div>
                                             ) : null}
+                                        </td>
+                                        <td className="px-5 py-3.5 whitespace-nowrap text-center">
+                                            <div className="inline-flex items-center gap-1.5 text-xs font-semibold">
+                                                <span className="bg-blue-50 text-blue-700 px-2 py-0.5 rounded">
+                                                    In: {shift.pr_grace_in_minutes ?? 0}m
+                                                </span>
+                                                <span className="bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded">
+                                                    Out: {shift.pr_grace_out_minutes ?? 0}m
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td className="px-5 py-3.5 whitespace-nowrap text-center">
+                                            <span className="bg-amber-50 text-amber-700 px-2.5 py-0.5 rounded text-xs font-semibold">
+                                                {shift.pr_break_minutes ?? 0} mins
+                                            </span>
                                         </td>
                                         <td className="px-6 py-3.5 whitespace-nowrap text-center">
                                             {shift.pr_is_night_shift ? (

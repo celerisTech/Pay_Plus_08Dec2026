@@ -460,7 +460,7 @@ export async function GET(request: NextRequest) {
         }
 
         // 3. Map employee list with roles and status calculations
-        const employeeList = Array.isArray(employees) ? employees.map((e: any) => {
+        let employeeList = Array.isArray(employees) ? employees.map((e: any) => {
             const empRoles = e.user_id && Array.isArray(userRoleAssignments) ? userRoleAssignments
                 .filter((ura: any) => ura.user_id === e.user_id)
                 .map((ura: any) => ({ id: ura.role_id, name: ura.role_name })) : [];
@@ -489,9 +489,9 @@ export async function GET(request: NextRequest) {
         const callerRole = String(user?.role || '').trim().toUpperCase();
         if (callerRole === 'MANAGER') {
             const mgrEmpId = String(user?.employeeId || user?.userId || '');
-            const mgrRow = users.find((u: any) => String(u.pr_employee_id || '') === mgrEmpId || String(u.internal_id || '') === mgrEmpId);
+            const mgrRow = employeeList.find((u: any) => String(u.pr_employee_id || '') === mgrEmpId || String(u.internal_id || '') === mgrEmpId);
             const mgrDeptId = mgrRow?.pr_department_id ? String(mgrRow.pr_department_id) : null;
-            users = users.filter((u: any) => {
+            employeeList = employeeList.filter((u: any) => {
                 if (String(u.pr_employee_id || '') === mgrEmpId || String(u.internal_id || '') === mgrEmpId) return true;
                 if (u.pr_reporting_to) {
                     return String(u.pr_reporting_to) === mgrEmpId;

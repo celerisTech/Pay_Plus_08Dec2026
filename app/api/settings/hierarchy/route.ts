@@ -1,13 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import pool, { ensureEmployeeReportingToCol, ensureApprovalHierarchyTables } from '@/lib/db';
-import { verifyAuth } from '@/app/api/utils/auth';
+import { verifyAuth, checkPermission } from '@/app/api/utils/auth';
+import { logActivity } from '@/lib/activity-logger';
 
 export const dynamic = 'force-dynamic';
-
-function isOwnerOrAdmin(user: any): boolean {
-    const role = String(user?.role || user?.pr_role || '').toUpperCase();
-    return role === 'OWNER' || role === 'SUPERADMIN' || role === 'MASTER' || role === 'ADMIN' || user?.userId === 1;
-}
 
 export async function GET(request: NextRequest) {
     const { authenticated, user } = verifyAuth(request);
@@ -21,7 +17,7 @@ export async function GET(request: NextRequest) {
         await ensureApprovalHierarchyTables(connection);
 
         const companyId = user.companyId || user.pr_company_id || null;
-        const isSuperAdmin = isOwnerOrAdmin(user);
+        const isSuperAdmin = (await checkPermission(user, 'USERS', 'view')) || (await checkPermission(user, 'ROLE_PERMISSION', 'view'));
 
         let query = `
             SELECT
@@ -103,7 +99,7 @@ export async function POST(request: NextRequest) {
     if (!authenticated || !user) {
         return NextResponse.json({ success: false, message: 'Unauthorized access' }, { status: 401 });
     }
-    if (!isOwnerOrAdmin(user)) {
+    if (!(await checkPermission(user, 'USERS', 'create'))) {
         return NextResponse.json({ success: false, message: 'Permission Denied' }, { status: 403 });
     }
 
@@ -123,10 +119,22 @@ export async function POST(request: NextRequest) {
                 return NextResponse.json({ success: false, message: 'Valid tier level and name are required' }, { status: 400 });
             }
 
-            await connection.query(
+            const [tierRes]: any = await connection.query(
                 `INSERT INTO pr_approval_hierarchy_tiers (pr_tier_level, pr_tier_name, pr_description, pr_can_approve_all, pr_can_approve_subordinates)
                  VALUES (?, ?, ?, ?, ?)`,
                 [level, name, description || null, canApproveAll, canApproveSubordinates]
+            );
+            await logActivity(
+                user?.companyId ?? null,
+                'Approval Hierarchy',
+                'pr_approval_hierarchy_tiers',
+                tierRes?.insertId || `${level}_${name}`,
+                'INSERT',
+                null,
+                { pr_tier_id: tierRes?.insertId, pr_tier_level: level, pr_tier_name: name, pr_description: description || null, pr_can_approve_all: canApproveAll, pr_can_approve_subordinates: canApproveSubordinates },
+                user?.username || user?.userId || 'SYSTEM',
+                null,
+                'pr_approval_hierarchy_tiers_activity_logs'
             );
             return NextResponse.json({ success: true, message: 'Hierarchy tier added' });
         }
@@ -138,10 +146,22 @@ export async function POST(request: NextRequest) {
             if (!requestType || !Number.isFinite(requesterTierLevel)) {
                 return NextResponse.json({ success: false, message: 'Invalid workflow rule' }, { status: 400 });
             }
-            await connection.query(
+            const [wfRes]: any = await connection.query(
                 `INSERT INTO pr_approval_workflows (pr_request_type, pr_requester_tier_level, pr_approver_scope, pr_is_active)
                  VALUES (?, ?, ?, 1)`,
                 [requestType, requesterTierLevel, approverScope]
+            );
+            await logActivity(
+                user?.companyId ?? null,
+                'Approval Hierarchy',
+                'pr_approval_workflows',
+                wfRes?.insertId || `${requestType}_${requesterTierLevel}`,
+                'INSERT',
+                null,
+                { pr_workflow_id: wfRes?.insertId, pr_request_type: requestType, pr_requester_tier_level: requesterTierLevel, pr_approver_scope: approverScope, pr_is_active: 1 },
+                user?.username || user?.userId || 'SYSTEM',
+                null,
+                'pr_approval_workflows_activity_logs'
             );
             return NextResponse.json({ success: true, message: 'Workflow rule added' });
         }
@@ -161,9 +181,9 @@ export async function PUT(request: NextRequest) {
         return NextResponse.json({ success: false, message: 'Unauthorized access' }, { status: 401 });
     }
 
-    if (!isOwnerOrAdmin(user)) {
+    if (!(await checkPermission(user, 'USERS', 'edit'))) {
         return NextResponse.json(
-            { success: false, message: 'Permission Denied: Only Owner or Admin can update approval hierarchy' },
+            { success: false, message: 'Permission Denied' },
             { status: 403 }
         );
     }
@@ -216,6 +236,7 @@ export async function PUT(request: NextRequest) {
             if (!Number.isFinite(tierId) || !Number.isFinite(tierLevel) || tierLevel < 1) {
                 return NextResponse.json({ success: false, message: 'Invalid tierId or tierLevel' }, { status: 400 });
             }
+            const [oldTierRows]: any = await connection.query(`SELECT * FROM pr_approval_hierarchy_tiers WHERE pr_tier_id = ? LIMIT 1`, [tierId]);
             if (tierName !== undefined) {
                 await connection.query(
                     `UPDATE pr_approval_hierarchy_tiers SET pr_tier_level = ?, pr_tier_name = ?, pr_description = ? WHERE pr_tier_id = ?`,
@@ -227,6 +248,19 @@ export async function PUT(request: NextRequest) {
                     [tierLevel, tierId]
                 );
             }
+            const [newTierRows]: any = await connection.query(`SELECT * FROM pr_approval_hierarchy_tiers WHERE pr_tier_id = ? LIMIT 1`, [tierId]);
+            await logActivity(
+                user?.companyId ?? null,
+                'Approval Hierarchy',
+                'pr_approval_hierarchy_tiers',
+                tierId,
+                'UPDATE',
+                oldTierRows?.[0] ?? null,
+                newTierRows?.[0] ?? null,
+                user?.username || user?.userId || 'SYSTEM',
+                null,
+                'pr_approval_hierarchy_tiers_activity_logs'
+            );
             return NextResponse.json({ success: true, message: 'Tier updated' });
         }
 
@@ -234,9 +268,23 @@ export async function PUT(request: NextRequest) {
             const workflowId = Number(body.workflowId);
             const approverScope = String(body.approverScope || 'BOTH').toUpperCase();
             const isActive = body.isActive ? 1 : 0;
+            const [oldWfRows]: any = await connection.query(`SELECT * FROM pr_approval_workflows WHERE pr_workflow_id = ? LIMIT 1`, [workflowId]);
             await connection.query(
                 `UPDATE pr_approval_workflows SET pr_approver_scope = ?, pr_is_active = ? WHERE pr_workflow_id = ?`,
                 [approverScope, isActive, workflowId]
+            );
+            const [newWfRows]: any = await connection.query(`SELECT * FROM pr_approval_workflows WHERE pr_workflow_id = ? LIMIT 1`, [workflowId]);
+            await logActivity(
+                user?.companyId ?? null,
+                'Approval Hierarchy',
+                'pr_approval_workflows',
+                workflowId,
+                'UPDATE',
+                oldWfRows?.[0] ?? null,
+                newWfRows?.[0] ?? null,
+                user?.username || user?.userId || 'SYSTEM',
+                null,
+                'pr_approval_workflows_activity_logs'
             );
             return NextResponse.json({ success: true, message: 'Workflow rule updated' });
         }
@@ -299,7 +347,7 @@ export async function DELETE(request: NextRequest) {
     if (!authenticated || !user) {
         return NextResponse.json({ success: false, message: 'Unauthorized access' }, { status: 401 });
     }
-    if (!isOwnerOrAdmin(user)) {
+    if (!(await checkPermission(user, 'USERS', 'delete'))) {
         return NextResponse.json({ success: false, message: 'Permission Denied' }, { status: 403 });
     }
 
@@ -310,11 +358,37 @@ export async function DELETE(request: NextRequest) {
         const workflowId = searchParams.get('workflowId');
 
         if (tierId) {
+            const [oldTierRows]: any = await connection.query(`SELECT * FROM pr_approval_hierarchy_tiers WHERE pr_tier_id = ? LIMIT 1`, [Number(tierId)]);
             await connection.query(`DELETE FROM pr_approval_hierarchy_tiers WHERE pr_tier_id = ?`, [Number(tierId)]);
+            await logActivity(
+                user?.companyId ?? null,
+                'Approval Hierarchy',
+                'pr_approval_hierarchy_tiers',
+                Number(tierId),
+                'DELETE',
+                oldTierRows?.[0] ?? null,
+                null,
+                user?.username || user?.userId || 'SYSTEM',
+                null,
+                'pr_approval_hierarchy_tiers_activity_logs'
+            );
             return NextResponse.json({ success: true, message: 'Tier deleted' });
         }
         if (workflowId) {
+            const [oldWfRows]: any = await connection.query(`SELECT * FROM pr_approval_workflows WHERE pr_workflow_id = ? LIMIT 1`, [Number(workflowId)]);
             await connection.query(`DELETE FROM pr_approval_workflows WHERE pr_workflow_id = ?`, [Number(workflowId)]);
+            await logActivity(
+                user?.companyId ?? null,
+                'Approval Hierarchy',
+                'pr_approval_workflows',
+                Number(workflowId),
+                'DELETE',
+                oldWfRows?.[0] ?? null,
+                null,
+                user?.username || user?.userId || 'SYSTEM',
+                null,
+                'pr_approval_workflows_activity_logs'
+            );
             return NextResponse.json({ success: true, message: 'Workflow rule deleted' });
         }
         return NextResponse.json({ success: false, message: 'Missing tierId or workflowId' }, { status: 400 });

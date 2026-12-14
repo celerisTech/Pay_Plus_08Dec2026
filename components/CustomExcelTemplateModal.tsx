@@ -3,11 +3,16 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { authenticatedFetch } from '@/app/utils/authHelper';
 import {
+    ALL_CUSTOM_EXPORT_FIELDS,
     CUSTOM_EXPORT_FIELDS,
     DEFAULT_EXPORT_TEMPLATES,
+    EMPTY_COLUMN_KEY_PREFIX,
     CustomExportColumn,
+    getCustomExportFields,
+    isCustomEmptyColumnKey,
     resolveCustomExportValue
 } from '@/lib/custom-export-fields';
+import { CompanySalaryComponentsConfig } from '@/lib/salary-components-config';
 
 interface CustomExcelTemplateModalProps {
     isOpen: boolean;
@@ -17,6 +22,7 @@ interface CustomExcelTemplateModalProps {
     onExport: (columns: CustomExportColumn[], templateName: string) => Promise<void>;
     onNotify: (msg: string, type: 'success' | 'error' | 'info') => void;
     onTemplatesChanged?: () => void;
+    companySalaryComponentsConfig?: CompanySalaryComponentsConfig | null;
 }
 
 type ModalTab = 'config' | 'preview';
@@ -28,12 +34,25 @@ export default function CustomExcelTemplateModal({
     exporting,
     onExport,
     onNotify,
-    onTemplatesChanged
+    onTemplatesChanged,
+    companySalaryComponentsConfig
 }: CustomExcelTemplateModalProps) {
-    const [templates, setTemplates] = useState<Record<string, CustomExportColumn[]>>(DEFAULT_EXPORT_TEMPLATES);
+    const availableFields = useMemo(
+        () => getCustomExportFields(companySalaryComponentsConfig),
+        [companySalaryComponentsConfig]
+    );
+    const dynamicDefaultCols = useMemo<CustomExportColumn[]>(
+        () => availableFields.map(f => ({ key: f.key, label: f.defaultLabel })),
+        [availableFields]
+    );
+
+    const [templates, setTemplates] = useState<Record<string, CustomExportColumn[]>>(() => ({
+        ...DEFAULT_EXPORT_TEMPLATES,
+        Default: dynamicDefaultCols
+    }));
     const [savedTemplateNames, setSavedTemplateNames] = useState<Set<string>>(new Set());
     const [activeTemplateName, setActiveTemplateName] = useState<string>('Default');
-    const [selectedCols, setSelectedCols] = useState<CustomExportColumn[]>(DEFAULT_EXPORT_TEMPLATES['Default']);
+    const [selectedCols, setSelectedCols] = useState<CustomExportColumn[]>(dynamicDefaultCols);
     const [activeTab, setActiveTab] = useState<ModalTab>('config');
     const [newTemplateName, setNewTemplateName] = useState('');
     const [fieldSearch, setFieldSearch] = useState('');
@@ -68,12 +87,22 @@ export default function CustomExcelTemplateModal({
     }, [isOpen]);
 
     useEffect(() => {
+        setTemplates(prev => ({ ...prev, Default: dynamicDefaultCols }));
+        if (activeTemplateName === 'Default') {
+            setSelectedCols(dynamicDefaultCols.map(c => ({ ...c })));
+        }
+    }, [dynamicDefaultCols]);
+
+    useEffect(() => {
         if (!isOpen) return;
         authenticatedFetch('/api/payroll/export-templates')
             .then(res => res.json())
             .then(result => {
                 if (result?.success && Array.isArray(result.data)) {
-                    const merged: Record<string, CustomExportColumn[]> = { ...DEFAULT_EXPORT_TEMPLATES };
+                    const merged: Record<string, CustomExportColumn[]> = {
+                        ...DEFAULT_EXPORT_TEMPLATES,
+                        Default: dynamicDefaultCols
+                    };
                     const dbNames = new Set<string>();
                     for (const t of result.data) {
                         if (t.name && Array.isArray(t.columns) && t.columns.length > 0) {
@@ -93,9 +122,9 @@ export default function CustomExcelTemplateModal({
                 }
             })
             .catch(err => console.error('Failed to load export templates:', err));
-    }, [isOpen]);
+    }, [isOpen, dynamicDefaultCols]);
 
-    const fieldMetaMap = useMemo(() => new Map(CUSTOM_EXPORT_FIELDS.map(f => [f.key, f])), []);
+    const fieldMetaMap = useMemo(() => new Map(ALL_CUSTOM_EXPORT_FIELDS.map(f => [f.key, f])), []);
 
     const groups = useMemo(() => {
         const q = fieldSearch.trim().toLowerCase();
@@ -107,14 +136,14 @@ export default function CustomExcelTemplateModal({
         ];
         return groupOrder
             .map(group => {
-                const allInGroup = CUSTOM_EXPORT_FIELDS.filter(f => f.group === group);
+                const allInGroup = availableFields.filter(f => f.group === group);
                 const visibleInGroup = allInGroup.filter(
                     f => !q || f.defaultLabel.toLowerCase().includes(q)
                 );
                 return { group, allInGroup, visibleInGroup };
             })
             .filter(g => g.visibleInGroup.length > 0);
-    }, [fieldSearch]);
+    }, [fieldSearch, availableFields]);
 
     if (!isOpen) return null;
 
@@ -129,7 +158,7 @@ export default function CustomExcelTemplateModal({
 
     const handleSelectAllGlobal = () => {
         const existing = new Set(selectedCols.map(c => c.key));
-        const toAdd = CUSTOM_EXPORT_FIELDS
+        const toAdd = availableFields
             .filter(f => !existing.has(f.key))
             .map(f => ({ key: f.key, label: f.defaultLabel }));
         setSelectedCols(prev => [...prev, ...toAdd]);
@@ -140,7 +169,7 @@ export default function CustomExcelTemplateModal({
     };
 
     const handleToggleModule = (group: string) => {
-        const moduleFields = CUSTOM_EXPORT_FIELDS.filter(f => f.group === group);
+        const moduleFields = availableFields.filter(f => f.group === group);
         const allSelected = moduleFields.every(f => selectedKeySet.has(f.key));
 
         if (allSelected) {
@@ -195,6 +224,21 @@ export default function CustomExcelTemplateModal({
 
     const handleRemoveCol = (index: number) => {
         setSelectedCols(prev => prev.filter((_, i) => i !== index));
+    };
+
+    const handleAddEmptyColumn = () => {
+        const existingNums = selectedCols
+            .filter(c => isCustomEmptyColumnKey(c.key))
+            .map(c => {
+                const match = c.key.match(/^empty_col_(\d+)/);
+                return match ? parseInt(match[1], 10) : 0;
+            });
+        const nextNum = existingNums.length > 0 ? Math.max(...existingNums) + 1 : 1;
+        let key = `${EMPTY_COLUMN_KEY_PREFIX}${nextNum}`;
+        while (selectedKeySet.has(key)) {
+            key = `${EMPTY_COLUMN_KEY_PREFIX}${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+        }
+        setSelectedCols(prev => [...prev, { key, label: `Column ${nextNum}` }]);
     };
 
     const handleSaveTemplate = async () => {
@@ -263,7 +307,7 @@ export default function CustomExcelTemplateModal({
         }
     };
 
-    const sampleRows = previewRows.slice(0, 8);
+    const sampleRows = previewRows;
 
     return (
         <div
@@ -362,11 +406,11 @@ export default function CustomExcelTemplateModal({
                 </div>
 
                 {/* Main Body */}
-                <div className="flex-1 overflow-y-auto p-4 sm:p-5 bg-gray-50">
+                <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-5 bg-gray-50">
                     {activeTab === 'config' ? (
-                        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 h-full">
+                        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:h-full lg:min-h-0">
                             {/* Left Panel: Modules & Fields */}
-                            <div className="lg:col-span-6 bg-white rounded-xl border border-gray-200 p-4 flex flex-col gap-3">
+                            <div className="lg:col-span-6 bg-white rounded-xl border border-gray-200 p-4 flex flex-col gap-3 lg:h-full lg:min-h-0">
                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                     <h4 className="text-sm font-bold text-gray-800">Available Columns</h4>
                                     <div className="flex items-center gap-2">
@@ -393,7 +437,7 @@ export default function CustomExcelTemplateModal({
                                     className="w-full px-3 py-2 text-xs border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
                                 />
 
-                                <div className="space-y-3 overflow-y-auto pr-1 flex-1 max-h-[420px]">
+                                <div className="space-y-3 overflow-y-auto pr-1 flex-1 min-h-0 max-h-[420px] lg:max-h-none pb-2">
                                     {groups.length === 0 ? (
                                         <div className="text-xs text-gray-400 py-8 text-center">No matching columns</div>
                                     ) : (
@@ -447,18 +491,28 @@ export default function CustomExcelTemplateModal({
                             </div>
 
                             {/* Right Panel: Drag & Drop + Inline Rename */}
-                            <div className="lg:col-span-6 bg-white rounded-xl border border-gray-200 p-4 flex flex-col gap-3">
-                                <div className="flex items-center justify-between gap-2">
+                            <div className="lg:col-span-6 bg-white rounded-xl border border-gray-200 p-4 flex flex-col gap-3 lg:h-full lg:min-h-0">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
                                     <div>
                                         <h4 className="text-sm font-bold text-gray-800">Export Column Order &amp; Headers</h4>
                                         <p className="text-xs text-gray-500">Drag ⠿ to reorder or edit header name directly.</p>
                                     </div>
-                                    <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
-                                        {selectedCols.length} columns
-                                    </span>
+                                    <div className="flex items-center gap-2">
+                                        <button
+                                            type="button"
+                                            onClick={handleAddEmptyColumn}
+                                            className="px-2.5 py-1 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors"
+                                            title="Add a blank column at the end of the export"
+                                        >
+                                            + Add Column
+                                        </button>
+                                        <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
+                                            {selectedCols.length} columns
+                                        </span>
+                                    </div>
                                 </div>
 
-                                <div className="space-y-1.5 overflow-y-auto pr-1 flex-1 max-h-[460px]">
+                                <div className="space-y-1.5 overflow-y-auto pr-1 flex-1 min-h-0 max-h-[460px] lg:max-h-none pb-2">
                                     {selectedCols.length === 0 ? (
                                         <div className="text-xs text-gray-400 py-12 text-center border border-dashed border-gray-300 rounded-lg">
                                             No columns selected. Use Select All or pick fields from the left.
@@ -483,9 +537,15 @@ export default function CustomExcelTemplateModal({
                                                     type="text"
                                                     value={col.label}
                                                     onChange={e => handleUpdateLabel(idx, e.target.value)}
+                                                    placeholder={isCustomEmptyColumnKey(col.key) ? 'Column header (optional)' : 'Column header'}
                                                     className="flex-1 min-w-0 px-2.5 py-1 text-xs font-semibold rounded border border-gray-300 bg-white text-gray-900 focus:outline-none focus:ring-1 focus:ring-blue-500"
                                                     title="Edit Excel column header"
                                                 />
+                                                {isCustomEmptyColumnKey(col.key) && (
+                                                    <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-50 text-amber-700 border border-amber-200 shrink-0">
+                                                        Blank
+                                                    </span>
+                                                )}
                                                 <div className="flex items-center gap-1">
                                                     <button
                                                         onClick={() => handleMoveCol(idx, -1)}
@@ -546,7 +606,7 @@ export default function CustomExcelTemplateModal({
                                                                 meta?.isNumeric ? 'text-right' : 'text-left'
                                                             }`}
                                                         >
-                                                            {c.label || c.key}
+                                                            {isCustomEmptyColumnKey(c.key) ? c.label : (c.label || c.key)}
                                                         </th>
                                                     );
                                                 })}

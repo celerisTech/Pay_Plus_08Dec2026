@@ -29,8 +29,6 @@ export default function PendingApprovalsAlertBanner() {
     const handleReviewNow = () => {
         if (counts.leaveRequests > 0) {
             navigateToRequest('/leave-request?status=PENDING');
-        } else if (counts.accountRequests > 0) {
-            navigateToRequest('/user?status=pending');
         } else if (counts.passwordRequests > 0) {
             navigateToRequest('/user?status=password_pending');
         } else {
@@ -124,48 +122,7 @@ export default function PendingApprovalsAlertBanner() {
                         </svg>
                     </button>
 
-                    {/* 2. Account Creation Requests Card */}
-                    <button
-                        type="button"
-                        onClick={() => navigateToRequest('/user?status=pending')}
-                        className="group bg-white hover:bg-blue-50/50 border border-gray-200/90 hover:border-blue-400 rounded-xl px-3.5 py-2 flex items-center gap-2 shadow-xs transition-all cursor-pointer active:scale-98"
-                        title="View and approve self-registered user accounts"
-                    >
-                        <svg
-                            className="w-4 h-4 text-blue-500 shrink-0"
-                            fill="none"
-                            stroke="currentColor"
-                            viewBox="0 0 24 24"
-                        >
-                            <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                strokeWidth="2"
-                                d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"
-                            />
-                        </svg>
-                        <span className="text-xs sm:text-sm font-bold text-gray-900">
-                            {counts.accountRequests}
-                        </span>
-                        <span className="text-xs sm:text-sm font-semibold text-gray-800">
-                            Account Creation Request{counts.accountRequests !== 1 ? 's' : ''}
-                        </span>
-                        <svg
-                            className="w-3.5 h-3.5 text-gray-400 group-hover:text-gray-600 transition-transform group-hover:translate-x-0.5"
-                            fill="none"
-                            stroke="currentColor"
-                            viewBox="0 0 24 24"
-                        >
-                            <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                strokeWidth="2.5"
-                                d="M9 5l7 7-7 7"
-                            />
-                        </svg>
-                    </button>
-
-                    {/* 3. Password Change Request Card */}
+                    {/* 2. Password Change Request Card */}
                     <button
                         type="button"
                         onClick={() => navigateToRequest('/user?status=password_pending')}

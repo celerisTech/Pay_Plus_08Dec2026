@@ -19,7 +19,7 @@ export const dynamic = 'force-dynamic';
  * and cleans up its timer as soon as lookup finishes.
  */
 async function findMasterCompaniesWithTimeout(identifier, isOffline) {
-    const timeoutMs = isOffline ? 1500 : 18000;
+    const timeoutMs = isOffline ? 1200 : 3000;
     let timerId;
     try {
         const timeoutPromise = new Promise((resolve) => {
@@ -1066,9 +1066,7 @@ export async function POST(request) {
         const userPhone = user.user_phone || user.pr_phone || phone10 || trimmedUsername;
         const resolvedCompanyId = activeSelectedCompany?.company_id || user.pr_company_id;
 
-        try {
-            await executeQuery(`UPDATE pr_users SET pr_last_login = NOW() WHERE pr_user_id = ?`, [user.pr_user_id]);
-        } catch { /* ignore if pr_last_login column is absent */ }
+        void executeQuery(`UPDATE pr_users SET pr_last_login = NOW() WHERE pr_user_id = ?`, [user.pr_user_id]).catch(() => {});
 
         const loginHistoryId = await logTenantLoginAttempt({
             companyId: resolvedCompanyId,

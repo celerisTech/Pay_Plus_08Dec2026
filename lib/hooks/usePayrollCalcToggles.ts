@@ -54,6 +54,7 @@ export function usePayrollCalcToggles(
 ) {
     const [toggles, setToggles] = useState<CalcToggles>(() => readLocalToggles(companyId, mode));
     const latestTogglesRef = useRef<CalcToggles>(toggles);
+    const hasExplicitUpdateRef = useRef<boolean>(false);
 
     useEffect(() => {
         latestTogglesRef.current = toggles;
@@ -62,16 +63,18 @@ export function usePayrollCalcToggles(
     useEffect(() => {
         if (!companyId) return;
         let cancelled = false;
+        hasExplicitUpdateRef.current = false;
 
         const local = readLocalToggles(companyId, mode);
         Promise.resolve().then(() => {
-            if (!cancelled) setToggles(local);
+            if (!cancelled && !hasExplicitUpdateRef.current) setToggles(local);
         });
 
         authenticatedFetch(`/api/payroll/calc-preferences?companyId=${encodeURIComponent(String(companyId))}&mode=${mode}`)
             .then((res) => (res.ok ? res.json() : null))
             .then((json) => {
                 if (cancelled || !json?.success || !json?.data) return;
+                if (hasExplicitUpdateRef.current) return;
                 const serverToggles: CalcToggles = {
                     includeOT: Boolean(json.data.includeOT),
                     includeAdvanceGiven: Boolean(json.data.includeAdvanceGiven),
@@ -89,6 +92,7 @@ export function usePayrollCalcToggles(
 
     const updateToggle = useCallback(
         (key: keyof CalcToggles, value: boolean) => {
+            hasExplicitUpdateRef.current = true;
             const next: CalcToggles = {
                 ...latestTogglesRef.current,
                 [key]: value,

@@ -15,7 +15,11 @@ export async function GET(request: NextRequest) {
         const canView =
             (await checkPermission(user, 'PERMISSION_MASTER', 'view')) ||
             (await checkPermission(user, 'PERMISSIONS', 'view')) ||
-            (await checkPermission(user, 'ATTENDANCE_RECORDS', 'view'));
+            (await checkPermission(user, 'ATTENDANCE_RECORDS', 'view')) ||
+            (await checkPermission(user, 'MY_LEAVE', 'view')) ||
+            (await checkPermission(user, 'MY_LEAVE', 'create')) ||
+            (await checkPermission(user, 'LEAVE_REQUEST', 'view')) ||
+            (await checkPermission(user, 'LEAVE', 'view'));
         if (!canView) {
             return NextResponse.json({ success: false, message: 'Permission denied' }, { status: 403 });
         }
@@ -36,7 +40,7 @@ export async function GET(request: NextRequest) {
         const conditions: string[] = [];
 
         if (companyId) {
-            conditions.push('pm.pr_company_id = ?');
+            conditions.push('(pm.pr_company_id = ? OR pm.pr_company_id IS NULL)');
             params.push(companyId);
         }
 
@@ -99,9 +103,13 @@ export async function POST(request: NextRequest) {
             ) VALUES (?, ?, ?, ?, ?, ?, ?)
         `;
 
+        const resolvedCode = String(pr_permission_code || '').trim()
+            || String(pr_permission_name || '').trim().replace(/[^a-zA-Z0-9]/g, '').slice(0, 10).toUpperCase()
+            || 'PERM';
+
         const [result] = await pool.query<ResultSetHeader>(query, [
             pr_company_id,
-            pr_permission_code,
+            resolvedCode,
             pr_permission_name,
             pr_max_minutes_per_month,
             pr_max_count_per_month,
@@ -245,17 +253,12 @@ export async function DELETE(request: NextRequest) {
             [id]
         );
 
-        // Soft delete
         await pool.query(
-            'UPDATE pr_permission_master SET pr_is_active = 0 WHERE pr_permission_id = ?',
+            'DELETE FROM pr_permission_master WHERE pr_permission_id = ?',
             [id]
         );
 
         if (oldRows.length > 0) {
-            const [newRows] = await pool.query<RowDataPacket[]>(
-                'SELECT * FROM pr_permission_master WHERE pr_permission_id = ?',
-                [id]
-            );
             await logActivity(
                 oldRows[0].pr_company_id ? Number(oldRows[0].pr_company_id) : (user?.companyId ? Number(user.companyId) : null),
                 'Permission Master',
@@ -263,7 +266,7 @@ export async function DELETE(request: NextRequest) {
                 id,
                 'DELETE',
                 oldRows[0],
-                newRows[0] || { ...oldRows[0], pr_is_active: 0 },
+                null,
                 user?.userId ? String(user.userId) : (user?.username || 'SYSTEM'),
                 null,
                 'pr_permission_master_activity_logs'

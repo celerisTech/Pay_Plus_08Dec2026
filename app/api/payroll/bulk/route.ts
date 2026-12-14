@@ -4,6 +4,7 @@ import { verifyAuth, checkPermission } from '../../utils/auth';
 import { validateMonthlyPeriod } from '@/lib/utils/dateValidation';
 import pool from '@/lib/db';
 import { logActivityBatch, ActivityLogBatchItem } from '@/lib/activity-logger';
+import { resolveCanonicalLedgerEmpInfoBatch, reverseOTPayout } from '@/lib/db-ot-ledger';
 import {
     assertEmployeesPeriodNotLockedAndRun,
     getMonthPeriodBounds,
@@ -235,6 +236,38 @@ export async function DELETE(request: Request) {
                 logTableName: 'pr_payroll_activity_logs'
             }));
             await logActivityBatch(deleteLogs);
+        }
+
+        if (Array.isArray(oldPayrollRows) && oldPayrollRows.length > 0) {
+            try {
+                const rawIdsToResolve = oldPayrollRows
+                    .filter((r: any) => Number(r.pr_ot_amount || 0) > 0 && r.pr_company_id && r.pr_employee_id)
+                    .map((r: any) => Number(r.pr_employee_id));
+                if (rawIdsToResolve.length > 0) {
+                    const { rawToLedgerId } = await resolveCanonicalLedgerEmpInfoBatch(null, rawIdsToResolve);
+                    for (const row of oldPayrollRows) {
+                        const paidAmt = Number(row.pr_ot_amount || 0);
+                        const cid = Number(row.pr_company_id || 0);
+                        const rawEmpId = Number(row.pr_employee_id || 0);
+                        if (paidAmt <= 0 || !cid || !rawEmpId) continue;
+                        const ledgerEmpId = rawToLedgerId.get(rawEmpId) ?? rawEmpId;
+                        const payoutMonth = (
+                            parsedPeriod?.periodEnd ||
+                            String(row.pr_to_date || row.pr_from_date || month)
+                        ).slice(0, 7);
+                        await reverseOTPayout({
+                            companyId: cid,
+                            employeeId: ledgerEmpId,
+                            payoutMonth,
+                            reverseAmount: paidAmt,
+                            payoutChannel: 'salary_calculation',
+                            changedBy: user?.username || user?.userId || 'SYSTEM',
+                        });
+                    }
+                }
+            } catch (ledgerErr) {
+                console.error('Failed to reverse OT ledger in bulk delete:', ledgerErr);
+            }
         }
 
         const res = NextResponse.json({

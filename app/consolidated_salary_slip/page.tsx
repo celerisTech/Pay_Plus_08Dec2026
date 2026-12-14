@@ -11,6 +11,8 @@ import CustomExcelTemplateModal from "@/components/CustomExcelTemplateModal";
 import { CustomExportColumn } from "@/lib/custom-export-fields";
 import { getActiveCompanyId } from "@/app/utils/companyHelper";
 import { BankExportFormatKey, DEFAULT_BANK_EXPORT_FORMATS, parseExportFormats } from "@/lib/export-formats";
+import { CompanySalaryComponentsConfig, parseCompanySalaryComponentsConfig } from "@/lib/salary-components-config";
+import { usePayrollCalcToggles, CalcToggleMode } from "@/lib/hooks/usePayrollCalcToggles";
 
 interface PayrollRecord {
     pr_payroll_id: number;
@@ -148,7 +150,7 @@ function ConsolidatedSalarySlipContent() {
     const [selectedEmployeeIds, setSelectedEmployeeIds] = useState<Set<number>>(new Set());
     const [selectedYear, setSelectedYear] = useState(getInitialYear);
     const [selectedMonth, setSelectedMonth] = useState(getInitialMonth);
-    const [companies, setCompanies] = useState<Array<{ pr_company_id?: number | string; pr_company_name?: string; pr_export_formats?: BankExportFormatKey[] | string | null }>>([]);
+    const [companies, setCompanies] = useState<Array<{ pr_company_id?: number | string; pr_company_name?: string; pr_export_formats?: BankExportFormatKey[] | string | null; pr_salary_components_config?: CompanySalaryComponentsConfig | null }>>([]);
     const [selectedCompanyId, setSelectedCompanyId] = useState('');
     const [departments, setDepartments] = useState<Array<{ pr_department_id: number | string; pr_department_name: string }>>([]);
     const [selectedDepartmentId, setSelectedDepartmentId] = useState('');
@@ -166,10 +168,19 @@ function ConsolidatedSalarySlipContent() {
     const [selectedDailyPeriod, setSelectedDailyPeriod] = useState(paramDaily || '');
     const [selectedHourlyPeriod, setSelectedHourlyPeriod] = useState(paramHourly || '');
 
-    // Advance & OT Toggles
-    const [includeOT, setIncludeOT] = useState(true);
-    const [includeAdvanceGiven, setIncludeAdvanceGiven] = useState(true);
-    const [includeAdvanceDeduction, setIncludeAdvanceDeduction] = useState(true);
+    // Advance & OT Toggles (synced with Salary Calculation settings)
+    const toggleMode: CalcToggleMode =
+        payrollType === 'WEEKLY' ? 'weekly' :
+        payrollType === 'DAILY' ? 'daily' :
+        payrollType === 'HOURLY' ? 'hourly' : 'monthly';
+    const {
+        includeOT,
+        includeAdvanceGiven,
+        includeAdvanceDeduction,
+        setIncludeOT,
+        setIncludeAdvanceGiven,
+        setIncludeAdvanceDeduction,
+    } = usePayrollCalcToggles(selectedCompanyId || getActiveCompanyId(), toggleMode);
 
     // Preview state
     const [showPreview, setShowPreview] = useState(false);
@@ -322,7 +333,7 @@ function ConsolidatedSalarySlipContent() {
             .catch(err => console.error('Failed to fetch bank types:', err));
 
         authenticatedFetch('/api/company?lite=true')
-            .then(res => parseJsonResponse<Array<{ pr_company_id?: number | string; pr_company_name?: string; pr_export_formats?: BankExportFormatKey[] | string | null }>>(res))
+            .then(res => parseJsonResponse<Array<{ pr_company_id?: number | string; pr_company_name?: string; pr_export_formats?: BankExportFormatKey[] | string | null; pr_salary_components_config?: CompanySalaryComponentsConfig | null }>>(res))
             .then(data => {
                 if (data?.success && Array.isArray(data.data)) {
                     setCompanies(data.data);
@@ -767,7 +778,8 @@ function ConsolidatedSalarySlipContent() {
                 body: JSON.stringify({
                     employeeIds: idsToExport,
                     payrollIds,
-                    month: monthStr
+                    month: monthStr,
+                    includeOT
                 })
             });
 
@@ -862,7 +874,8 @@ function ConsolidatedSalarySlipContent() {
                 body: JSON.stringify({
                     employeeIds: idsToExport,
                     payrollIds,
-                    month: monthStr
+                    month: monthStr,
+                    includeOT
                 })
             });
 
@@ -1088,6 +1101,15 @@ function ConsolidatedSalarySlipContent() {
             : null) || companies[0];
         const parsed = parseExportFormats(activeComp?.pr_export_formats);
         return new Set<BankExportFormatKey>(parsed ?? DEFAULT_BANK_EXPORT_FORMATS);
+    }, [companies, selectedCompanyId]);
+
+    const activeCompanySalaryComponentsConfig = useMemo(() => {
+        if (companies.length === 0) return null;
+        const activeId = selectedCompanyId || getActiveCompanyId();
+        const activeComp = (activeId
+            ? companies.find(c => String(c.pr_company_id) === String(activeId))
+            : null) || companies[0];
+        return parseCompanySalaryComponentsConfig(activeComp?.pr_salary_components_config);
     }, [companies, selectedCompanyId]);
 
     const filteredPayrollRecords = useMemo(() => {
@@ -2019,6 +2041,7 @@ function ConsolidatedSalarySlipContent() {
                 onExport={handleCustomExcelExport}
                 onNotify={showMessage}
                 onTemplatesChanged={fetchSavedExportTemplates}
+                companySalaryComponentsConfig={activeCompanySalaryComponentsConfig}
             />
 
             {/* Report Preview Modal */}

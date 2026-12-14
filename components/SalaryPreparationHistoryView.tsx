@@ -80,9 +80,8 @@ export default function SalaryPreparationHistoryView() {
         if (!q) return rows;
         return rows.filter((row) => {
             const name = (row.employee_name || '').toLowerCase();
-            const code = (row.employee_code || '').toLowerCase();
             const idStr = String(row.employee_id || '').toLowerCase();
-            return name.includes(q) || code.includes(q) || idStr.includes(q);
+            return name.includes(q) || idStr.includes(q);
         });
     }, [rows, searchFilter]);
 
@@ -223,7 +222,7 @@ export default function SalaryPreparationHistoryView() {
                                             {row.employee_name || `Employee #${row.employee_id}`}
                                         </div>
                                         <div className="text-[11px] text-gray-500">
-                                            {row.employee_code ? `${row.employee_code} · ` : ''}
+                                            {row.employee_id ? `ID: #${row.employee_id} · ` : ''}
                                             {row.company_name}
                                         </div>
                                     </td>

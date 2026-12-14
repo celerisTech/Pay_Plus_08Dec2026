@@ -27,6 +27,7 @@ export async function GET(request: Request) {
         const { searchParams } = new URL(request.url);
         const employeeId = searchParams.get('employeeId');
         const month = searchParams.get('month');
+        const lockedOnlyParam = searchParams.get('lockedOnly');
         const isSelf = Boolean(user?.employeeId && employeeId && Number(user.employeeId) === Number(employeeId));
         if (!canView && !isSelf) {
             return NextResponse.json({ success: false, message: 'Permission denied' }, { status: 403 });
@@ -41,6 +42,20 @@ export async function GET(request: Request) {
             res.headers.set('Pragma', 'no-cache');
             res.headers.set('Expires', '0');
             return res;
+        }
+
+        const enforceLockedOnly = (!canView && isSelf) || lockedOnlyParam === '1' || lockedOnlyParam === 'true';
+        if (enforceLockedOnly) {
+            const [lockedRows]: any = await pool.query(
+                `SELECT 1 FROM pr_salary_preparation WHERE pr_employee_id = ? AND pr_payroll_month = ? AND pr_is_locked = 1 LIMIT 1`,
+                [parseInt(employeeId), month]
+            );
+            if (!lockedRows || lockedRows.length === 0) {
+                return NextResponse.json(
+                    { success: false, message: 'Payslip is not finalized and locked yet.' },
+                    { status: 403 }
+                );
+            }
         }
 
         const details = await getPayrollDetails(parseInt(employeeId), month);

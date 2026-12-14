@@ -81,41 +81,22 @@ public class FastZkReader {
 '@ -Language CSharp -ErrorAction SilentlyContinue
 } catch { }
 
-# zkemkeeper.dll loads its transport DLLs (tcpcomm.dll, comms.dll, zkemsdk.dll,
-# plcommpro.dll, ...) by bare name, which resolves against the process working
-# directory. Running from anywhere else lets the COM object construct fine but
-# makes Connect_Net fail with ERROR_IO (-2), so cd into the folder the DLL was
-# registered from before touching the SDK.
-$sdkDir = $null
-foreach ($clsidPath in @(
-    "Registry::HKEY_CLASSES_ROOT\CLSID\{00853A19-BD51-419B-9269-2DABE57EB61F}\InprocServer32",
-    "Registry::HKEY_CLASSES_ROOT\WOW6432Node\CLSID\{00853A19-BD51-419B-9269-2DABE57EB61F}\InprocServer32"
-)) {
-    if ($sdkDir) { break }
-    try {
-        $dllPath = (Get-ItemProperty -Path $clsidPath -ErrorAction Stop).'(default)'
-        if ($dllPath) {
-            $candidate = Split-Path -Parent ($dllPath.Trim('"'))
-            if ($candidate -and (Test-Path $candidate)) { $sdkDir = $candidate }
-        }
-    } catch { }
-}
-if (-not $sdkDir) {
-    $localSdk = Join-Path $PSScriptRoot "sdk"
-    if (Test-Path $localSdk) { $sdkDir = $localSdk }
-}
-if ($sdkDir -and (Test-Path $sdkDir)) {
-    Set-Location $sdkDir
-    [System.Environment]::CurrentDirectory = $sdkDir
-    if ($env:PATH -notlike "*$sdkDir*") { $env:PATH = "$sdkDir;$env:PATH" }
-}
-
-try {
-    $zk = New-Object -ComObject zkemkeeper.ZKEM.1
-} catch {
-    Write-Result @{ success = $false; message = "zkemkeeper.dll COM object not registered on this machine ($($_.Exception.Message)). Install eSSL eTimeTrackLite (or register zkemkeeper.dll) first." }
+# Initialize zkemkeeper.dll via Registration-Free COM (primary) or Registered COM (fallback)
+$initHelperPath = Join-Path $PSScriptRoot "init-zkemkeeper.ps1"
+if (-not (Test-Path $initHelperPath)) {
+    Write-Result @{ success = $false; message = "SDK initializer script not found at '$initHelperPath'" }
     exit 0
 }
+. $initHelperPath
+
+$sdkInit = Initialize-ZkemkeeperSdk -LocalSdkDir (Join-Path $PSScriptRoot "sdk")
+if (-not $sdkInit.success) {
+    Write-Result @{ success = $false; message = $sdkInit.message }
+    exit 0
+}
+$zk = $sdkInit.zk
+$sdkDir = $sdkInit.sdkDir
+$sdkActCtx = $sdkInit.actCtx
 
 $users = New-Object System.Collections.ArrayList
 $logs = New-Object System.Collections.ArrayList

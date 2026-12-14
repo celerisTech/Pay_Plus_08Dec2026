@@ -1,21 +1,85 @@
 import 'server-only';
-import pool, { RowDataPacket, ResultSetHeader, isConnectionError } from './db';
+import pool, { RowDataPacket, ResultSetHeader, isConnectionError, ensureSalaryComponentsCols } from './db';
 import { SalaryStructure } from './types';
 import { toNullableInt, toSalaryInsertValues } from './payload-parsers';
+import { sqlEmployeeJoinOn } from './utils/employeeSql';
 
 interface SalaryStructureRow extends RowDataPacket, SalaryStructure { }
+
+async function resolveSalaryEmployeeRecord(
+    queryable: Pick<typeof pool, 'query'>,
+    employeeId: number,
+    companyId?: number | string | null,
+    preferBusinessId: boolean = false
+): Promise<{ id: number; pr_employee_id: number; pr_company_id: number; pr_salary_type?: string | null; pr_ot_applicable?: string | null } | null> {
+    const numericInputId = Number(employeeId);
+    if (!Number.isFinite(numericInputId) || numericInputId <= 0) {
+        return null;
+    }
+
+    const parsedCompanyId =
+        companyId !== undefined && companyId !== null && String(companyId).trim() !== '' && Number(companyId) > 0
+            ? Number(companyId)
+            : null;
+
+    const params: Array<number | string> = [numericInputId, numericInputId];
+    if (parsedCompanyId) {
+        params.push(parsedCompanyId);
+    }
+    params.push(numericInputId, numericInputId);
+
+    const priorityOrder = preferBusinessId && parsedCompanyId
+        ? '(pr_employee_id = ?) DESC, (id = ?) DESC'
+        : '(id = ?) DESC, (pr_employee_id = ?) DESC';
+
+    const [empRows] = await queryable.query<RowDataPacket[]>(
+        `SELECT id, pr_employee_id, pr_company_id, pr_salary_type, pr_ot_applicable, pr_is_active, pr_employment_status
+         FROM pr_employee_master
+         WHERE (id = ? OR pr_employee_id = ?)
+           ${parsedCompanyId ? 'AND pr_company_id = ?' : ''}
+         ORDER BY
+           ${priorityOrder},
+           (pr_is_active = 1 AND pr_employment_status = 'ACTIVE') DESC,
+           id ASC
+         LIMIT 5`,
+        params
+    );
+
+    if (!empRows || empRows.length === 0) {
+        return null;
+    }
+
+    const exactPrimary = preferBusinessId && parsedCompanyId
+        ? (empRows.find((r) => Number(r.pr_employee_id) === numericInputId) || empRows.find((r) => Number(r.id) === numericInputId))
+        : empRows.find((r) => Number(r.id) === numericInputId);
+
+    const chosen = exactPrimary || empRows[0];
+    return {
+        id: Number(chosen.id),
+        pr_employee_id: Number(chosen.pr_employee_id || chosen.id),
+        pr_company_id: Number(chosen.pr_company_id),
+        pr_salary_type: chosen.pr_salary_type ? String(chosen.pr_salary_type) : null,
+        pr_ot_applicable: chosen.pr_ot_applicable ? String(chosen.pr_ot_applicable) : null,
+    };
+}
 
 /**
  * Get all salary structures for an employee (History)
  */
-export async function getSalaryHistory(employeeId: number): Promise<SalaryStructure[]> {
+export async function getSalaryHistory(employeeId: number, companyId?: number | string | null): Promise<SalaryStructure[]> {
     try {
+        const resolvedEmp = await resolveSalaryEmployeeRecord(pool, employeeId, companyId);
+        if (!resolvedEmp) {
+            return [];
+        }
+
         const [rows] = await pool.query<SalaryStructureRow[]>(
             `SELECT ss.*, e.pr_salary_type AS emp_salary_type,
                     CASE WHEN e.pr_ot_applicable = 'YES' OR ss.pr_ot_applicable = 'YES' THEN 'YES' ELSE COALESCE(e.pr_ot_applicable, ss.pr_ot_applicable, 'NO') END as pr_ot_applicable,
                     COALESCE(otr.pr_ot_rate_per_hour, ss.pr_ot_rate_per_hour, 0) as pr_ot_rate_per_hour
              FROM pr_salary_structure ss
-             LEFT JOIN pr_employee_master e ON (e.id = ss.pr_employee_id OR e.pr_employee_id = ss.pr_employee_id)
+             INNER JOIN pr_employee_master e
+               ON ${sqlEmployeeJoinOn('ss', 'e', { preference: 'business_first' })}
              LEFT JOIN (
                  SELECT pr_employee_id, pr_ot_rate_per_hour
                  FROM (
@@ -23,11 +87,14 @@ export async function getSalaryHistory(employeeId: number): Promise<SalaryStruct
                             ROW_NUMBER() OVER (PARTITION BY pr_employee_id ORDER BY COALESCE(pr_ot_date, pr_created_at) DESC, pr_ot_rule_id DESC) as rn
                      FROM pr_overtime_rules
                      WHERE pr_attendance_id IS NULL AND (pr_is_active = 1 OR pr_is_active IS NULL)
+                       AND (pr_company_id = ? OR pr_company_id IS NULL)
                  ) t WHERE rn = 1
-             ) otr ON (otr.pr_employee_id = ss.pr_employee_id OR otr.pr_employee_id = e.id OR otr.pr_employee_id = e.pr_employee_id)
-             WHERE (ss.pr_employee_id = ? OR e.id = ? OR e.pr_employee_id = ?) 
-             ORDER BY ss.pr_effective_from DESC, ss.pr_created_at DESC`,
-            [employeeId, employeeId, employeeId]
+             ) otr ON (otr.pr_employee_id = e.pr_employee_id OR otr.pr_employee_id = e.id)
+             WHERE e.id = ?
+               AND e.pr_company_id = ?
+               AND (ss.pr_company_id = ? OR ss.pr_company_id IS NULL)
+             ORDER BY ss.pr_effective_from DESC, ss.pr_created_at DESC, ss.pr_salary_structure_id DESC`,
+            [resolvedEmp.pr_company_id, resolvedEmp.id, resolvedEmp.pr_company_id, resolvedEmp.pr_company_id]
         );
 
         // Ensure records are uniquely deduplicated by pr_salary_structure_id
@@ -45,14 +112,20 @@ export async function getSalaryHistory(employeeId: number): Promise<SalaryStruct
 /**
  * Get the active salary structure for an employee
  */
-export async function getActiveSalaryStructure(employeeId: number): Promise<SalaryStructure | null> {
+export async function getActiveSalaryStructure(employeeId: number, companyId?: number | string | null): Promise<SalaryStructure | null> {
     try {
+        const resolvedEmp = await resolveSalaryEmployeeRecord(pool, employeeId, companyId);
+        if (!resolvedEmp) {
+            return null;
+        }
+
         const [rows] = await pool.query<SalaryStructureRow[]>(
             `SELECT ss.*, e.pr_salary_type AS emp_salary_type,
                     CASE WHEN e.pr_ot_applicable = 'YES' OR ss.pr_ot_applicable = 'YES' THEN 'YES' ELSE COALESCE(e.pr_ot_applicable, ss.pr_ot_applicable, 'NO') END as pr_ot_applicable,
                     COALESCE(otr.pr_ot_rate_per_hour, ss.pr_ot_rate_per_hour, 0) as pr_ot_rate_per_hour
              FROM pr_salary_structure ss
-             LEFT JOIN pr_employee_master e ON (e.id = ss.pr_employee_id OR e.pr_employee_id = ss.pr_employee_id)
+             INNER JOIN pr_employee_master e
+               ON ${sqlEmployeeJoinOn('ss', 'e', { preference: 'business_first' })}
              LEFT JOIN (
                  SELECT pr_employee_id, pr_ot_rate_per_hour
                  FROM (
@@ -60,12 +133,16 @@ export async function getActiveSalaryStructure(employeeId: number): Promise<Sala
                             ROW_NUMBER() OVER (PARTITION BY pr_employee_id ORDER BY COALESCE(pr_ot_date, pr_created_at) DESC, pr_ot_rule_id DESC) as rn
                      FROM pr_overtime_rules
                      WHERE pr_attendance_id IS NULL AND (pr_is_active = 1 OR pr_is_active IS NULL)
+                       AND (pr_company_id = ? OR pr_company_id IS NULL)
                  ) t WHERE rn = 1
-             ) otr ON (otr.pr_employee_id = ss.pr_employee_id OR otr.pr_employee_id = e.id OR otr.pr_employee_id = e.pr_employee_id)
-             WHERE (ss.pr_employee_id = ? OR e.id = ? OR e.pr_employee_id = ?) AND ss.pr_is_active = 1 
-             ORDER BY ss.pr_effective_from DESC, ss.pr_created_at DESC 
+             ) otr ON (otr.pr_employee_id = e.pr_employee_id OR otr.pr_employee_id = e.id)
+             WHERE e.id = ?
+               AND e.pr_company_id = ?
+               AND (ss.pr_company_id = ? OR ss.pr_company_id IS NULL)
+               AND ss.pr_is_active = 1
+             ORDER BY (ss.pr_employee_id = ?) DESC, ss.pr_effective_from DESC, ss.pr_created_at DESC, ss.pr_salary_structure_id DESC
              LIMIT 1`,
-            [employeeId, employeeId, employeeId]
+            [resolvedEmp.pr_company_id, resolvedEmp.id, resolvedEmp.pr_company_id, resolvedEmp.pr_company_id, resolvedEmp.pr_employee_id]
         );
 
         return rows.length > 0 ? formatSalaryRow(rows[0]) : null;
@@ -109,7 +186,7 @@ function buildEmployeesForSalaryQuery(options: SalaryEmployeeQueryOptions, mode:
     if (mode === 'count') {
         selectClause = 'SELECT COUNT(*) AS total';
     } else if (mode === 'ids') {
-        selectClause = 'SELECT e.id';
+        selectClause = 'SELECT  COALESCE(e.pr_employee_id,e.id)AS id';
     } else {
         const otRateExpr = includeOtJoin
             ? 'COALESCE(otr_biz.pr_ot_rate_per_hour, otr_id.pr_ot_rate_per_hour, ss_biz.pr_ot_rate_per_hour, ss_id.pr_ot_rate_per_hour, 0)'
@@ -139,8 +216,42 @@ function buildEmployeesForSalaryQuery(options: SalaryEmployeeQueryOptions, mode:
         LEFT JOIN pr_department_master dept ON e.pr_department_id = dept.pr_department_id
         LEFT JOIN pr_designation_master desig ON e.pr_designation_id = desig.pr_designation_id
         LEFT JOIN pr_department_subcategory_master sub ON e.pr_subcategory_id = sub.pr_subcategory_id` : ''}
-        LEFT JOIN pr_salary_structure ss_biz ON ss_biz.pr_employee_id = e.pr_employee_id AND ss_biz.pr_is_active = 1
-        LEFT JOIN pr_salary_structure ss_id ON ss_id.pr_employee_id = e.id AND e.id <> e.pr_employee_id AND ss_id.pr_is_active = 1`;
+        LEFT JOIN (
+            SELECT ss1.*
+            FROM pr_salary_structure ss1
+            INNER JOIN (
+                SELECT COALESCE(pr_company_id, 0) AS comp_key,
+                       pr_employee_id,
+                       MAX(pr_salary_structure_id) AS best_id
+                FROM pr_salary_structure
+                WHERE pr_is_active = 1
+                GROUP BY COALESCE(pr_company_id, 0), pr_employee_id
+            ) latest_ss_biz ON ss1.pr_salary_structure_id = latest_ss_biz.best_id
+        ) ss_biz ON (
+            ss_biz.pr_employee_id = e.pr_employee_id
+            AND (ss_biz.pr_company_id = e.pr_company_id OR ss_biz.pr_company_id IS NULL)
+        )
+        LEFT JOIN (
+            SELECT ss1.*
+            FROM pr_salary_structure ss1
+            INNER JOIN (
+                SELECT COALESCE(pr_company_id, 0) AS comp_key,
+                       pr_employee_id,
+                       MAX(pr_salary_structure_id) AS best_id
+                FROM pr_salary_structure
+                WHERE pr_is_active = 1
+                GROUP BY COALESCE(pr_company_id, 0), pr_employee_id
+            ) latest_ss_id ON ss1.pr_salary_structure_id = latest_ss_id.best_id
+        ) ss_id ON (
+            e.id <> e.pr_employee_id
+            AND ss_id.pr_employee_id = e.id
+            AND (ss_id.pr_company_id = e.pr_company_id OR ss_id.pr_company_id IS NULL)
+            AND NOT EXISTS (
+                SELECT 1 FROM pr_employee_master _ep
+                WHERE _ep.pr_employee_id = e.id
+                  AND (_ep.pr_company_id = e.pr_company_id OR _ep.pr_company_id IS NULL)
+            )
+        )`;
 
     if (includeOtJoin) {
         const otWhereCompany = options.companyId ? ' AND (pr_company_id = ? OR pr_company_id IS NULL)' : '';
@@ -181,8 +292,12 @@ function buildEmployeesForSalaryQuery(options: SalaryEmployeeQueryOptions, mode:
     }
 
     if (options.departmentId) {
-        whereClause += ' AND e.pr_department_id = ?';
-        params.push(options.departmentId);
+        if (options.departmentId === 'UNASSIGNED') {
+            whereClause += ' AND (e.pr_department_id IS NULL OR e.pr_department_id = 0)';
+        } else {
+            whereClause += ' AND e.pr_department_id = ?';
+            params.push(options.departmentId);
+        }
     }
 
     if (options.subcategoryId) {
@@ -201,9 +316,6 @@ function buildEmployeesForSalaryQuery(options: SalaryEmployeeQueryOptions, mode:
             whereClause += ` AND COALESCE(ss_biz.pr_salary_structure_id, ss_id.pr_salary_structure_id) IS NOT NULL
                              AND (COALESCE(ss_biz.pr_ctc_monthly, ss_id.pr_ctc_monthly, 0) > 0 OR COALESCE(ss_biz.pr_total_ctc, ss_id.pr_total_ctc, 0) > 0)
                              AND UPPER(TRIM(COALESCE(${ssSalaryTypeExpr}, ''))) = 'MONTHLY'`;
-            if (options.requireRate) {
-                whereClause += ` AND (e.pr_employee_type IS NULL OR UPPER(e.pr_employee_type) <> 'DAILY_WAGE')`;
-            }
         } else {
             whereClause += ` AND UPPER(TRIM(COALESCE(${ssSalaryTypeExpr}, ''))) = ?`;
             params.push(normalizedType);
@@ -220,7 +332,8 @@ function buildEmployeesForSalaryQuery(options: SalaryEmployeeQueryOptions, mode:
     }
 
     if (!options.includeInactive) {
-        whereClause += ' AND e.pr_is_active = 1';
+        whereClause += ` AND (e.pr_is_active = 1 OR e.pr_is_active IS NULL)
+                         AND (e.pr_employment_status IS NULL OR TRIM(e.pr_employment_status) = '' OR UPPER(TRIM(e.pr_employment_status)) NOT IN ('INACTIVE', 'TERMINATED', 'RELIEVED', 'RESIGNED'))`;
     }
 
     if (options.search && options.search.trim()) {
@@ -356,12 +469,12 @@ async function ensureSalaryStructureOtCols(): Promise<void> {
         if (!existing.has('pr_ot_applicable')) {
             try {
                 await pool.query(`ALTER TABLE pr_salary_structure ADD COLUMN pr_ot_applicable VARCHAR(10) DEFAULT 'NO'`);
-            } catch {}
+            } catch { }
         }
         if (!existing.has('pr_ot_rate_per_hour')) {
             try {
                 await pool.query(`ALTER TABLE pr_salary_structure ADD COLUMN pr_ot_rate_per_hour DECIMAL(10,2) DEFAULT '0.00'`);
-            } catch {}
+            } catch { }
         }
         ensuredSalaryOtColDbs.add(dbKey);
     } catch (err) {
@@ -387,25 +500,15 @@ async function executeSaveSalaryStructure(
     try {
         await connection.beginTransaction();
 
-        const employeeId = data.pr_employee_id;
+        const employeeId = Number(data.pr_employee_id);
         if (!employeeId) throw new Error('Employee ID is required');
-
-        // Fetch old structure before deactivating
-        const [oldStructureRows]: any = await connection.query(
-            'SELECT * FROM pr_salary_structure WHERE pr_employee_id = ? AND pr_is_active = 1 LIMIT 1',
-            [employeeId]
-        );
-        const oldStructure = oldStructureRows.length > 0 ? oldStructureRows[0] : null;
 
         // Resolve valid companyId from payload or employee record
         let targetCompanyId = toNullableInt(data.pr_company_id);
         if (!targetCompanyId || targetCompanyId <= 0) {
-            const [empRows]: any = await connection.query(
-                'SELECT pr_company_id FROM pr_employee_master WHERE pr_employee_id = ? OR id = ? LIMIT 1',
-                [employeeId, employeeId]
-            );
-            targetCompanyId = empRows.length > 0 && empRows[0].pr_company_id
-                ? Number(empRows[0].pr_company_id)
+            const fallbackEmp = await resolveSalaryEmployeeRecord(connection, employeeId, null, true);
+            targetCompanyId = fallbackEmp?.pr_company_id && fallbackEmp.pr_company_id > 0
+                ? fallbackEmp.pr_company_id
                 : null;
         }
         if (!targetCompanyId || targetCompanyId <= 0) {
@@ -414,24 +517,38 @@ async function executeSaveSalaryStructure(
             throw err;
         }
 
-        // Resolve canonical pr_employee_id from employee master
-        let resolvedEmployeeId = employeeId;
-        const [empIdRows]: any = await connection.query(
-            'SELECT pr_employee_id FROM pr_employee_master WHERE id = ? OR pr_employee_id = ? LIMIT 1',
-            [employeeId, employeeId]
-        );
-        if (empIdRows.length > 0 && empIdRows[0].pr_employee_id) {
-            resolvedEmployeeId = empIdRows[0].pr_employee_id;
-        }
+        // Resolve canonical employee record within targetCompanyId
+        const resolvedEmp = await resolveSalaryEmployeeRecord(connection, employeeId, targetCompanyId, true);
+        const resolvedEmployeeId = resolvedEmp ? resolvedEmp.pr_employee_id : employeeId;
+        const resolvedEmpPk = resolvedEmp ? resolvedEmp.id : null;
+        const hasDistinctPkFallback = Boolean(resolvedEmpPk && resolvedEmpPk !== resolvedEmployeeId);
 
-        // Deactivate all previous records for this employee
+        const matchEmployeeScopeSql = hasDistinctPkFallback
+            ? `(pr_employee_id = ? OR (pr_employee_id = ? AND NOT EXISTS (SELECT 1 FROM pr_employee_master _ep WHERE _ep.pr_employee_id = ? AND _ep.pr_company_id = ?)))`
+            : `pr_employee_id = ?`;
+        const matchEmployeeScopeParams = hasDistinctPkFallback
+            ? [resolvedEmployeeId, resolvedEmpPk, resolvedEmpPk, targetCompanyId]
+            : [resolvedEmployeeId];
+
+        // Fetch old structure before deactivating (strictly scoped to targetCompanyId)
+        const [oldStructureRows]: any = await connection.query(
+            `SELECT * FROM pr_salary_structure
+             WHERE (pr_company_id = ? OR pr_company_id IS NULL)
+               AND ${matchEmployeeScopeSql}
+               AND pr_is_active = 1
+             ORDER BY (pr_employee_id = ?) DESC, pr_salary_structure_id DESC
+             LIMIT 1`,
+            [targetCompanyId, ...matchEmployeeScopeParams, resolvedEmployeeId]
+        );
+        const oldStructure = oldStructureRows.length > 0 ? oldStructureRows[0] : null;
+
+        // Deactivate all previous records for this employee within targetCompanyId only
         await connection.query(
-            `UPDATE pr_salary_structure 
-             SET pr_is_active = 0 
-             WHERE pr_employee_id = ? 
-                OR pr_employee_id IN (SELECT pr_employee_id FROM pr_employee_master WHERE id = ?)
-                OR pr_employee_id IN (SELECT id FROM pr_employee_master WHERE pr_employee_id = ?)`,
-            [resolvedEmployeeId, employeeId, employeeId]
+            `UPDATE pr_salary_structure
+             SET pr_is_active = 0
+             WHERE (pr_company_id = ? OR pr_company_id IS NULL)
+               AND ${matchEmployeeScopeSql}`,
+            [targetCompanyId, ...matchEmployeeScopeParams]
         );
         // Resolve salary type from payload, rates, or existing employee master
         const explicitType = (data as any).pr_salary_type || (data as any).salaryFrequency || (data as any).salaryType;
@@ -445,12 +562,7 @@ async function executeSaveSalaryStructure(
         } else if (data.pr_weekly_rate && Number(data.pr_weekly_rate) > 0) {
             derivedSalaryType = 'WEEKLY';
         } else {
-            // Check existing salary type in pr_employee_master first to prevent accidental changes
-            const [existingEmp]: any = await connection.query(
-                'SELECT pr_salary_type FROM pr_employee_master WHERE id = ? OR pr_employee_id = ? LIMIT 1',
-                [resolvedEmployeeId, resolvedEmployeeId]
-            );
-            const currentType = existingEmp && existingEmp.length > 0 ? existingEmp[0]?.pr_salary_type : null;
+            const currentType = resolvedEmp?.pr_salary_type;
             if (currentType && ['MONTHLY', 'WEEKLY', 'DAILY', 'HOURLY', 'TRIP'].includes(String(currentType).toUpperCase().trim())) {
                 derivedSalaryType = String(currentType).toUpperCase().trim();
             } else {
@@ -464,31 +576,41 @@ async function executeSaveSalaryStructure(
         const query = `
             INSERT INTO pr_salary_structure (
                 pr_company_id, pr_employee_id, pr_ctc_annual, pr_ctc_monthly, pr_tax_regime,
-                pr_basic_percent, pr_hra_percent, pr_conveyance_percent, pr_medical_percent, pr_da_percent, pr_lta_percent,
-                pr_special_allowance_percent, pr_bonus_percent, pr_pf_percent, pr_pf_amount,
+                pr_basic_percent, pr_hra_percent, pr_conveyance_percent, pr_medical_percent, pr_da_percent, pr_lta_percent, pr_other_allowance_percent,
+                pr_special_allowance_percent, pr_components_config, pr_bonus_percent, pr_pf_percent, pr_pf_amount,
                 pr_pf_include_attendance, pr_esi_percent, pr_esi_include_attendance, pr_professional_tax, pr_tds, pr_split_amount, pr_total_ctc,
                 pr_deduction_basis, pr_has_components_division, pr_daily_rate, pr_hourly_rate, pr_weekly_rate,
                 pr_working_days_per_week, pr_weekly_off_day, pr_working_hours_per_day,
                 pr_effective_from, pr_effective_to, pr_salary_type, pr_ot_applicable, pr_ot_rate_per_hour, pr_is_active, pr_created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NOW())
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NOW())
         `;
 
         const values = toSalaryInsertValues(Number(targetCompanyId), resolvedEmployeeId, data);
 
         const [result] = await connection.query<ResultSetHeader>(query, values);
 
-        const [empBeforeRows]: any = await connection.query(
-            'SELECT id, pr_employee_id, pr_salary_type, pr_ot_applicable FROM pr_employee_master WHERE id = ? OR pr_employee_id = ? LIMIT 1',
-            [resolvedEmployeeId, resolvedEmployeeId]
-        );
-        const empBefore = empBeforeRows?.[0] || null;
+        const empBefore = resolvedEmp
+            ? {
+                id: resolvedEmp.id,
+                pr_employee_id: resolvedEmp.pr_employee_id,
+                pr_salary_type: resolvedEmp.pr_salary_type,
+                pr_ot_applicable: resolvedEmp.pr_ot_applicable,
+            }
+            : null;
         let empAfter: any = null;
         let insertedOtRule: any = null;
 
+        const empUpdateWhere = resolvedEmpPk
+            ? 'id = ?'
+            : 'pr_company_id = ? AND pr_employee_id = ?';
+        const empUpdateWhereParams = resolvedEmpPk
+            ? [resolvedEmpPk]
+            : [targetCompanyId, resolvedEmployeeId];
+
         if (derivedSalaryType) {
             await connection.query(
-                'UPDATE pr_employee_master SET pr_salary_type = ? WHERE id = ? OR pr_employee_id = ?',
-                [derivedSalaryType, resolvedEmployeeId, resolvedEmployeeId]
+                `UPDATE pr_employee_master SET pr_salary_type = ? WHERE ${empUpdateWhere}`,
+                [derivedSalaryType, ...empUpdateWhereParams]
             );
         }
 
@@ -497,14 +619,18 @@ async function executeSaveSalaryStructure(
             const otRate = otApplicable === 'YES' ? (Number((data as any).pr_ot_rate_per_hour) || 0) : 0;
 
             await connection.query(
-                'UPDATE pr_employee_master SET pr_ot_applicable = ? WHERE id = ? OR pr_employee_id = ?',
-                [otApplicable, resolvedEmployeeId, resolvedEmployeeId]
+                `UPDATE pr_employee_master SET pr_ot_applicable = ? WHERE ${empUpdateWhere}`,
+                [otApplicable, ...empUpdateWhereParams]
             );
 
             if (otApplicable === 'YES' && otRate > 0) {
                 const [ruleRows]: any = await connection.query(
-                    'SELECT pr_ot_rule_id FROM pr_overtime_rules WHERE (pr_employee_id = ? OR pr_employee_id = ?) AND pr_attendance_id IS NULL AND (pr_is_active = 1 OR pr_is_active IS NULL) ORDER BY pr_ot_rule_id DESC LIMIT 1',
-                    [resolvedEmployeeId, resolvedEmployeeId]
+                    `SELECT pr_ot_rule_id FROM pr_overtime_rules
+                     WHERE (pr_company_id = ? OR pr_company_id IS NULL)
+                       AND ${matchEmployeeScopeSql}
+                       AND pr_attendance_id IS NULL AND (pr_is_active = 1 OR pr_is_active IS NULL)
+                     ORDER BY pr_ot_rule_id DESC LIMIT 1`,
+                    [targetCompanyId, ...matchEmployeeScopeParams]
                 );
                 if (ruleRows.length > 0) {
                     await connection.query(
@@ -529,8 +655,11 @@ async function executeSaveSalaryStructure(
                 }
             } else if (otApplicable === 'NO') {
                 await connection.query(
-                    'UPDATE pr_overtime_rules SET pr_is_active = 0 WHERE (pr_employee_id = ? OR pr_employee_id = ?) AND pr_attendance_id IS NULL',
-                    [resolvedEmployeeId, resolvedEmployeeId]
+                    `UPDATE pr_overtime_rules SET pr_is_active = 0
+                     WHERE (pr_company_id = ? OR pr_company_id IS NULL)
+                       AND ${matchEmployeeScopeSql}
+                       AND pr_attendance_id IS NULL`,
+                    [targetCompanyId, ...matchEmployeeScopeParams]
                 );
             }
         }
@@ -558,7 +687,7 @@ async function executeSaveSalaryStructure(
         return {
             insertId: result.insertId,
             targetCompanyId: Number(targetCompanyId),
-            employeeId,
+            employeeId: resolvedEmployeeId,
             oldStructure,
             newStructure,
             empBefore,
@@ -568,7 +697,7 @@ async function executeSaveSalaryStructure(
     } catch (error: any) {
         try {
             await connection.rollback();
-        } catch {}
+        } catch { }
         if (error && typeof error === 'object') {
             error.__commitAttempted = commitAttempted;
         }
@@ -583,6 +712,7 @@ async function executeSaveSalaryStructure(
  */
 export async function saveSalaryStructure(data: Partial<SalaryStructure>, userId?: string): Promise<number> {
     await ensureSalaryStructureOtCols();
+    await ensureSalaryComponentsCols(pool);
 
     let saved: Awaited<ReturnType<typeof executeSaveSalaryStructure>>;
     try {
@@ -712,9 +842,11 @@ function formatSalaryRow(row: SalaryStructureRow): SalaryStructure {
         pr_hra_percent: row.pr_hra_percent !== null && row.pr_hra_percent !== undefined ? Number(row.pr_hra_percent) : 20,
         pr_conveyance_percent: (row as any).pr_conveyance_percent !== null && (row as any).pr_conveyance_percent !== undefined ? Number((row as any).pr_conveyance_percent) : 5,
         pr_medical_percent: (row as any).pr_medical_percent !== null && (row as any).pr_medical_percent !== undefined ? Number((row as any).pr_medical_percent) : 5,
-        pr_da_percent: 0,
+        pr_da_percent: row.pr_da_percent !== null && row.pr_da_percent !== undefined ? Number(row.pr_da_percent) : 0,
         pr_lta_percent: row.pr_lta_percent !== null && row.pr_lta_percent !== undefined ? Number(row.pr_lta_percent) : 10,
+        pr_other_allowance_percent: (row as any).pr_other_allowance_percent !== null && (row as any).pr_other_allowance_percent !== undefined ? Number((row as any).pr_other_allowance_percent) : 0,
         pr_special_allowance_percent: row.pr_special_allowance_percent !== null && row.pr_special_allowance_percent !== undefined ? Number(row.pr_special_allowance_percent) : 0,
+        pr_components_config: (row as any).pr_components_config || null,
         pr_bonus_percent: 0,
         pr_deduction_basis: ((row as any).pr_deduction_basis as any) || 'TOTAL_SALARY',
         pr_pf_percent: row.pr_pf_percent !== null && row.pr_pf_percent !== undefined ? Number(row.pr_pf_percent) : 0,
@@ -750,9 +882,9 @@ export async function getSalaryStructureReport(options: {
             FROM pr_employee_master e
             LEFT JOIN pr_department_master dept ON e.pr_department_id = dept.pr_department_id
             LEFT JOIN pr_designation_master desig ON e.pr_designation_id = desig.pr_designation_id
-            LEFT JOIN pr_salary_structure ss ON (e.id = ss.pr_employee_id OR e.pr_employee_id = ss.pr_employee_id) AND ss.pr_is_active = 1
+            LEFT JOIN pr_salary_structure ss ON ${sqlEmployeeJoinOn('ss', 'e', { preference: 'business_first' })} AND ss.pr_is_active = 1
             LEFT JOIN pr_company_master comp ON e.pr_company_id = comp.pr_company_id
-            WHERE e.pr_is_active = 1
+            WHERE (e.pr_is_active = 1 OR e.pr_is_active IS NULL)
         `;
         const params: any[] = [];
 
@@ -761,8 +893,12 @@ export async function getSalaryStructureReport(options: {
             params.push(options.companyId);
         }
         if (options.departmentId) {
-            query += ' AND e.pr_department_id = ?';
-            params.push(options.departmentId);
+            if (options.departmentId === 'UNASSIGNED') {
+                query += ' AND (e.pr_department_id IS NULL OR e.pr_department_id = 0)';
+            } else {
+                query += ' AND e.pr_department_id = ?';
+                params.push(options.departmentId);
+            }
         }
         if (options.subcategoryId) {
             query += ' AND e.pr_subcategory_id = ?';

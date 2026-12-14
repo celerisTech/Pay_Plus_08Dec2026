@@ -10,6 +10,7 @@ import { getDbConfig } from '@/lib/db-config';
 import { collectMissingFields, toNullableString } from '@/lib/payload-parsers';
 import { validateEmail, validatePhone } from '@/lib/validations';
 import { logActivity } from '@/lib/activity-logger';
+import { verifyAuth } from '@/app/api/utils/auth';
 
 export const dynamic = 'force-dynamic';
 
@@ -117,6 +118,22 @@ export async function POST(request: Request) {
                     { status: 403 }
                 );
             }
+
+            // If an OWNER already exists in this database, require an authenticated OWNER to create another owner
+            try {
+                const [existingOwners]: any = await db.query(
+                    "SELECT pr_user_id FROM pr_users WHERE UPPER(pr_role) = 'OWNER' LIMIT 1"
+                );
+                if (Array.isArray(existingOwners) && existingOwners.length > 0) {
+                    const { authenticated, user } = verifyAuth(request);
+                    if (!authenticated || String(user?.role || '').toUpperCase() !== 'OWNER') {
+                        return NextResponse.json(
+                            { success: false, error: 'Unauthorized: Owner already exists for this workspace.' },
+                            { status: 403 }
+                        );
+                    }
+                }
+            } catch { }
 
             // 1. Sync & Save to celeris_payroll master database schema
             let celerisResult: any = null;

@@ -4,6 +4,8 @@ import { verifyAuth, checkPermission } from '../../utils/auth';
 import { validateCalendarDateRange } from '@/lib/utils/dateValidation';
 import { applyNetPayableRounding } from '@/lib/payroll-calculator';
 import { getEmployeeCompanyId } from '@/lib/db-payroll';
+import pool from '@/lib/db';
+import { syncSalaryPeriodsOTLedger } from '@/lib/db-ot-ledger';
 import {
     assertPeriodNotLockedAndRun,
     lockSavedEmployeesIfPastPeriod,
@@ -81,6 +83,9 @@ export async function POST(request: Request) {
             }, { status: 400 });
         }
 
+        const rawOtAmountForLedger = Number(payrollData.otAmount || 0);
+        const rawOtHoursForLedger = Number(payrollData.otEligibleHours || payrollData.otHours || 0);
+
         if (!includeOT) {
             const oldOt = payrollData.otAmount || 0;
             if (oldOt > 0) {
@@ -89,9 +94,16 @@ export async function POST(request: Request) {
                     Math.max(0, payrollData.grossSalary - payrollData.totalDeductions),
                     payrollData.netPayableRounding
                 );
+                if (payrollData.remainingAmount !== undefined) {
+                    payrollData.remainingAmount = Math.max(0, Math.round((payrollData.netSalary - (payrollData.splitAmount || 0)) * 100) / 100);
+                }
             }
             payrollData.otAmount = 0;
             payrollData.otHours = 0;
+            payrollData.otEligibleHours = 0;
+            payrollData.otSystemHours = 0;
+            payrollData.otSystemAmount = 0;
+            payrollData.otRatePerHour = 0;
             if (payrollData.regularWorkHours !== undefined) {
                 payrollData.totalWorkHours = payrollData.regularWorkHours;
             }
@@ -102,20 +114,58 @@ export async function POST(request: Request) {
                 const diff = newOtAmount - oldOtAmount;
                 payrollData.otAmount = Math.round(newOtAmount * 100) / 100;
                 if (approvedOtHours !== undefined && approvedOtHours !== null) {
-                    payrollData.otHours = parseFloat(String(approvedOtHours));
+                    const newHours = parseFloat(String(approvedOtHours));
+                    if (!isNaN(newHours)) {
+                        payrollData.otEligibleHours = Math.round(newHours * 100) / 100;
+                        payrollData.otHours = payrollData.otEligibleHours;
+                    }
                 }
                 payrollData.grossSalary = Math.round((payrollData.grossSalary + diff) * 100) / 100;
                 payrollData.netSalary = applyNetPayableRounding(
                     Math.max(0, payrollData.grossSalary - payrollData.totalDeductions),
                     payrollData.netPayableRounding
                 );
+                if (payrollData.remainingAmount !== undefined) {
+                    payrollData.remainingAmount = Math.max(0, Math.round((payrollData.netSalary - (payrollData.splitAmount || 0)) * 100) / 100);
+                }
             }
         }
 
         let payrollId = null;
         if (save) {
             try {
+                const period = fromDate === effectiveToDate ? fromDate : `${fromDate} to ${effectiveToDate}`;
+                let prevPaidOt = 0;
+                try {
+                    const [prevRows]: any = await pool.query(
+                        'SELECT pr_ot_amount FROM pr_payroll WHERE pr_employee_id = ? AND pr_payroll_month = ? LIMIT 1',
+                        [payrollData.employeeId, period]
+                    );
+                    prevPaidOt = Number(prevRows?.[0]?.pr_ot_amount || 0);
+                } catch {}
+
                 payrollId = await saveHourlyPayroll(payrollData, fromDate, effectiveToDate, createdBy);
+                if (empCompanyId) {
+                    try {
+                        await syncSalaryPeriodsOTLedger([
+                            {
+                                companyId: empCompanyId,
+                                rawEmployeeId: payrollData.employeeId,
+                                payrollType: 'HOURLY',
+                                fromDate,
+                                toDate: effectiveToDate,
+                                prevPaidAmount: prevPaidOt,
+                                paidAmount: Number(payrollData.otAmount || 0),
+                                earnedHoursInPeriod: rawOtHoursForLedger,
+                                earnedAmountInPeriod: rawOtAmountForLedger,
+                                knownFullMonthEarned: false,
+                                remarks: `Paid via Hourly Salary (${period})`,
+                            }
+                        ]);
+                    } catch (ledgerErr) {
+                        console.error('Failed to sync OT payout ledger on hourly payroll save:', ledgerErr);
+                    }
+                }
             } catch (err: any) {
                 console.error('Error saving hourly payroll record:', err);
                 return NextResponse.json({

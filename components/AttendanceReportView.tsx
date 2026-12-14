@@ -1,6 +1,7 @@
 'use client';
 import Link from 'next/link';
 import { formatHalfDayLabel } from '@/lib/half-day-session';
+import { isNightShiftRecord } from '@/lib/attendance-ui-utils';
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   HolidayMasterLike,
@@ -102,13 +103,15 @@ function resolveShiftTimes(
   // Merge checkInFallback and checkOutFallback if missing from punch records (e.g. morning biometric punch + afternoon mobile punches)
   const cleanInFallback = checkInFallback && checkInFallback !== '-' && checkInFallback !== '00:00:00' ? checkInFallback.trim() : null;
   const cleanOutFallback = checkOutFallback && checkOutFallback !== '-' && checkOutFallback !== '00:00:00' ? checkOutFallback.trim() : null;
+  let addedFallback = false;
 
   if (cleanInFallback) {
     const cinClean = cleanInFallback.replace(/\([IiOo]\)/g, '').replace(/\(IN\)/gi, '').replace(/\(OUT\)/gi, '').trim();
     const cinM = parseTimeToMins(cinClean);
     const exists = rawPunches.some(p => p.time.startsWith(cinClean.slice(0, 5)) || cinClean.startsWith(p.time.slice(0, 5)));
     if (!exists && cinM !== null) {
-      rawPunches.push({ time: cinClean, tag: 'IN', mins: cinM });
+      rawPunches.unshift({ time: cinClean, tag: 'IN', mins: cinM });
+      addedFallback = true;
     }
   }
 
@@ -118,11 +121,18 @@ function resolveShiftTimes(
     const exists = rawPunches.some(p => p.time.startsWith(coutClean.slice(0, 5)) || coutClean.startsWith(p.time.slice(0, 5)));
     if (!exists && coutM !== null) {
       rawPunches.push({ time: coutClean, tag: 'OUT', mins: coutM });
+      addedFallback = true;
     }
   }
 
-  // Chronological sort
-  rawPunches.sort((a, b) => (a.mins ?? 0) - (b.mins ?? 0));
+  const hasOvernightOrder = rawPunches.some((p, idx) => {
+    if (idx === 0 || p.mins === null) return false;
+    const prev = rawPunches[idx - 1].mins;
+    return prev !== null && p.mins < prev - 1;
+  });
+  if (addedFallback && !isNight && !hasOvernightOrder) {
+    rawPunches.sort((a, b) => (a.mins ?? 0) - (b.mins ?? 0));
+  }
 
   if (rawPunches.length === 0) {
     return { inTime: checkInFallback || '-', outTime: checkOutFallback || '-' };
@@ -296,7 +306,7 @@ const parsePunchRecords = (
     if (times.length > 1 && !times.some(t => t.tag === 'OUT')) {
       const cleanOut = fallbackOut && fallbackOut !== '-' && fallbackOut !== '00:00:00' ? fallbackOut.trim().slice(0, 5) : null;
       if (cleanOut) {
-        const outItem = times.find(t => t.time.startsWith(cleanOut) || cleanOut.startsWith(t.time.slice(0, 5)));
+        const outItem = times.find(t => !t.tag && (t.time.startsWith(cleanOut) || cleanOut.startsWith(t.time.slice(0, 5))));
         if (outItem) {
           outItem.tag = 'OUT';
         }
@@ -375,7 +385,7 @@ const parsePunchRecords = (
       dateKey = `${dd}/${mm}/${yyyy}`;
     }
 
-    const punchObj: ParsedPunch = { time: item.time, tag };
+    const punchObj: ParsedPunch = { time: item.time, tag, dayOffset: currentDayOffset };
     if (!groupsMap.has(dateKey)) groupsMap.set(dateKey, []);
     groupsMap.get(dateKey)!.push(punchObj);
     return punchObj;
@@ -537,7 +547,7 @@ function computeReportEffectiveWorkHours(
 
 
 function computeRowOtHours(row: any, fallbackWorkHours?: number, effectiveStatusOverride?: string): number {
-  const resolved = resolveShiftTimes(row.punchRecords, row.checkIn, row.checkOut, Boolean(row.pr_is_night_shift));
+  const resolved = resolveShiftTimes(row.punchRecords, row.checkIn, row.checkOut, isNightShiftRecord(row));
   return computeAttendanceRowOtHours({
     row,
     effCheckIn: resolved.inTime !== '-' ? resolved.inTime : row.checkIn,
@@ -990,9 +1000,9 @@ export default function AttendanceReportView() {
     return displayAttendance;
   }, [displayAttendance, selectedEmployeeId, selectedEmployee, startDate, endDate, companyHolidays, departments, companies, selectedCompanyId, selectedStatus]);
 
-  // Compute sequential late and early exit counts per employee across the historical sequence
+  // Compute sequential late and early exit counts per employee per month across the sequence
   const rowsWithCounts = useMemo(() => {
-    const employeeCounts = new Map<number, { lateCount: number; earlyExitCount: number }>();
+    const employeeCounts = new Map<string, { lateCount: number; earlyExitCount: number }>();
 
     const sortedAttendance = [...finalRows].sort((a, b) => {
       if (a.pr_employee_id !== b.pr_employee_id) {
@@ -1003,11 +1013,13 @@ export default function AttendanceReportView() {
 
     return sortedAttendance.map((row) => {
       const empId = row.pr_employee_id;
-      if (!employeeCounts.has(empId)) {
-        employeeCounts.set(empId, { lateCount: 0, earlyExitCount: 0 });
+      const rowMonth = getRecordDateStr(row.date).slice(0, 7);
+      const countKey = `${empId}|${rowMonth}`;
+      if (!employeeCounts.has(countKey)) {
+        employeeCounts.set(countKey, { lateCount: 0, earlyExitCount: 0 });
       }
 
-      const counts = employeeCounts.get(empId)!;
+      const counts = employeeCounts.get(countKey)!;
       const isLate = row.pr_is_late === 1 || Boolean(row.attendanceDetail && /\[LATE(?:\s|\])/i.test(String(row.attendanceDetail)));
       const isEarlyExit = row.pr_is_early_exit === 1 || Boolean(row.attendanceDetail && /\[EARLY EXIT(?:\s|\])/i.test(String(row.attendanceDetail)));
 
@@ -1104,7 +1116,7 @@ export default function AttendanceReportView() {
     const rowsToCount = displayedRows.length > 0 ? displayedRows : displayAttendance;
 
     rowsToCount.forEach((row: any) => {
-      const { inTime: effCheckIn, outTime: effCheckOut } = extractPunchTimes(row.punchRecords, false, row.checkIn, row.checkOut);
+      const { inTime: effCheckIn, outTime: effCheckOut } = extractPunchTimes(row.punchRecords, isNightShiftRecord(row), row.checkIn, row.checkOut);
       const hasInPunch = Boolean(effCheckIn && effCheckIn !== '-' && effCheckIn !== '00:00:00');
       const hasOutPunch = Boolean(effCheckOut && effCheckOut !== '-' && effCheckOut !== '00:00:00' && effCheckOut !== effCheckIn);
       const parsedPunchStats = parsePunchRecords(row.punchRecords, row.checkIn, row.checkOut, row.date);
@@ -1194,7 +1206,7 @@ export default function AttendanceReportView() {
 
     let totalOtMinutes = 0;
     rowsToCount.forEach((r: any) => {
-      const { inTime: effCheckIn, outTime: effCheckOut } = extractPunchTimes(r.punchRecords, false, r.checkIn, r.checkOut);
+      const { inTime: effCheckIn, outTime: effCheckOut } = extractPunchTimes(r.punchRecords, isNightShiftRecord(r), r.checkIn, r.checkOut);
       const hasInPunch = Boolean(effCheckIn && effCheckIn !== '-' && effCheckIn !== '00:00:00');
       const hasOutPunch = Boolean(effCheckOut && effCheckOut !== '-' && effCheckOut !== '00:00:00' && effCheckOut !== effCheckIn);
       const parsedPunchStats = parsePunchRecords(r.punchRecords, r.checkIn, r.checkOut, r.date);
@@ -1656,7 +1668,7 @@ export default function AttendanceReportView() {
       const isLate = row.pr_is_late === 1 || Boolean(row.attendanceDetail && /\[LATE(?:\s|\])/i.test(String(row.attendanceDetail)));
       const isEarlyExit = row.pr_is_early_exit === 1 || Boolean(row.attendanceDetail && /\[EARLY EXIT(?:\s|\])/i.test(String(row.attendanceDetail)));
 
-      const resolved = resolveShiftTimes(row.punchRecords, row.checkIn, row.checkOut);
+      const resolved = resolveShiftTimes(row.punchRecords, row.checkIn, row.checkOut, isNightShiftRecord(row));
       const inTime = resolved.inTime !== '-' ? resolved.inTime : row.checkIn;
       const outTime = resolved.outTime !== '-' ? resolved.outTime : row.checkOut;
       const hasIn = Boolean(inTime && inTime !== '-' && inTime !== '00:00:00');
@@ -2482,7 +2494,7 @@ export default function AttendanceReportView() {
                       {displayedRows.length > 0 ? (
                         (() => {
                           const renderRow = (row: any, serialNo: number) => {
-                            const { inTime: effCheckIn, outTime: effCheckOut } = extractPunchTimes(row.punchRecords, false, row.checkIn, row.checkOut);
+                            const { inTime: effCheckIn, outTime: effCheckOut } = extractPunchTimes(row.punchRecords, isNightShiftRecord(row), row.checkIn, row.checkOut);
                             const parsedPunch = parsePunchRecords(row.punchRecords, row.checkIn, row.checkOut, row.date);
                             const { inside: timeInside, outside: timeOutside } = calculateInsideOutsideTime(row.punchRecords, row.checkIn, row.checkOut);
 
@@ -3029,7 +3041,7 @@ export default function AttendanceReportView() {
               <div className="block md:hidden divide-y divide-gray-200 bg-white">
                 {displayedRows.length > 0 ? (
                   displayedRows.map((row: any, idx: number) => {
-                    const { inTime: mIn, outTime: mOut } = extractPunchTimes(row.punchRecords, false, row.checkIn, row.checkOut);
+                    const { inTime: mIn, outTime: mOut } = extractPunchTimes(row.punchRecords, isNightShiftRecord(row), row.checkIn, row.checkOut);
                     const mParsedPunch = parsePunchRecords(row.punchRecords, row.checkIn, row.checkOut, row.date);
                     const mHasIn = Boolean(mIn && mIn !== '-' && mIn !== '00:00:00');
                     const mHasOut = Boolean(mOut && mOut !== '-' && mOut !== '00:00:00' && mOut !== mIn);

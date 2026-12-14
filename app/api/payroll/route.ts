@@ -18,6 +18,8 @@ import {
 import { verifyAuth, checkPermission } from '../utils/auth';
 import { validateMonthlyPeriod } from '@/lib/utils/dateValidation';
 import { applyNetPayableRounding } from '@/lib/payroll-calculator';
+import pool from '@/lib/db';
+import { syncSalaryPeriodsOTLedger } from '@/lib/db-ot-ledger';
 
 export const dynamic = 'force-dynamic';
 
@@ -41,19 +43,19 @@ export async function GET(request: Request) {
         user?.employeeId &&
         String(employeeId) === String(user.employeeId)
     );
+    const hasGlobalView = (await checkPermission(user, 'PAYROLL', 'view')) ||
+        (await checkPermission(user, 'CALCULATE_PAYROLL', 'view'));
 
-    if (!isSelfService) {
-        const hasPermissionFlag = (await checkPermission(user, 'PAYROLL', 'view')) ||
-            (await checkPermission(user, 'CALCULATE_PAYROLL', 'view'));
-        if (!hasPermissionFlag) {
-            return NextResponse.json({ message: 'Permission Denied: Cannot view payroll data' }, { status: 403 });
-        }
+    if (!isSelfService && !hasGlobalView) {
+        return NextResponse.json({ message: 'Permission Denied: Cannot view payroll data' }, { status: 403 });
     }
 
     try {
         let payrollMonth = searchParams.get('payrollMonth');
         const monthParam = searchParams.get('month');
         const yearParam = searchParams.get('year');
+        const lockedOnlyParam = searchParams.get('lockedOnly');
+        const enforceLockedOnly = (!hasGlobalView && isSelfService) || lockedOnlyParam === '1' || lockedOnlyParam === 'true';
 
         if (!payrollMonth && monthParam && yearParam) {
             payrollMonth = `${yearParam}-${String(monthParam).padStart(2, '0')}`;
@@ -61,11 +63,50 @@ export async function GET(request: Request) {
 
         const companyIdParam = searchParams.get('companyId') || searchParams.get('company_id') || request.headers.get('x-company-id') || (user?.companyId ? String(user.companyId) : undefined);
 
-        const history = await getPayrollHistory(
+        let history = await getPayrollHistory(
             employeeId ? parseInt(employeeId) : undefined,
             payrollMonth || undefined,
             companyIdParam ? parseInt(companyIdParam) : undefined
         );
+
+        if (enforceLockedOnly && Array.isArray(history) && history.length > 0) {
+            try {
+                const lockConds: string[] = ['pr_is_locked = 1'];
+                const lockParams: any[] = [];
+                if (employeeId) {
+                    lockConds.push('pr_employee_id = ?');
+                    lockParams.push(parseInt(employeeId));
+                }
+                if (payrollMonth) {
+                    lockConds.push('pr_payroll_month = ?');
+                    lockParams.push(payrollMonth);
+                }
+                if (companyIdParam) {
+                    lockConds.push('pr_company_id = ?');
+                    lockParams.push(parseInt(companyIdParam));
+                }
+                const [lockedRows]: any = await pool.query(
+                    `SELECT pr_employee_id, pr_payroll_month, pr_payroll_id FROM pr_salary_preparation WHERE ${lockConds.join(' AND ')}`,
+                    lockParams
+                );
+                const lockedKeys = new Set<string>();
+                const lockedPayrollIds = new Set<number>();
+                for (const lr of lockedRows || []) {
+                    if (lr.pr_payroll_id) lockedPayrollIds.add(Number(lr.pr_payroll_id));
+                    if (lr.pr_employee_id && lr.pr_payroll_month) {
+                        lockedKeys.add(`${Number(lr.pr_employee_id)}_${String(lr.pr_payroll_month)}`);
+                    }
+                }
+                history = history.filter((h: any) => {
+                    const pid = Number(h.pr_payroll_id || 0);
+                    const key = `${Number(h.pr_employee_id)}_${String(h.pr_payroll_month || '')}`;
+                    return (pid > 0 && lockedPayrollIds.has(pid)) || lockedKeys.has(key);
+                });
+            } catch (lockErr) {
+                console.warn('[GET /api/payroll] Failed to check pr_salary_preparation lock status:', lockErr);
+                history = [];
+            }
+        }
 
         return NextResponse.json({
             success: true,
@@ -153,6 +194,9 @@ export async function POST(request: Request) {
             }, { status: 400 });
         }
 
+        const rawOtAmountForLedger = Number(payrollData.otAmount || 0);
+        const rawOtHoursForLedger = Number(payrollData.otEligibleHours || payrollData.otHours || 0);
+
         // Apply approved OT override if provided and OT is included
         if (includeOT && approvedOtAmount !== undefined && approvedOtAmount !== null) {
             const newOtAmount = parseFloat(String(approvedOtAmount));
@@ -200,7 +244,38 @@ export async function POST(request: Request) {
         let payrollId = null;
         if (save) {
             try {
+                let prevPaidOt = 0;
+                try {
+                    const [prevRows]: any = await pool.query(
+                        'SELECT pr_ot_amount FROM pr_payroll WHERE pr_employee_id = ? AND pr_payroll_month = ? LIMIT 1',
+                        [payrollData.employeeId, payrollData.payrollMonth]
+                    );
+                    prevPaidOt = Number(prevRows?.[0]?.pr_ot_amount || 0);
+                } catch {}
+
                 payrollId = await savePayroll(payrollData, createdBy);
+                if (empCompanyId) {
+                    try {
+                        const monthStr = `${targetYear}-${String(targetMonth).padStart(2, '0')}`;
+                        await syncSalaryPeriodsOTLedger([
+                            {
+                                companyId: empCompanyId,
+                                rawEmployeeId: payrollData.employeeId,
+                                payrollType: 'MONTHLY',
+                                fromDate: bounds.periodStart,
+                                toDate: bounds.periodEnd,
+                                prevPaidAmount: prevPaidOt,
+                                paidAmount: Number(payrollData.otAmount || 0),
+                                earnedHoursInPeriod: rawOtHoursForLedger,
+                                earnedAmountInPeriod: rawOtAmountForLedger,
+                                knownFullMonthEarned: includeOT,
+                                remarks: `Paid via Monthly Salary (${monthStr})`,
+                            }
+                        ]);
+                    } catch (ledgerErr) {
+                        console.error('Failed to sync OT payout ledger on payroll save:', ledgerErr);
+                    }
+                }
             } catch (error: any) {
                 // Check if error is about duplicate payroll
                 if (error.message && error.message.includes('already exists')) {

@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import pool, { RowDataPacket, ResultSetHeader } from '@/lib/db';
-import { getEmployeeShiftForDate, timeToMinutes } from '@/lib/shift-attendance';
+import { getEmployeeShiftForDate, shiftYMD, timeToMinutes } from '@/lib/shift-attendance';
 import { logActivity } from '@/lib/activity-logger';
 import { verifyAuth, checkPermission } from '../utils/auth';
 import { sqlEmployeeJoinOn } from '@/lib/utils/employeeSql';
+import { syncApprovedPermissionToAttendance } from '@/lib/permission-attendance-sync';
 
 export const dynamic = 'force-dynamic';
 
@@ -14,17 +15,23 @@ export async function GET(request: NextRequest) {
         if (!authenticated) {
             return NextResponse.json({ success: false, message: 'Unauthorized access' }, { status: 401 });
         }
-        const canView =
+        const hasGlobalView =
             (await checkPermission(user, 'PERMISSIONS', 'view')) ||
             (await checkPermission(user, 'ATTENDANCE_RECORDS', 'view')) ||
-            (await checkPermission(user, 'MANUAL_ATTENDANCE', 'view'));
-        if (!canView) {
+            (await checkPermission(user, 'MANUAL_ATTENDANCE', 'view')) ||
+            (await checkPermission(user, 'LEAVE_REQUEST', 'view'));
+        const hasSelfView =
+            (await checkPermission(user, 'MY_LEAVE', 'view')) ||
+            (await checkPermission(user, 'MY_LEAVE', 'create'));
+        if (!hasGlobalView && !hasSelfView) {
             return NextResponse.json({ success: false, message: 'Permission denied' }, { status: 403 });
         }
 
         const { searchParams } = new URL(request.url);
         const companyId = searchParams.get('companyId');
-        const employeeId = searchParams.get('employeeId');
+        const employeeId = hasGlobalView
+            ? searchParams.get('employeeId')
+            : (user?.employeeId ? String(user.employeeId) : searchParams.get('employeeId'));
         const status = searchParams.get('status');
         const startDate = searchParams.get('startDate');
         const endDate = searchParams.get('endDate');
@@ -120,7 +127,9 @@ export async function POST(request: NextRequest) {
         }
         const canCreate =
             (await checkPermission(user, 'PERMISSIONS', 'create')) ||
-            (await checkPermission(user, 'ATTENDANCE', 'create'));
+            (await checkPermission(user, 'ATTENDANCE', 'create')) ||
+            (await checkPermission(user, 'MY_LEAVE', 'create')) ||
+            (await checkPermission(user, 'LEAVE_REQUEST', 'create'));
         if (!canCreate) {
             return NextResponse.json({ success: false, message: 'Permission denied' }, { status: 403 });
         }
@@ -152,14 +161,9 @@ export async function POST(request: NextRequest) {
             
             // If the permission starts between Midnight (0) and 12:00 PM (720)
             if (reqFromMins >= 0 && reqFromMins <= 720) {
-                // Determine the previous calendar date
-                const reqDateObj = new Date(pr_date);
-                reqDateObj.setDate(reqDateObj.getDate() - 1);
-                
-                // Keep local timezone YYYY-MM-DD
-                const prevDateStr = new Date(reqDateObj.getTime() - (reqDateObj.getTimezoneOffset() * 60000))
-                    .toISOString()
-                    .split('T')[0];
+                // Determine the previous calendar date without local-timezone drift
+                const cleanPermDate = typeof pr_date === 'string' ? pr_date.split('T')[0] : String(pr_date);
+                const prevDateStr = shiftYMD(cleanPermDate, -1);
                 
                 // Check if they were scheduled for a cross-midnight shift on the previous day
                 const prevShift = await getEmployeeShiftForDate(pr_employee_id, prevDateStr);
@@ -306,6 +310,20 @@ export async function POST(request: NextRequest) {
             console.error('[ActivityLogger] Failed to log permission entry INSERT:', logErr);
         }
 
+        if (String(pr_status || '').toUpperCase() === 'APPROVED') {
+            try {
+                await syncApprovedPermissionToAttendance({
+                    employeeId: pr_employee_id,
+                    date: pr_date,
+                    fromTime: pr_from_time,
+                    toTime: pr_to_time,
+                    durationMinutes: pr_duration_minutes,
+                });
+            } catch (syncErr) {
+                console.error('[PermissionSync] Failed to apply approved permission to attendance (POST):', syncErr);
+            }
+        }
+
         const res = NextResponse.json({
             success: true,
             message: 'Permission created successfully',
@@ -345,7 +363,7 @@ export async function PUT(request: NextRequest) {
         if (!authenticated) {
             return NextResponse.json({ success: false, message: 'Unauthorized access' }, { status: 401 });
         }
-        if (!(await checkPermission(user, 'PERMISSIONS', 'edit'))) {
+        if (!(await checkPermission(user, 'PERMISSIONS', 'edit')) && !(await checkPermission(user, 'LEAVE_REQUEST', 'edit'))) {
             return NextResponse.json({ success: false, message: 'Permission denied' }, { status: 403 });
         }
 
@@ -558,6 +576,20 @@ export async function PUT(request: NextRequest) {
                 oldData.pr_employee_id,
                 'pr_permission_entry_activity_logs'
             );
+        }
+
+        if (newData && String(newData.pr_status || '').toUpperCase() === 'APPROVED') {
+            try {
+                await syncApprovedPermissionToAttendance({
+                    employeeId: newData.pr_employee_id,
+                    date: newData.pr_date,
+                    fromTime: newData.pr_from_time,
+                    toTime: newData.pr_to_time,
+                    durationMinutes: newData.pr_duration_minutes,
+                });
+            } catch (syncErr) {
+                console.error('[PermissionSync] Failed to apply approved permission to attendance (PUT):', syncErr);
+            }
         }
 
         const res = NextResponse.json({

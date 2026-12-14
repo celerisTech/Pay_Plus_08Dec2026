@@ -1,11 +1,19 @@
 import { NextResponse } from 'next/server';
 import { executeQuery } from '../../utils/db';
 import { ensureRbacTables } from '../../utils/rbac';
+import { verifyAuth, checkPermission } from '../../utils/auth';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
+export async function GET(request: Request) {
     try {
+        const { authenticated, user } = verifyAuth(request);
+        if (!authenticated) {
+            return NextResponse.json({ success: false, message: 'Unauthorized' }, { status: 401 });
+        }
+        if (!(await checkPermission(user, 'USERS', 'view'))) {
+            return NextResponse.json({ success: false, message: 'Permission Denied' }, { status: 403 });
+        }
         await ensureRbacTables();
 
         // 1. Fetch Pending Password Change Requests
@@ -21,14 +29,16 @@ export async function GET() {
                 u.pr_created_at as created_at,
                 COALESCE(u.pr_phone, e.pr_phone) as pr_phone,
                 COALESCE(u.pr_email, e.pr_email) as pr_email,
-                e.pr_employee_id,
+                COALESCE(e.pr_employee_id, u.pr_employee_id) as pr_employee_id,
                 e.pr_employee_code,
                 CONCAT_WS(' ', NULLIF(TRIM(e.pr_first_name), ''), NULLIF(TRIM(e.pr_middle_name), ''), NULLIF(TRIM(e.pr_last_name), '')) as full_name,
                 d.pr_department_name as department_name,
+                sub.pr_subcategory_name as subdepartment_name,
                 desig.pr_designation_name as designation_name
             FROM pr_users u
             LEFT JOIN pr_employee_master e ON (u.pr_employee_id = e.pr_employee_id OR u.pr_employee_id = e.id)
             LEFT JOIN pr_department_master d ON (COALESCE(u.pr_department_id, e.pr_department_id) = d.pr_department_id)
+            LEFT JOIN pr_department_subcategory_master sub ON e.pr_subcategory_id = sub.pr_subcategory_id
             LEFT JOIN pr_designation_master desig ON e.pr_designation_id = desig.pr_designation_id
             WHERE u.pr_password_update_status = 'PENDING' 
                OR u.pr_pending_plain_password IS NOT NULL
@@ -38,10 +48,13 @@ export async function GET() {
         const pendingList = Array.isArray(pendingRows) ? pendingRows.map((item: any) => ({
             id: `pending-${item.user_id}-pw`,
             user_id: item.user_id,
+            pr_employee_id: item.pr_employee_id ?? null,
+            employee_id: item.pr_employee_id ?? null,
             username: item.username,
             full_name: item.full_name || item.username,
             employee_code: item.pr_employee_code || item.username,
             department_name: item.department_name || 'Staff',
+            subdepartment_name: item.subdepartment_name || '',
             designation_name: item.designation_name || '',
             role: item.role || 'Employee',
             phone: item.pr_phone,
@@ -64,6 +77,7 @@ export async function GET() {
                 l.log_id,
                 l.pr_company_id,
                 l.pr_employee_id,
+                COALESCE(e.pr_employee_id, target_u.pr_employee_id, l.pr_employee_id) as resolved_employee_id,
                 l.module_name,
                 l.table_name,
                 l.record_id,
@@ -80,12 +94,14 @@ export async function GET() {
                 e.pr_employee_code,
                 CONCAT_WS(' ', NULLIF(TRIM(e.pr_first_name), ''), NULLIF(TRIM(e.pr_middle_name), ''), NULLIF(TRIM(e.pr_last_name), '')) as full_name,
                 d.pr_department_name as department_name,
+                sub.pr_subcategory_name as subdepartment_name,
                 desig.pr_designation_name as designation_name
             FROM pr_users_activity_logs l
             LEFT JOIN pr_users actor ON l.changed_by = CAST(actor.pr_user_id AS CHAR)
             LEFT JOIN pr_users target_u ON l.record_id = CAST(target_u.pr_user_id AS CHAR)
             LEFT JOIN pr_employee_master e ON (target_u.pr_employee_id = e.pr_employee_id OR target_u.pr_employee_id = e.id OR l.pr_employee_id = e.pr_employee_id OR l.pr_employee_id = e.id)
             LEFT JOIN pr_department_master d ON e.pr_department_id = d.pr_department_id
+            LEFT JOIN pr_department_subcategory_master sub ON e.pr_subcategory_id = sub.pr_subcategory_id
             LEFT JOIN pr_designation_master desig ON e.pr_designation_id = desig.pr_designation_id
             WHERE (l.table_name = 'pr_users' OR l.module_name = 'User Management')
               AND (
@@ -110,13 +126,16 @@ export async function GET() {
                 u.pr_updated_at as updated_at,
                 COALESCE(u.pr_phone, e.pr_phone) as phone,
                 COALESCE(u.pr_email, e.pr_email) as email,
+                COALESCE(e.pr_employee_id, u.pr_employee_id) as pr_employee_id,
                 e.pr_employee_code,
                 CONCAT_WS(' ', NULLIF(TRIM(e.pr_first_name), ''), NULLIF(TRIM(e.pr_middle_name), ''), NULLIF(TRIM(e.pr_last_name), '')) as full_name,
                 d.pr_department_name as department_name,
+                sub.pr_subcategory_name as subdepartment_name,
                 desig.pr_designation_name as designation_name
             FROM pr_users u
             LEFT JOIN pr_employee_master e ON (u.pr_employee_id = e.pr_employee_id OR u.pr_employee_id = e.id)
             LEFT JOIN pr_department_master d ON (COALESCE(u.pr_department_id, e.pr_department_id) = d.pr_department_id)
+            LEFT JOIN pr_department_subcategory_master sub ON e.pr_subcategory_id = sub.pr_subcategory_id
             LEFT JOIN pr_designation_master desig ON e.pr_designation_id = desig.pr_designation_id
             WHERE (u.pr_password_update_requested_at IS NOT NULL OR u.pr_password_update_status IN ('APPROVED', 'REJECTED'))
               AND (u.pr_password_update_status != 'PENDING')
@@ -149,10 +168,13 @@ export async function GET() {
                 historyMap.set(key, {
                     id: key,
                     user_id: log.record_id ? Number(log.record_id) : null,
+                    pr_employee_id: log.resolved_employee_id ?? null,
+                    employee_id: log.resolved_employee_id ?? null,
                     username: log.target_username || parsedNewData.username || log.changed_by_username || 'User',
                     full_name: log.full_name || log.target_username || 'Employee',
                     employee_code: log.pr_employee_code || log.target_username || '-',
                     department_name: log.department_name || 'Staff',
+                    subdepartment_name: log.subdepartment_name || '',
                     designation_name: log.designation_name || '',
                     role: log.target_role || 'Employee',
                     phone: log.target_phone,
@@ -184,10 +206,13 @@ export async function GET() {
                     historyMap.set(userKey, {
                         id: userKey,
                         user_id: u.user_id,
+                        pr_employee_id: u.pr_employee_id ?? null,
+                        employee_id: u.pr_employee_id ?? null,
                         username: u.username,
                         full_name: u.full_name || u.username,
                         employee_code: u.pr_employee_code || u.username,
                         department_name: u.department_name || 'Staff',
+                        subdepartment_name: u.subdepartment_name || '',
                         designation_name: u.designation_name || '',
                         role: u.role || 'Employee',
                         phone: u.phone,

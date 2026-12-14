@@ -94,14 +94,6 @@ export default function QuickActionsHeader() {
                 badgeText: '#b45309',
             },
             {
-                label: 'Account Creation Requests',
-                count: counts.accountRequests,
-                href: '/user?status=pending',
-                dotColor: '#2563eb',
-                badgeBg: '#dbeafe',
-                badgeText: '#1d4ed8',
-            },
-            {
                 label: 'Password Change Requests',
                 count: counts.passwordRequests,
                 href: '/user?status=password_pending',
@@ -110,7 +102,7 @@ export default function QuickActionsHeader() {
                 badgeText: '#7e22ce',
             },
         ],
-        [counts.leaveRequests, counts.accountRequests, counts.passwordRequests]
+        [counts.leaveRequests, counts.passwordRequests]
     );
 
     const isModuleActive = (href: string) => {

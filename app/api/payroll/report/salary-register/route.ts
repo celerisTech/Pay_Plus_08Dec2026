@@ -2,10 +2,13 @@ import { NextRequest, NextResponse } from 'next/server';
 import * as XLSX from 'xlsx-js-style';
 import { format } from 'date-fns';
 import pool from '@/lib/db';
+import { ensureSalaryComponentsCols } from '@/lib/db';
+import { calculateDynamicSalaryComponents, parseCompanySalaryComponentsConfig } from '@/lib/salary-components-config';
 import { RowDataPacket } from 'mysql2';
 import { formatEmployeeName } from '@/lib/utils/employeeFilter';
 import { sqlEmployeeJoinOn } from '@/lib/utils/employeeSql';
 import { verifyAuth, checkPermission } from '../../../utils/auth';
+import { applyNetPayableRounding } from '@/lib/payroll-calculator';
 
 export const dynamic = 'force-dynamic';
 
@@ -23,7 +26,7 @@ export async function POST(request: NextRequest) {
             return NextResponse.json({ success: false, message: 'Permission denied' }, { status: 403 });
         }
         const body = await request.json();
-        const { month, employeeIds, payrollIds } = body;
+        const { month, employeeIds, payrollIds, includeOT = true } = body;
 
         if (!month) {
             return NextResponse.json({ success: false, message: 'Month parameter is required' }, { status: 400 });
@@ -43,6 +46,7 @@ export async function POST(request: NextRequest) {
                 ss.pr_basic_percent,
                 ss.pr_hra_percent,
                 ss.pr_da_percent,
+                ss.pr_components_config,
                 eb.pr_bank_name as employee_bank_name,
                 eb.pr_branch_name as employee_branch_name,
                 eb.pr_account_number as employee_account_number,
@@ -72,6 +76,7 @@ export async function POST(request: NextRequest) {
 
         payrollQuery += ` ORDER BY e.pr_employee_id ASC`;
 
+        await ensureSalaryComponentsCols(pool);
         const [payrollRecords] = await pool.query<RowDataPacket[]>(payrollQuery, params);
 
         if (!payrollRecords || payrollRecords.length === 0) {
@@ -222,8 +227,17 @@ export async function POST(request: NextRequest) {
             const hraPercent = parseFloat(emp.pr_hra_percent) || 0;
             const daPercent = parseFloat(emp.pr_da_percent) || 0;
 
-            const basicDaRate = Math.round(ctcMonthly * (basicPercent + daPercent) / 100);
-            const hraRate = Math.round(basicDaRate * hraPercent / 100);
+            const parsedCfg = parseCompanySalaryComponentsConfig(emp.pr_components_config);
+            let basicDaRate = 0;
+            let hraRate = 0;
+            if (parsedCfg) {
+                const dyn = calculateDynamicSalaryComponents({ grossMonthly: ctcMonthly, config: parsedCfg });
+                basicDaRate = Math.round(dyn.amounts.basic + dyn.amounts.da);
+                hraRate = Math.round(dyn.amounts.hra);
+            } else {
+                basicDaRate = Math.round(ctcMonthly * (basicPercent + daPercent) / 100);
+                hraRate = Math.round(basicDaRate * hraPercent / 100);
+            }
             const totalSalaryRateRow = basicDaRate + hraRate;
 
             // Attendance
@@ -245,16 +259,19 @@ export async function POST(request: NextRequest) {
             // OT
             // In pr_payroll: pr_ot_hours, pr_ot_amount. Dynamic conversion using full day working hours
             const empFullDay = parseFloat(company?.pr_full_day_hours || '0');
-            const otDays = parseFloat(emp.pr_ot_hours) && empFullDay > 0
-                ? Math.round((parseFloat(emp.pr_ot_hours) / empFullDay) * 10) / 10
-                : (parseFloat(emp.pr_ot_hours) ? parseFloat(emp.pr_ot_hours) : 0);
-            const otAmt = Math.round(parseFloat(emp.pr_ot_amount) || 0);
+            const rawOtHrs = includeOT ? (parseFloat(emp.pr_ot_hours) || 0) : 0;
+            const otDays = rawOtHrs && empFullDay > 0
+                ? Math.round((rawOtHrs / empFullDay) * 10) / 10
+                : rawOtHrs;
+            const rawOtAmt = parseFloat(emp.pr_ot_amount) || 0;
+            const otAmt = includeOT ? Math.round(rawOtAmt) : 0;
 
             // Incentive
             const incentive = Math.round(parseFloat(emp.pr_incentive_amount) || 0);
 
             // Gross
-            const ttlGross = Math.round(parseFloat(emp.pr_gross_salary) || 0);
+            const adjustedGrossRaw = Math.max(0, (parseFloat(emp.pr_gross_salary) || 0) - (includeOT ? 0 : rawOtAmt));
+            const ttlGross = applyNetPayableRounding(adjustedGrossRaw, emp.pr_net_payable_rounding ?? company?.pr_net_payable_rounding);
 
             // Deductions (Co & Ded)
             const pfDed = Math.round(parseFloat(emp.pr_pf_employee) || 0);
@@ -283,8 +300,10 @@ export async function POST(request: NextRequest) {
             const tds = Math.round(parseFloat(emp.pr_income_tax) || 0) + tdsDeductionFromAdvance;
 
             // Total Deduction & Net Salary
-            const ttlDed = Math.round(parseFloat(emp.pr_total_deductions) || 0);
-            const netSalary = Math.round(parseFloat(emp.pr_net_salary) || 0);
+            const ttlDed = Math.round((parseFloat(emp.pr_total_deductions) || 0) * 100) / 100;
+            const netSalary = includeOT
+                ? Math.round((parseFloat(emp.pr_net_salary) || 0) * 100) / 100
+                : applyNetPayableRounding(Math.max(0, adjustedGrossRaw - (parseFloat(emp.pr_total_deductions) || 0)), company?.pr_net_payable_rounding);
 
             // Add row
             wsData.push([

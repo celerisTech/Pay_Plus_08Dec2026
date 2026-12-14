@@ -124,6 +124,28 @@ export async function POST(request: NextRequest) {
             nextEmployeeId = (maxIdResult[0].maxId || 0) + 1;
         }
 
+        // Check if phone number is already used by another employee
+        const trimmedPhone = employee.pr_phone ? String(employee.pr_phone).trim() : '';
+        if (trimmedPhone) {
+            const [existingPhone] = await connection.query<RowDataPacket[]>(
+                'SELECT pr_employee_id FROM pr_employee_master WHERE pr_phone = ? LIMIT 1',
+                [trimmedPhone]
+            );
+            if (existingPhone.length > 0) {
+                await connection.rollback();
+                return NextResponse.json(
+                    {
+                        success: false,
+                        module: 'Personal Details',
+                        stepIndex: 0,
+                        mobileStepIndex: 1,
+                        message: `[Personal Details Module Error]\n\nPhone number ${trimmedPhone} is already registered to another employee. Please use a unique mobile number.`
+                    },
+                    { status: 400 }
+                );
+            }
+        }
+
         // Auto-generate employee code if empty or not provided
         let employeeCode = employee.pr_employee_code?.trim() || '';
 
@@ -182,17 +204,10 @@ export async function POST(request: NextRequest) {
             if (panCols.length === 0) {
                 await connection.query(`ALTER TABLE pr_employee_master ADD COLUMN pr_pan_number VARCHAR(20) NULL DEFAULT NULL`);
             }
-        } catch {}
+        } catch { }
 
         const rawPan = String(employee.pr_pan_number || '').trim().toUpperCase();
-        if (!rawPan) {
-            await connection.rollback();
-            return NextResponse.json(
-                { success: false, message: 'PAN Number is mandatory.' },
-                { status: 400 }
-            );
-        }
-        if (!/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(rawPan)) {
+        if (rawPan && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(rawPan)) {
             await connection.rollback();
             return NextResponse.json(
                 { success: false, message: 'Invalid PAN Number format (e.g., ABCDE1234F).' },
@@ -276,7 +291,7 @@ export async function POST(request: NextRequest) {
             customHoursEnabled && employee.pr_custom_work_interval_minutes ? parseInt(employee.pr_custom_work_interval_minutes) : 0,
             customHoursEnabled && employee.pr_auto_half_day_enabled ? 1 : 0,
             employee.pr_ot_applicable === 'YES' ? 'YES' : 'NO',
-            rawPan,
+            rawPan || null,
             employee.pr_reporting_to ? parseInt(employee.pr_reporting_to) : null,
         ];
 
@@ -712,9 +727,9 @@ export async function POST(request: NextRequest) {
 
             const otFromDate = employee.pr_ot_date ? String(employee.pr_ot_date).trim().split('T')[0] : now.slice(0, 10);
 
-            // Only insert an individual rule if a specific individual rate was supplied.
-            // Otherwise, employee has OT enabled and Company OT Rule will apply!
-            if (!isNaN(otRate) && otRate > 0) {
+            // Do not auto-create an individual rule in pr_overtime_rules;
+            // the active Company OT Rule will apply by default.
+            if (false && !isNaN(otRate) && otRate > 0) {
                 const otRuleQuery = `
                     INSERT INTO pr_overtime_rules (
                         pr_company_id, pr_employee_id, pr_attendance_id,
@@ -772,7 +787,7 @@ export async function POST(request: NextRequest) {
                         companyId,
                         moduleName: 'Overtime Rules',
                         tableName: 'pr_overtime_rules',
-                        recordId: otInsertId,
+                        recordId: Number(otInsertId),
                         newData: newOtRows[0] || { pr_ot_rule_id: otInsertId, pr_company_id: companyId, pr_employee_id: employeeId, pr_ot_rate_per_hour: otRate },
                         employeeId,
                         logTableName: 'pr_overtime_rules_activity_logs'
@@ -801,8 +816,10 @@ export async function POST(request: NextRequest) {
         if (data.salaryStructure && (data.salaryStructure.pr_ctc_monthly || data.salaryStructure.pr_ctc_annual || data.salaryStructure.pr_hourly_rate || data.salaryStructure.pr_daily_rate || data.salaryStructure.pr_weekly_rate)) {
             const ss = data.salaryStructure;
             const salaryType = ss.pr_salary_type || employee.pr_salary_type || (ss.pr_hourly_rate ? 'HOURLY' : ss.pr_daily_rate ? 'DAILY' : ss.pr_weekly_rate ? 'WEEKLY' : 'MONTHLY');
-            await connection.query('UPDATE pr_salary_structure SET pr_is_active = 0 WHERE pr_employee_id = ?', [employeeId]);
-            const salaryQuery = `
+            await connection.query(
+                'UPDATE pr_salary_structure SET pr_is_active = 0 WHERE pr_employee_id = ? AND (pr_company_id = ? OR pr_company_id IS NULL)',
+                [employeeId, companyId]
+            ); const salaryQuery = `
                 INSERT INTO pr_salary_structure (
                     pr_company_id, pr_employee_id, pr_salary_type, pr_ctc_annual, pr_ctc_monthly, pr_tax_regime,
                     pr_basic_percent, pr_hra_percent, pr_da_percent, pr_lta_percent,
@@ -948,20 +965,31 @@ export async function GET(request: NextRequest) {
             ? `e.id, e.pr_employee_id, e.pr_company_id, e.pr_employee_code, e.pr_first_name, e.pr_middle_name, e.pr_last_name,
                e.pr_gender, e.pr_dob, e.pr_blood_group, e.pr_email, e.pr_phone, e.pr_emergency_contact, e.pr_department_id,
                e.pr_designation_id, e.pr_employee_type,
-               COALESCE(NULLIF(s.pr_salary_type, ''), NULLIF(e.pr_salary_type, '')) AS pr_salary_type,
+               COALESCE(NULLIF(s_biz.pr_salary_type, ''), NULLIF(s_id.pr_salary_type, ''), NULLIF(e.pr_salary_type, '')) AS pr_salary_type,
                e.pr_date_of_joining,
                e.pr_date_of_releaving, e.pr_employment_status, e.pr_created_at, e.pr_created_by, e.pr_updated_at, e.pr_updated_by,
                e.pr_is_active, e.pr_has_previous_experience, e.pr_salary_currency, e.pr_license_expiry, e.pr_reason_for_leaving,
                e.pr_license_number, e.pr_subcategory_id, e.pr_enable_custom_hours_salary,
                e.pr_more_than_half_day_hours, e.pr_custom_min_work_hours, e.pr_custom_work_interval_minutes, e.pr_auto_half_day_enabled,
                COALESCE(e.pr_ot_applicable, 'NO') AS pr_ot_applicable,
+               e.pr_ot_date,
                NULL AS pr_photo, (CASE WHEN e.pr_photo IS NOT NULL AND e.pr_photo != '' THEN 1 ELSE 0 END) AS has_photo`
-            : `e.*, COALESCE(NULLIF(s.pr_salary_type, ''), NULLIF(e.pr_salary_type, '')) AS pr_salary_type, COALESCE(e.pr_ot_applicable, 'NO') AS pr_ot_applicable`;
+            : `e.*, COALESCE(NULLIF(s_biz.pr_salary_type, ''), NULLIF(s_id.pr_salary_type, ''), NULLIF(e.pr_salary_type, '')) AS pr_salary_type, COALESCE(e.pr_ot_applicable, 'NO') AS pr_ot_applicable`;
 
         let query = `SELECT ${empCols}, dept.pr_department_name, sub.pr_subcategory_name, desig.pr_designation_name,
                             u.pr_role, u.pr_role AS role, u.pr_username,
-                            COALESCE(NULLIF(s.pr_ctc_monthly, 0), NULLIF(s.pr_total_ctc, 0), ROUND(s.pr_ctc_annual / 12, 2)) AS pr_ctc_monthly,
-                            s.pr_hourly_rate, s.pr_daily_rate, s.pr_weekly_rate, s.pr_total_ctc,
+                            COALESCE(
+                                NULLIF(s_biz.pr_ctc_monthly, 0),
+                                NULLIF(s_biz.pr_total_ctc, 0),
+                                ROUND(s_biz.pr_ctc_annual / 12, 2),
+                                NULLIF(s_id.pr_ctc_monthly, 0),
+                                NULLIF(s_id.pr_total_ctc, 0),
+                                ROUND(s_id.pr_ctc_annual / 12, 2)
+                            ) AS pr_ctc_monthly,
+                            COALESCE(s_biz.pr_hourly_rate, s_id.pr_hourly_rate) AS pr_hourly_rate,
+                            COALESCE(s_biz.pr_daily_rate, s_id.pr_daily_rate) AS pr_daily_rate,
+                            COALESCE(s_biz.pr_weekly_rate, s_id.pr_weekly_rate) AS pr_weekly_rate,
+                            COALESCE(s_biz.pr_total_ctc, s_id.pr_total_ctc) AS pr_total_ctc,
                             b.pr_bank_name, b.pr_branch_name, b.pr_account_number, b.pr_account_number AS pr_account_no,
                             b.pr_ifsc_code, b.pr_upi_number, b.pr_upi_number AS pr_upi_id,
                             b.pr_esi_number, b.pr_esi_number AS pr_esi_no,
@@ -980,16 +1008,43 @@ export async function GET(request: NextRequest) {
                          SELECT ss1.*
                          FROM pr_salary_structure ss1
                          INNER JOIN (
-                             SELECT pr_employee_id, 
+                                SELECT COALESCE(pr_company_id, 0) AS comp_key, 
+                                pr_employee_id,                                   
+                                COALESCE(
+                                        MAX(CASE WHEN pr_is_active = 1 THEN pr_salary_structure_id END),
+                                        MAX(pr_salary_structure_id)
+                                    ) AS best_id
+                             FROM pr_salary_structure
+                             GROUP BY COALESCE(pr_company_id, 0), pr_employee_id    
+                     ) latest_ss ON ss1.pr_salary_structure_id = latest_ss.best_id
+) s_biz ON (
+                         s_biz.pr_employee_id = e.pr_employee_id
+                         AND (s_biz.pr_company_id = e.pr_company_id OR s_biz.pr_company_id IS NULL)
+                     )
+                     LEFT JOIN (
+                         SELECT ss1.*
+                         FROM pr_salary_structure ss1
+                         INNER JOIN (
+                             SELECT COALESCE(pr_company_id, 0) AS comp_key,
+                                    pr_employee_id, 
                                     COALESCE(
                                         MAX(CASE WHEN pr_is_active = 1 THEN pr_salary_structure_id END),
                                         MAX(pr_salary_structure_id)
                                     ) AS best_id
                              FROM pr_salary_structure
-                             GROUP BY pr_employee_id
-                         ) latest_ss ON ss1.pr_salary_structure_id = latest_ss.best_id
-                     ) s ON (e.pr_employee_id = s.pr_employee_id)
-                     LEFT JOIN pr_employee_bank_details b ON (e.pr_employee_id = b.pr_employee_id)
+                             GROUP BY COALESCE(pr_company_id, 0), pr_employee_id
+                         ) latest_ss_id ON ss1.pr_salary_structure_id = latest_ss_id.best_id
+                     ) s_id ON (
+                         s_biz.pr_salary_structure_id IS NULL
+                         AND e.id <> e.pr_employee_id
+                         AND s_id.pr_employee_id = e.id
+                         AND (s_id.pr_company_id = e.pr_company_id OR s_id.pr_company_id IS NULL)
+                         AND NOT EXISTS (
+                             SELECT 1 FROM pr_employee_master _ep
+                             WHERE _ep.pr_employee_id = e.id
+                               AND (_ep.pr_company_id = e.pr_company_id OR _ep.pr_company_id IS NULL)
+                         )
+                     )                     LEFT JOIN pr_employee_bank_details b ON (e.pr_employee_id = b.pr_employee_id)
                      LEFT JOIN (
                          SELECT sa1.*
                          FROM pr_shift_assignment sa1

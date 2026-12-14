@@ -1,4 +1,4 @@
-import { spawn } from 'child_process';
+import { spawn, execFileSync } from 'child_process';
 import path from 'path';
 import fs from 'fs';
 import {
@@ -9,10 +9,12 @@ import {
 } from '../zk-comm-auth';
 import { fetchViaDirectSocket } from './direct-socket';
 import {
-  isZkemkeeperSdkAvailable,
+  formatSdkUnavailableMessage,
+  getZkemkeeperSdkReadiness,
   type BiometricMethod,
   type BiometricTransport,
 } from '../biometric-device/method-cache';
+import { resolveBridgeFilePath } from './sdk-paths';
 
 export interface ZkemkeeperUser {
   enrollNumber: string;
@@ -393,47 +395,56 @@ export function resolvePowerShellExe(): string {
   return fs.existsSync(POWERSHELL_32BIT) ? POWERSHELL_32BIT : 'powershell.exe';
 }
 
-// Electron packages the top-level lib/ folder both as-is (asarUnpack) and
-// inside app.asar depending on config, and the standalone Next.js server runs
-// from resources/standalone — none of those line up with a simple __dirname
-// walk, so we try the known packaged locations before falling back to a
-// dev-mode, cwd-relative path.
 export function resolveScriptPath(fileName = 'fetch-attendance.ps1'): string {
-  const candidates: string[] = [];
-  const envResourcesPath = process.env.PAYPLUS_RESOURCES_PATH;
-  const procResourcesPath = (process as { resourcesPath?: string }).resourcesPath;
+  return resolveBridgeFilePath(fileName);
+}
 
-  for (const base of [envResourcesPath, procResourcesPath]) {
-    if (base && base.trim()) {
-      candidates.push(
-        path.join(base.trim(), 'app.asar.unpacked', 'lib', 'zkemkeeper-bridge', fileName),
-        path.join(base.trim(), 'app', 'lib', 'zkemkeeper-bridge', fileName),
-        path.join(base.trim(), 'standalone', 'lib', 'zkemkeeper-bridge', fileName),
-      );
+let userComRegistered = false;
+
+function ensureZkemkeeperUserRegistration(sdkDir: string): void {
+  if (userComRegistered || process.platform !== 'win32') return;
+  const dllPath = path.join(sdkDir, 'zkemkeeper.dll');
+  if (!fs.existsSync(dllPath)) return;
+
+  userComRegistered = true;
+  const clsid = '{00853A19-BD51-419B-9269-2DABE57EB61F}';
+  const typelib = '{FE9DED34-E159-408E-8490-B720A5E632C7}';
+  const keys = [
+    `HKCU\\Software\\Classes\\WOW6432Node\\CLSID\\${clsid}\\InprocServer32`,
+    `HKCU\\Software\\Classes\\CLSID\\${clsid}\\InprocServer32`,
+  ];
+  for (const key of keys) {
+    try {
+      execFileSync('reg.exe', ['add', key, '/ve', '/d', dllPath, '/f'], { windowsHide: true, stdio: 'ignore' });
+      execFileSync('reg.exe', ['add', key, '/v', 'ThreadingModel', '/d', 'Both', '/f'], { windowsHide: true, stdio: 'ignore' });
+    } catch {
+      // Ignore if registry write is blocked; HKLM registration may already exist
     }
   }
-
-  candidates.push(
-    path.resolve(process.cwd(), '..', 'app.asar.unpacked', 'lib', 'zkemkeeper-bridge', fileName),
-    path.resolve(process.cwd(), '..', 'app', 'lib', 'zkemkeeper-bridge', fileName),
-    path.join(process.cwd(), 'lib', 'zkemkeeper-bridge', fileName),
-  );
-
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      return candidate;
+  const extraEntries: Array<[string, string]> = [
+    [`HKCU\\Software\\Classes\\zkemkeeper.CZKEM\\CLSID`, clsid],
+    [`HKCU\\Software\\Classes\\zkemkeeper.CZKEM.1\\CLSID`, clsid],
+    [`HKCU\\Software\\Classes\\WOW6432Node\\CLSID\\${clsid}\\TypeLib`, typelib],
+    [`HKCU\\Software\\Classes\\CLSID\\${clsid}\\TypeLib`, typelib],
+    [`HKCU\\Software\\Classes\\WOW6432Node\\TypeLib\\${typelib}\\1.0\\0\\win32`, dllPath],
+    [`HKCU\\Software\\Classes\\TypeLib\\${typelib}\\1.0\\0\\win32`, dllPath],
+  ];
+  for (const [key, val] of extraEntries) {
+    try {
+      execFileSync('reg.exe', ['add', key, '/ve', '/d', val, '/f'], { windowsHide: true, stdio: 'ignore' });
+    } catch {
+      // Ignore
     }
   }
-
-  return path.join(process.cwd(), 'lib', 'zkemkeeper-bridge', fileName);
 }
 
 function buildSdkSpawnOptions(scriptPath: string): { windowsHide: true; cwd?: string } {
   const sdkDir = path.join(path.dirname(scriptPath), 'sdk');
-  return {
-    windowsHide: true,
-    ...(fs.existsSync(sdkDir) ? { cwd: sdkDir } : {}),
-  };
+  if (fs.existsSync(sdkDir)) {
+    ensureZkemkeeperUserRegistration(sdkDir);
+    return { windowsHide: true, cwd: sdkDir };
+  }
+  return { windowsHide: true };
 }
 
 /**
@@ -618,11 +629,11 @@ export async function fetchViaZkemkeeperPowerShell(
     throw abortErr;
   }
 
-  const sdkAvailable = await isZkemkeeperSdkAvailable();
-  if (!sdkAvailable) {
+  const sdkReadiness = await getZkemkeeperSdkReadiness();
+  if (!sdkReadiness.available) {
     return {
       success: false,
-      message: 'zkemkeeper.dll COM object not registered on this machine',
+      message: formatSdkUnavailableMessage(sdkReadiness),
       users: [],
       logs: [],
       transport: 'sdk',
@@ -923,8 +934,9 @@ export async function executeResetResyncAction(
   timeoutMs: number = 60000,
   signal?: AbortSignal
 ): Promise<DeviceResetResyncResult> {
-  const sdkAvailable = await isZkemkeeperSdkAvailable();
-  if (!sdkAvailable) {
+  const sdkReadiness = await getZkemkeeperSdkReadiness();
+  if (!sdkReadiness.available) {
+    const sdkUnavailableReason = formatSdkUnavailableMessage(sdkReadiness);
     try {
       const { inspectDevice } = await import('@/lib/biometric-device/zk-inspector');
       const inspectRes = await inspectDevice({
@@ -987,7 +999,7 @@ export async function executeResetResyncAction(
         return {
           success: false,
           action,
-          message: `Incomplete template extraction: Device reports ${reportedFpCount} enrolled templates, but socket extraction returned 0 templates. For older firmware (such as Ver 6.60 / X2008), zkemkeeper.dll must be registered on this PC (run register-sdk.bat as Administrator).`,
+          message: `Incomplete template extraction: Device reports ${reportedFpCount} enrolled templates, but socket extraction returned 0 templates. For older firmware (such as Ver 6.60 / X2008), zkemkeeper SDK is required. ${sdkUnavailableReason}`,
           deviceInfo,
           users,
           templates: [],
@@ -1013,7 +1025,7 @@ export async function executeResetResyncAction(
       return {
         success: false,
         action,
-        message: `zkemkeeper.dll COM object not registered; socket fallback failed: ${sockErr.message}`,
+        message: `${sdkUnavailableReason}; socket fallback failed: ${sockErr.message}`,
       };
     }
   }

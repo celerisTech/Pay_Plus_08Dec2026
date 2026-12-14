@@ -465,7 +465,7 @@ export default function ManualOTEntryPage() {
         const chosenEmpId = String(emp.id || emp.pr_employee_id);
         setSelectedEmployeeId(chosenEmpId);
         const fullName = getEmployeeDisplayName(emp);
-        const empCode = emp.pr_employee_id || emp.pr_employee_code || '';
+        const empCode = emp.pr_employee_id || '';
         setSearchTerm(`${fullName}${empCode ? ` (Emp ID: ${empCode})` : ''}`);
         setIsDropdownOpen(false);
         setEntries([]);
@@ -1069,7 +1069,7 @@ export default function ManualOTEntryPage() {
                                                                 {getEmployeeDisplayName(emp)}
                                                             </p>
                                                             <p className="text-[11px] text-gray-500 truncate">
-                                                                ID: {emp.pr_employee_id || emp.id || emp.pr_employee_code || '-'}
+                                                                ID: {emp.pr_employee_id || emp.id || '-'}
                                                             </p>
                                                         </div>
                                                     </div>

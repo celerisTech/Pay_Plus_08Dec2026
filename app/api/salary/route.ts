@@ -33,17 +33,18 @@ export async function GET(request: NextRequest) {
 
         const { searchParams } = new URL(request.url);
         const employeeId = searchParams.get('employeeId');
+        const companyIdParam = searchParams.get('companyId') || searchParams.get('company_id') || undefined;
 
         // If employeeId is provided, fetch existing salary structure for that employee
         if (employeeId) {
             const history = searchParams.get('history') === 'true';
 
             if (history) {
-                const historyData = await getSalaryHistory(parseInt(employeeId));
+                const historyData = await getSalaryHistory(parseInt(employeeId), companyIdParam);
                 return NextResponse.json({ success: true, data: historyData });
             }
 
-            const activeStructure = await getActiveSalaryStructure(parseInt(employeeId));
+            const activeStructure = await getActiveSalaryStructure(parseInt(employeeId), companyIdParam);
             return NextResponse.json({ success: true, data: activeStructure });
         }
 
@@ -142,6 +143,58 @@ export async function POST(request: NextRequest) {
         }
 
         const data = await request.json();
+
+        // Validate component configuration & negative values when components division is enabled
+        if (data?.pr_has_components_division !== 0) {
+            const pctFields = [
+                'pr_basic_percent',
+                'pr_da_percent',
+                'pr_hra_percent',
+                'pr_conveyance_percent',
+                'pr_medical_percent',
+                'pr_lta_percent',
+                'pr_other_allowance_percent',
+            ];
+            for (const f of pctFields) {
+                if (data[f] !== undefined && data[f] !== null && Number(data[f]) < 0) {
+                    return NextResponse.json(
+                        { success: false, message: `${f} cannot be negative` },
+                        { status: 400 }
+                    );
+                }
+            }
+            if (data.pr_components_config) {
+                const {
+                    parseCompanySalaryComponentsConfig,
+                    validateCompanySalaryComponentsConfig,
+                    calculateDynamicSalaryComponents,
+                } = await import('@/lib/salary-components-config');
+                const parsedCfg = parseCompanySalaryComponentsConfig(data.pr_components_config);
+                if (parsedCfg) {
+                    const cfgValidation = validateCompanySalaryComponentsConfig(parsedCfg);
+                    if (!cfgValidation.valid) {
+                        return NextResponse.json(
+                            { success: false, message: cfgValidation.errors[0] },
+                            { status: 400 }
+                        );
+                    }
+                    const grossMonthly = Number(data.pr_ctc_monthly) || 0;
+                    if (grossMonthly > 0) {
+                        const calc = calculateDynamicSalaryComponents({
+                            grossMonthly,
+                            config: parsedCfg,
+                        });
+                        if (calc.exceedsGross) {
+                            return NextResponse.json(
+                                { success: false, message: calc.errors[0] || 'Total components exceed Gross Salary' },
+                                { status: 400 }
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         const id = await saveSalaryStructure(data, user.userId);
 
         return NextResponse.json({

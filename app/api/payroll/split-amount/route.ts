@@ -8,6 +8,7 @@ import {
 } from '@/lib/salary-preparation';
 import { verifyAuth, checkPermission } from '../../utils/auth';
 import { sqlEmployeeJoinOn } from '@/lib/utils/employeeSql';
+import { resolveChangedByName } from '@/lib/activity-logger';
 
 export const dynamic = 'force-dynamic';
 
@@ -320,7 +321,7 @@ export async function POST(request: Request) {
                             pr_split_2_amount: numericSplitAmount2,
                             pr_split_amount: numericSplitAmount
                         }),
-                        user.userId || user.username || 'System'
+                        (await resolveChangedByName(user.username || user.userId)) || 'System'
                     ]
                 );
             }

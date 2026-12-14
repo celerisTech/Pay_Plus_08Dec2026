@@ -5,6 +5,7 @@ import { logActivity, logActivityBatch, ActivityLogBatchItem } from '@/lib/activ
 import { createNotification } from '../utils/notifications';
 import { AutoSundayCompanyLike, isAutoSundayWeekOffForDate } from '@/lib/holiday-utils';
 import { sqlEmployeeJoinOn } from '@/lib/utils/employeeSql';
+import { recalculateEmployeePenaltyTimeline } from '@/lib/late-penalty-service';
 
 export const dynamic = 'force-dynamic';
 
@@ -86,6 +87,7 @@ async function syncAttendanceForLeave(connection: any, options: SyncAttendanceOp
             );
             const preDateSet = new Set<string>((preAttRows || []).map((r: any) => String(r.d)));
 
+            const isFullDayLeave = leaveDuration === 'Full Day';
             await connection.query(`
                 INSERT INTO pr_attendance (
                     pr_employee_id, pr_company_id, pr_attendance_date, 
@@ -94,11 +96,85 @@ async function syncAttendanceForLeave(connection: any, options: SyncAttendanceOp
                 ) VALUES ?
                 AS vals
                 ON DUPLICATE KEY UPDATE 
-                    pr_status = IF(pr_attendance.pr_check_in IS NULL AND pr_attendance.pr_check_out IS NULL, vals.pr_status, pr_attendance.pr_status),
-                    pr_attendance_detail = IF(pr_attendance.pr_check_in IS NULL AND pr_attendance.pr_check_out IS NULL, vals.pr_attendance_detail, pr_attendance.pr_attendance_detail)
+                    pr_status = ${isFullDayLeave ? 'vals.pr_status' : 'IF(pr_attendance.pr_check_in IS NULL AND pr_attendance.pr_check_out IS NULL, vals.pr_status, pr_attendance.pr_status)'},
+                    pr_attendance_detail = ${isFullDayLeave ? 'vals.pr_attendance_detail' : 'IF(pr_attendance.pr_check_in IS NULL AND pr_attendance.pr_check_out IS NULL, vals.pr_attendance_detail, pr_attendance.pr_attendance_detail)'}
             `, [attendanceValues]);
 
             const newlyInsertedDates = datesList.filter((dStr: string) => !preDateSet.has(dStr));
+            if (!isFullDayLeave && preDateSet.size > 0) {
+                const existingDates = datesList.filter((dStr: string) => preDateSet.has(dStr));
+                const [existingAttRows]: any = await connection.query(
+                    `SELECT pr_attendance_id, DATE_FORMAT(pr_attendance_date, '%Y-%m-%d') AS d,
+                            pr_status, pr_check_in, pr_check_out, pr_work_hours, pr_full_day_hours,
+                            pr_is_late, pr_is_early_exit, pr_attendance_detail
+                     FROM pr_attendance
+                     WHERE pr_employee_id = ? AND DATE(pr_attendance_date) IN (?)`,
+                    [employeeId, existingDates]
+                );
+                const leaveCreditHours = (Number(fullDayHours) || 9) / 2;
+                let anyUpdated = false;
+                let earliestUpdatedDate = existingDates[0];
+
+                for (const row of existingAttRows || []) {
+                    if (!row.pr_check_in && !row.pr_check_out) continue;
+                    const targetH = Number(row.pr_full_day_hours || fullDayHours || 9);
+                    const workedH = Number(row.pr_work_hours || 0);
+                    const totalEffectiveH = workedH + leaveCreditHours;
+                    const newStatus = totalEffectiveH >= targetH ? 'PRESENT' : (totalEffectiveH >= targetH * 0.5 ? 'HALF_DAY' : 'ABSENT');
+                    const isMorningHalf = leaveDuration === 'Morning Half';
+                    const isEveningHalf = leaveDuration === 'Evening Half';
+                    const newIsLate = isMorningHalf ? 0 : (Number(row.pr_is_late) === 1 ? 1 : 0);
+                    const newIsEarlyExit = isEveningHalf ? 0 : (Number(row.pr_is_early_exit) === 1 ? 1 : 0);
+
+                    let updatedDetail = String(row.pr_attendance_detail || '')
+                        .replace(/\s*\(half day\)/gi, '')
+                        .replace(/\s*\[(?:HALF_DAY|ABSENT)\s*-\s*(?:Late|Early Exit) Penalty[^\]]*\]/gi, '')
+                        .trim();
+                    if (isMorningHalf) {
+                        updatedDetail = updatedDetail.replace(/\s*\[LATE[^\]]*\]/gi, '').trim();
+                    }
+                    if (isEveningHalf) {
+                        updatedDetail = updatedDetail.replace(/\s*\[EARLY EXIT[^\]]*\]/gi, '').trim();
+                    }
+                    const leaveTag = `(${leaveDuration}: ${leaveName})`;
+                    if (!updatedDetail.includes(leaveTag)) {
+                        updatedDetail = updatedDetail ? `${updatedDetail} ${leaveTag}` : leaveTag;
+                    }
+
+                    await connection.query(
+                        `UPDATE pr_attendance
+                         SET pr_status = ?,
+                             pr_is_late = ?,
+                             pr_is_early_exit = ?,
+                             pr_late_occurrence_count = IF(? = 0, NULL, pr_late_occurrence_count),
+                             pr_early_exit_occurrence_count = IF(? = 0, NULL, pr_early_exit_occurrence_count),
+                             pr_penalty_days = IF(? = 'PRESENT', 0, pr_penalty_days),
+                             pr_penalty_reason = IF(? = 'PRESENT', NULL, pr_penalty_reason),
+                             pr_pre_penalty_status = IF(? = 'PRESENT', NULL, pr_pre_penalty_status),
+                             pr_attendance_detail = ?
+                         WHERE pr_attendance_id = ?`,
+                        [
+                            newStatus, newIsLate, newIsEarlyExit,
+                            newIsLate, newIsEarlyExit,
+                            newStatus, newStatus, newStatus,
+                            updatedDetail, row.pr_attendance_id
+                        ]
+                    );
+                    anyUpdated = true;
+                    if (row.d && row.d < earliestUpdatedDate) {
+                        earliestUpdatedDate = row.d;
+                    }
+                }
+
+                if (anyUpdated && companyId && earliestUpdatedDate) {
+                    await recalculateEmployeePenaltyTimeline({
+                        companyId: Number(companyId),
+                        employeeId,
+                        fromDate: earliestUpdatedDate,
+                        conn: connection,
+                    });
+                }
+            }
             if (newlyInsertedDates.length > 0) {
                 const [insertedAttRows]: any = await connection.query(
                     `SELECT * FROM pr_attendance WHERE pr_employee_id = ? AND DATE(pr_attendance_date) IN (?)`,
@@ -142,7 +218,7 @@ export async function GET(req: Request) {
     const hasPermissionFlag = 
         (await checkPermission(user, 'LEAVE_REQUEST', 'view')) ||
         (await checkPermission(user, 'LEAVE', 'view')) ||
-        (await checkPermission(user, 'LEAVE_ENTITLEMENT', 'view')) ||
+        (await checkPermission(user, 'LEAVE_APPLY', 'view')) ||
         (await checkPermission(user, 'MY_LEAVE', 'view'));
     if (!hasPermissionFlag) {
         return NextResponse.json({ message: 'Permission Denied: Cannot view leave requests' }, { status: 403 });
@@ -574,7 +650,7 @@ export async function POST(req: Request) {
     const hasPermissionFlag = 
         (await checkPermission(user, 'LEAVE_REQUEST', 'create')) ||
         (await checkPermission(user, 'LEAVE', 'create')) ||
-        (await checkPermission(user, 'LEAVE_ENTITLEMENT', 'create')) ||
+        (await checkPermission(user, 'LEAVE_APPLY', 'create')) ||
         (await checkPermission(user, 'MY_LEAVE', 'create')) ||
         isSelfServiceEmployee;
     if (!hasPermissionFlag) {
@@ -777,8 +853,19 @@ export async function POST(req: Request) {
                      LIMIT 1`,
                     [resolvedCompanyId]
                 );
-                if (lopRows.length > 0) {
-                    const lopId = Number(lopRows[0].pr_leave_type_id);
+                let lopId: number | null = lopRows.length > 0 ? Number(lopRows[0].pr_leave_type_id) : null;
+                if (!lopId) {
+                    const [insLop]: any = await connection.query(
+                        `INSERT INTO pr_leave_type_master (
+                            pr_company_id, pr_leave_code, pr_leave_name, pr_is_paid,
+                            pr_max_per_year, pr_max_per_month, pr_carry_forward_allowed,
+                            pr_requires_approval, pr_is_active
+                         ) VALUES (?, 'LOP', 'Loss of Pay', 0, 0, 0, 0, 1, 1)`,
+                        [resolvedCompanyId]
+                    );
+                    lopId = Number(insLop.insertId);
+                }
+                if (lopId) {
                     if (remainingMonthlyQuota > 0) {
                         splitLopDays = requestedDays - remainingMonthlyQuota;
                         splitLopLeaveTypeId = lopId;
@@ -1115,7 +1202,7 @@ export async function DELETE(req: Request) {
     const hasPermissionFlag = 
         (await checkPermission(user, 'LEAVE_REQUEST', 'delete')) ||
         (await checkPermission(user, 'LEAVE', 'delete')) ||
-        (await checkPermission(user, 'LEAVE_ENTITLEMENT', 'delete')) ||
+        (await checkPermission(user, 'LEAVE_APPLY', 'delete')) ||
         (await checkPermission(user, 'MY_LEAVE', 'delete'));
     if (!hasPermissionFlag) {
         return NextResponse.json({ message: 'Permission Denied: Cannot delete leave requests' }, { status: 403 });
@@ -1258,7 +1345,7 @@ export async function PUT(req: Request) {
     const hasPermissionFlag =
         (await checkPermission(user, 'LEAVE_REQUEST', 'edit')) ||
         (await checkPermission(user, 'LEAVE', 'edit')) ||
-        (await checkPermission(user, 'LEAVE_ENTITLEMENT', 'edit'));
+        (await checkPermission(user, 'LEAVE_APPLY', 'edit'));
     if (!hasPermissionFlag) {
         return NextResponse.json({ message: 'Permission Denied: Cannot update leave requests' }, { status: 403 });
     }
@@ -1298,7 +1385,10 @@ export async function PUT(req: Request) {
 
         // 0. Check for overlapping leaves
         const [oldRequests]: any = await connection.query(
-            `SELECT pr_employee_id, pr_company_id, pr_leave_type_id, pr_from_date, pr_to_date, pr_total_days, pr_status, pr_leave_duration 
+            `SELECT pr_employee_id, pr_company_id, pr_leave_type_id, pr_from_date, pr_to_date,
+                    DATE_FORMAT(pr_from_date, '%Y-%m-%d') as pr_from_date_str,
+                    DATE_FORMAT(pr_to_date, '%Y-%m-%d') as pr_to_date_str,
+                    pr_total_days, pr_status, pr_leave_duration 
              FROM pr_leave_request WHERE pr_leave_request_id = ?`,
             [pr_leave_request_id]
         );
@@ -1308,6 +1398,37 @@ export async function PUT(req: Request) {
             return NextResponse.json({ success: false, message: 'Leave request not found' }, { status: 404 });
         }
         const oldLeave = oldRequests[0];
+
+        // Resolve original requested days prior to any edits so partial approvals report accurate approved vs rejected days
+        let originalRequestedDays = Number(oldLeave.pr_total_days || 0);
+        try {
+            const [actLogs]: any = await connection.query(
+                `SELECT action_type, old_data, new_data
+                 FROM pr_leave_request_activity_logs
+                 WHERE table_name = 'pr_leave_request' AND record_id = ?
+                 ORDER BY log_id ASC`,
+                [String(pr_leave_request_id)]
+            );
+            if (actLogs && actLogs.length > 0) {
+                const parseLogJson = (raw: any) => {
+                    if (!raw) return null;
+                    if (typeof raw === 'string') {
+                        try { return JSON.parse(raw); } catch { return null; }
+                    }
+                    return raw;
+                };
+                const insertLog = actLogs.find((l: any) => l.action_type === 'INSERT');
+                const firstUpdateLog = actLogs.find((l: any) => l.action_type === 'UPDATE');
+                const insData = parseLogJson(insertLog?.new_data);
+                const updOldData = parseLogJson(firstUpdateLog?.old_data);
+                const origFromLog = Number(insData?.pr_total_days ?? updOldData?.pr_total_days ?? 0);
+                if (origFromLog > 0) {
+                    originalRequestedDays = origFromLog;
+                }
+            }
+        } catch {
+            // Ignore if activity log table does not exist
+        }
 
         // 🛡️ Guard: Self-Approval is strictly disallowed!
         // A manager or employee cannot approve or reject their own leave request.
@@ -1637,34 +1758,86 @@ export async function PUT(req: Request) {
 
         await connection.commit();
 
+        const editedDays = Number(pr_total_days || 0);
+        const origDays = originalRequestedDays > 0 ? originalRequestedDays : Number(oldLeave.pr_total_days || editedDays);
+        const prevDays = Number(oldLeave.pr_total_days || 0);
+        const oldFromStr = oldLeave.pr_from_date_str || new Date(oldLeave.pr_from_date).toLocaleDateString('en-CA');
+        const oldToStr = oldLeave.pr_to_date_str || new Date(oldLeave.pr_to_date).toLocaleDateString('en-CA');
+        const wasEdited =
+            formattedFromDate !== oldFromStr ||
+            formattedToDate !== oldToStr ||
+            editedDays !== prevDays ||
+            String(pr_leave_duration || '') !== String(oldLeave.pr_leave_duration || '') ||
+            editedDays !== origDays;
+
+        const fmtDays = (n: number) => Number(Number(n || 0).toFixed(2)).toString();
+        const dateRangeLabel = formattedFromDate === formattedToDate ? formattedFromDate : `${formattedFromDate} to ${formattedToDate}`;
+
+        let approvedDays = 0;
+        let rejectedDays = 0;
+
+        if (pr_status === 'APPROVED') {
+            approvedDays = editedDays;
+            rejectedDays = Math.max(0, Number((origDays - editedDays).toFixed(2)));
+        } else if (pr_status === 'REJECTED') {
+            approvedDays = 0;
+            rejectedDays = origDays > 0 ? origDays : editedDays;
+        } else {
+            approvedDays = 0;
+            rejectedDays = Math.max(0, Number((origDays - editedDays).toFixed(2)));
+        }
+
         try {
             const rejectionReasonVal = body.pr_rejection_reason || body.rejection_reason || '';
+            const reasonSuffix = rejectionReasonVal ? ` Reason: ${rejectionReasonVal}` : '';
             let notifTitle = 'Leave Request Updated';
-            let notifMsg = `Your leave request for ${formattedFromDate} to ${formattedToDate} has been updated to ${pr_status}.`;
+            let notifMsg = `Updated to ${fmtDays(editedDays)} day(s) for ${dateRangeLabel} (pending approval).`;
+
             if (pr_status === 'APPROVED') {
-                notifTitle = 'Leave Approved';
-                notifMsg = `Your leave request for ${formattedFromDate} to ${formattedToDate} (${pr_total_days} day(s)) has been approved.`;
+                if (wasEdited) {
+                    notifTitle = rejectedDays > 0 ? 'Leave Partially Approved' : 'Leave Approved';
+                    notifMsg = rejectedDays > 0
+                        ? `${fmtDays(approvedDays)} day(s) approved, ${fmtDays(rejectedDays)} day(s) rejected (of ${fmtDays(origDays)} requested) for ${dateRangeLabel}.`
+                        : `${fmtDays(approvedDays)} day(s) approved, 0 day(s) rejected (edited) for ${dateRangeLabel}.`;
+                } else {
+                    notifTitle = 'Leave Approved';
+                    notifMsg = `Your leave request for ${dateRangeLabel} (${fmtDays(approvedDays)} day(s)) has been approved.`;
+                }
             } else if (pr_status === 'REJECTED') {
                 notifTitle = 'Leave Rejected';
-                const reasonSuffix = rejectionReasonVal ? ` Reason: ${rejectionReasonVal}` : '';
-                notifMsg = `Your leave request for ${formattedFromDate} to ${formattedToDate} (${pr_total_days} day(s)) has been rejected.${reasonSuffix}`;
+                notifMsg = wasEdited
+                    ? `0 day(s) approved, ${fmtDays(rejectedDays)} day(s) rejected for ${dateRangeLabel}.${reasonSuffix}`
+                    : `Your leave request for ${dateRangeLabel} (${fmtDays(rejectedDays)} day(s)) has been rejected.${reasonSuffix}`;
+            } else {
+                notifTitle = 'Leave Request Updated';
+                notifMsg = rejectedDays > 0
+                    ? `Updated to ${fmtDays(editedDays)} day(s) pending approval, ${fmtDays(rejectedDays)} day(s) rejected (of ${fmtDays(origDays)} requested) for ${dateRangeLabel}.`
+                    : `Updated to ${fmtDays(editedDays)} day(s) for ${dateRangeLabel} (pending approval).`;
             }
 
             const empCompanyId = oldLeave.pr_company_id || user?.companyId || 1;
             let empUserId: number | null = null;
+            let notifEmpId: number | string | null = oldLeave.pr_employee_id;
             try {
                 const [userRows]: any = await connection.query(
-                    'SELECT pr_user_id FROM pr_users WHERE pr_employee_id = ? LIMIT 1',
-                    [oldLeave.pr_employee_id]
+                    `SELECT pr_user_id, pr_employee_id FROM pr_users
+                     WHERE pr_employee_id = ?
+                        OR pr_employee_id = (SELECT pr_employee_id FROM pr_employee_master WHERE id = ? LIMIT 1)
+                        OR pr_employee_id = (SELECT id FROM pr_employee_master WHERE pr_employee_id = ? LIMIT 1)
+                     LIMIT 1`,
+                    [oldLeave.pr_employee_id, oldLeave.pr_employee_id, oldLeave.pr_employee_id]
                 );
                 empUserId = userRows[0]?.pr_user_id || null;
+                if (userRows[0]?.pr_employee_id) {
+                    notifEmpId = userRows[0].pr_employee_id;
+                }
             } catch (uErr) {
                 // Ignore lookup errors
             }
 
             await (createNotification as any)({
                 userId: empUserId,
-                employeeId: oldLeave.pr_employee_id,
+                employeeId: notifEmpId,
                 companyId: empCompanyId,
                 category: 'LEAVE',
                 title: notifTitle,
@@ -1691,7 +1864,14 @@ export async function PUT(req: Request) {
         } catch (nErr) {
             console.warn('[Leave Request Update] Notification trigger notice:', nErr);
         }
-         const res = NextResponse.json({ success: true, message: 'Leave request updated successfully' });
+         const res = NextResponse.json({
+             success: true,
+             message: 'Leave request updated successfully',
+             approvedDays,
+             rejectedDays,
+             requestedDays: origDays,
+             wasEdited,
+         });
         res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
         res.headers.set('Pragma', 'no-cache');
         res.headers.set('Expires', '0');

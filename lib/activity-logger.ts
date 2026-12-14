@@ -9,6 +9,10 @@ const NEW_ACTIVITY_LOG_TABLES_WITHOUT_EMPLOYEE_ID = [
   'pr_deduction_type_master_activity_logs',
   'pr_incentive_type_master_activity_logs',
   'pr_mess_settings_activity_logs',
+  'pr_ot_payout_settings_activity_logs',
+  'pr_approval_workflows_activity_logs',
+  'pr_approval_hierarchy_tiers_activity_logs',
+  'pr_export_templates_activity_logs',
 ] as const;
 
 const NEW_ACTIVITY_LOG_TABLES_WITH_EMPLOYEE_ID = [
@@ -22,6 +26,12 @@ const NEW_ACTIVITY_LOG_TABLES_WITH_EMPLOYEE_ID = [
   'pr_employee_documents_activity_logs',
   'pr_trip_master_activity_logs',
   'pr_tds_challan_activity_logs',
+  'pr_salary_preparation_activity_logs',
+  'pr_employee_itd_activity_logs',
+  'pr_ot_ledger_activity_logs',
+  'pr_ot_payout_history_activity_logs',
+  'pr_ot_salary_decisions_activity_logs',
+  'face_templates_activity_logs',
 ] as const;
 
 const NEW_ACTIVITY_LOG_TABLE_SET = new Set<string>([
@@ -93,7 +103,97 @@ function buildActivityLogTableDDL(tableName: string): string {
   `;
 }
 
-const LARGE_MEDIA_KEYS = new Set(['pr_photo', 'pr_logo_url', 'pr_file_path']);
+const LARGE_MEDIA_KEYS = new Set(['pr_photo', 'pr_logo_url', 'pr_file_path', 'embedding']);
+const USER_NAME_CACHE_TTL_MS = 5 * 60 * 1000;
+const userNameCache = new Map<string, { name: string; expiresAt: number }>();
+
+function isNumericUserId(value: string): boolean {
+  return /^\d+$/.test(value);
+}
+
+/**
+ * Resolves a numeric user ID to `pr_users.pr_username` (cached for 5 minutes).
+ * Non-numeric values (already a username or system actor) are returned as-is.
+ */
+export async function resolveChangedByName(
+  changedBy: string | number | null | undefined
+): Promise<string | null> {
+  if (changedBy === null || changedBy === undefined) return null;
+  const raw = String(changedBy).trim();
+  if (!raw) return null;
+  if (!isNumericUserId(raw)) return raw;
+
+  const now = Date.now();
+  const cached = userNameCache.get(raw);
+  if (cached && cached.expiresAt > now) {
+    return cached.name;
+  }
+
+  try {
+    const [rows]: any = await db.execute(
+      'SELECT pr_username FROM pr_users WHERE pr_user_id = ? LIMIT 1',
+      [Number(raw)]
+    );
+    const username = rows?.[0]?.pr_username ? String(rows[0].pr_username).trim() : '';
+    if (username) {
+      userNameCache.set(raw, { name: username, expiresAt: now + USER_NAME_CACHE_TTL_MS });
+      return username;
+    }
+  } catch {
+    // Fall back to raw ID if lookup fails
+  }
+  return raw;
+}
+
+/**
+ * Batch-resolves numeric user IDs to `pr_users.pr_username` in a single query.
+ */
+export async function resolveChangedByNames(
+  values: Array<string | number | null | undefined>
+): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  const now = Date.now();
+  const missingIds = new Set<number>();
+
+  for (const val of values) {
+    if (val === null || val === undefined) continue;
+    const raw = String(val).trim();
+    if (!raw) continue;
+    if (!isNumericUserId(raw)) {
+      result.set(raw, raw);
+      continue;
+    }
+    const cached = userNameCache.get(raw);
+    if (cached && cached.expiresAt > now) {
+      result.set(raw, cached.name);
+    } else {
+      missingIds.add(Number(raw));
+    }
+  }
+
+  if (missingIds.size > 0) {
+    try {
+      const ids = Array.from(missingIds);
+      const placeholders = ids.map(() => '?').join(',');
+      const [rows]: any = await db.execute(
+        `SELECT pr_user_id, pr_username FROM pr_users WHERE pr_user_id IN (${placeholders})`,
+        ids
+      );
+      for (const row of rows || []) {
+        const idStr = String(row.pr_user_id);
+        const username = row.pr_username ? String(row.pr_username).trim() : '';
+        if (username) {
+          userNameCache.set(idStr, { name: username, expiresAt: now + USER_NAME_CACHE_TTL_MS });
+          result.set(idStr, username);
+        }
+      }
+    } catch {
+      // Fall back to raw IDs if lookup fails
+    }
+  }
+
+  return result;
+}
 
 function sanitizeLogPayload(data: any): any {
   if (!data || typeof data !== 'object') return data;
@@ -136,7 +236,7 @@ export async function logActivity(
 
     const safeOldData = oldData ? JSON.stringify(sanitizeLogPayload(oldData)) : null;
     const safeNewData = newData ? JSON.stringify(sanitizeLogPayload(newData)) : null;
-    const safeChangedBy = changedBy !== null && changedBy !== undefined ? String(changedBy) : null;
+    const safeChangedBy = await resolveChangedByName(changedBy);
     const safeCompanyId =
       companyId !== null && companyId !== undefined && Number.isFinite(Number(companyId))
         ? Number(companyId)
@@ -268,6 +368,8 @@ export async function logActivityBatch(items: ActivityLogBatchItem[]) {
       grouped.get(tbl)!.push(item);
     }
 
+    const resolvedNames = await resolveChangedByNames(items.map((it) => it.changedBy));
+
     const CHUNK_SIZE = 200;
     for (const [logTable, groupItems] of grouped.entries()) {
       for (let i = 0; i < groupItems.length; i += CHUNK_SIZE) {
@@ -275,7 +377,8 @@ export async function logActivityBatch(items: ActivityLogBatchItem[]) {
         const rows = chunk.map((it) => {
           const safeOld = it.oldData ? JSON.stringify(sanitizeLogPayload(it.oldData)) : null;
           const safeNew = it.newData ? JSON.stringify(sanitizeLogPayload(it.newData)) : null;
-          const safeChangedBy = it.changedBy !== null && it.changedBy !== undefined ? String(it.changedBy) : null;
+          const rawChangedBy = it.changedBy !== null && it.changedBy !== undefined ? String(it.changedBy).trim() : null;
+          const safeChangedBy = rawChangedBy ? (resolvedNames.get(rawChangedBy) ?? rawChangedBy) : null;
           const safeCompanyId =
             it.companyId !== null && it.companyId !== undefined && Number.isFinite(Number(it.companyId))
               ? Number(it.companyId)

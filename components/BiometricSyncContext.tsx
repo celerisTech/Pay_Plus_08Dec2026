@@ -62,6 +62,10 @@ interface BiometricSyncContextType {
   countdown: number | null;
   lastSyncTime: string | null;
   lastSyncResult: SyncResult | null;
+  syncFromDate: string;
+  syncToDate: string;
+  setSyncFromDate: (date: string) => void;
+  setSyncToDate: (date: string) => void;
   toggleAutoSync: (enabled: boolean) => void;
   updateInterval: (mins: number) => void;
   setPauseAutoSync: (paused: boolean) => void;
@@ -75,6 +79,26 @@ const BiometricSyncContext = createContext<BiometricSyncContextType | undefined>
 
 const SYNC_LOCK_MESSAGE =
   'Biometric sync is currently in progress. Please wait until synchronization completes.';
+
+function getTodayYMD(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function resolveStoredSyncDates(todayYMD: string): {
+  fromDate: string;
+  toDate: string;
+  isDefaultToday: boolean;
+} {
+  const savedFrom = localStorage.getItem('biometric-sync-from-date') || '';
+  const savedTo = localStorage.getItem('biometric-sync-to-date') || '';
+  const savedOn = localStorage.getItem('biometric-sync-date-saved-on') || '';
+
+  if (!savedOn || (savedFrom === savedOn && savedTo === savedOn)) {
+    return { fromDate: todayYMD, toDate: todayYMD, isDefaultToday: true };
+  }
+  return { fromDate: savedFrom, toDate: savedTo, isDefaultToday: false };
+}
 
 /**
  * Global Biometric Sync Provider & Background Service.
@@ -102,11 +126,26 @@ export function BiometricSyncProvider({ children }: { children: React.ReactNode 
   const [lastSyncResult, setLastSyncResult] = useState<SyncResult | null>(null);
   const [isPaused, setIsPaused] = useState(false);
 
+  const [syncFromDate, setSyncFromDateState] = useState<string>(() => getTodayYMD());
+  const [syncToDate, setSyncToDateState] = useState<string>(() => getTodayYMD());
+  const syncFromDateRef = useRef<string>(syncFromDate);
+  const syncToDateRef = useRef<string>(syncToDate);
+
   const alertOpenRef = useRef(false);
 
   // Load initial settings on mount
   useEffect(() => {
     if (typeof window === 'undefined') return;
+
+    const todayYMD = getTodayYMD();
+    const stored = resolveStoredSyncDates(todayYMD);
+    const initialFrom = stored.fromDate || todayYMD;
+    const initialTo = stored.toDate || todayYMD;
+
+    setSyncFromDateState(initialFrom);
+    setSyncToDateState(initialTo);
+    syncFromDateRef.current = initialFrom;
+    syncToDateRef.current = initialTo;
 
     const savedAutoSync = localStorage.getItem('biometric-auto-sync') === 'true';
     const savedInterval = localStorage.getItem('biometric-sync-interval');
@@ -122,6 +161,26 @@ export function BiometricSyncProvider({ children }: { children: React.ReactNode 
 
     if (savedAutoSync) {
       setCountdown(intervalMins * 60);
+    }
+  }, []);
+
+  const setSyncFromDate = useCallback((date: string) => {
+    syncFromDateRef.current = date;
+    setSyncFromDateState(date);
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('biometric-sync-from-date', date);
+      localStorage.setItem('biometric-sync-to-date', syncToDateRef.current);
+      localStorage.setItem('biometric-sync-date-saved-on', getTodayYMD());
+    }
+  }, []);
+
+  const setSyncToDate = useCallback((date: string) => {
+    syncToDateRef.current = date;
+    setSyncToDateState(date);
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('biometric-sync-from-date', syncFromDateRef.current);
+      localStorage.setItem('biometric-sync-to-date', date);
+      localStorage.setItem('biometric-sync-date-saved-on', getTodayYMD());
     }
   }, []);
 
@@ -203,12 +262,27 @@ export function BiometricSyncProvider({ children }: { children: React.ReactNode 
         return null;
       }
 
-      const now = new Date();
-      const toYMD = (d: Date) =>
-        `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-      const todayYMD = toYMD(now);
-      const fromDate = params?.fromDate || todayYMD;
-      const toDate = params?.toDate || todayYMD;
+      const todayYMD = getTodayYMD();
+      let resolvedFrom = syncFromDateRef.current;
+      let resolvedTo = syncToDateRef.current;
+      if (!params?.fromDate && !params?.toDate) {
+        const stored = resolveStoredSyncDates(todayYMD);
+        if (stored.isDefaultToday) {
+          resolvedFrom = todayYMD;
+          resolvedTo = todayYMD;
+          if (syncFromDateRef.current !== todayYMD || syncToDateRef.current !== todayYMD) {
+            syncFromDateRef.current = todayYMD;
+            syncToDateRef.current = todayYMD;
+            setSyncFromDateState(todayYMD);
+            setSyncToDateState(todayYMD);
+          }
+        }
+      }
+      const fromDate = params?.fromDate ?? resolvedFrom;
+      const toDate = params?.toDate ?? resolvedTo;
+      if (!fromDate || !toDate || fromDate > toDate || fromDate > todayYMD || toDate > todayYMD) {
+        if (isAuto) return null;
+      }
       const fullDayHours = params?.fullDayHours;
 
       const controller = new AbortController();
@@ -363,6 +437,10 @@ export function BiometricSyncProvider({ children }: { children: React.ReactNode 
         countdown,
         lastSyncTime,
         lastSyncResult,
+        syncFromDate,
+        syncToDate,
+        setSyncFromDate,
+        setSyncToDate,
         toggleAutoSync,
         updateInterval,
         setPauseAutoSync,
@@ -392,6 +470,10 @@ export function useBiometricSync(): BiometricSyncContextType {
       countdown: null,
       lastSyncTime: null,
       lastSyncResult: null,
+      syncFromDate: getTodayYMD(),
+      syncToDate: getTodayYMD(),
+      setSyncFromDate: () => {},
+      setSyncToDate: () => {},
       toggleAutoSync: () => {},
       updateInterval: () => {},
       setPauseAutoSync: () => {},

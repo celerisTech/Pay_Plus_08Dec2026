@@ -91,27 +91,6 @@ export default function BiometricSyncPage() {
     return `${year}-${month}-${day}`;
   }, []);
 
-  const [fromDate, setFromDate] = useState(() => {
-    const d = new Date();
-    const year = d.getFullYear();
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  });
-  const [toDate, setToDate] = useState(() => {
-    const d = new Date();
-    const year = d.getFullYear();
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  });
-
-  const isDateInvalid = Boolean(
-    (fromDate && toDate && fromDate > toDate) ||
-    (fromDate && fromDate > todayStr) ||
-    (toDate && toDate > todayStr)
-  );
-
   const [discovering, setDiscovering] = useState(false);
   const [showFindDevice, setShowFindDevice] = useState(false);
   const {
@@ -121,12 +100,28 @@ export default function BiometricSyncPage() {
     countdown,
     lastSyncTime,
     lastSyncResult,
+    syncFromDate: fromDate,
+    syncToDate: toDate,
+    setSyncFromDate,
+    setSyncToDate,
     toggleAutoSync,
     updateInterval,
     setPauseAutoSync,
     performSync,
     cancelActiveSync,
   } = useBiometricSync();
+
+  useEffect(() => {
+    setSyncFromDate(todayStr);
+    setSyncToDate(todayStr);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const isDateInvalid = Boolean(
+    (fromDate && toDate && fromDate > toDate) ||
+    (fromDate && fromDate > todayStr) ||
+    (toDate && toDate > todayStr)
+  );
   const syncingRef = useRef(syncing);
   useEffect(() => {
     syncingRef.current = syncing;
@@ -209,18 +204,6 @@ export default function BiometricSyncPage() {
 
   useEffect(() => {
     syncConfigFromStorage();
-
-    const toYMD = (d: Date) => {
-      const year = d.getFullYear();
-      const month = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
-      return `${year}-${month}-${day}`;
-    };
-
-    const today = new Date();
-    const todayYMD = toYMD(today);
-    setFromDate((prev) => prev || todayYMD);
-    setToDate((prev) => prev || todayYMD);
 
     const fetchCompanies = async () => {
       try {
@@ -359,11 +342,11 @@ export default function BiometricSyncPage() {
   }, [selectedCompanyId, companies]);
 
   const handleFromDateChange = (val: string) => {
-    setFromDate(val);
+    setSyncFromDate(val);
   };
 
   const handleToDateChange = (val: string) => {
-    setToDate(val);
+    setSyncToDate(val);
   };
 
   const handleSync = useCallback(async () => {
@@ -1229,7 +1212,13 @@ export default function BiometricSyncPage() {
               <div>
                 <div className="text-lg font-bold text-gray-900">Auto Synchronization</div>
                 <div className="text-[12px] text-gray-500">
-                  {autoSyncEnabled ? `Syncing every ${syncIntervalMinutes}m` : 'Manually sync records'}
+                  {autoSyncEnabled
+                    ? `Syncing every ${syncIntervalMinutes}m${
+                        fromDate && toDate
+                          ? ` (${formatSyncDateDisplay(fromDate)}${fromDate === toDate ? '' : ` to ${formatSyncDateDisplay(toDate)}`})`
+                          : ''
+                      }`
+                    : 'Manually sync records'}
                 </div>
               </div>
               <div className="flex items-center gap-3">

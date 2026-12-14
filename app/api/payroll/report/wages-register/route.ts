@@ -7,6 +7,7 @@ import { RowDataPacket } from 'mysql2';
 import { formatEmployeeName } from '@/lib/utils/employeeFilter';
 import { sqlEmployeeJoinOn } from '@/lib/utils/employeeSql';
 import { verifyAuth, checkPermission } from '../../../utils/auth';
+import { applyNetPayableRounding } from '@/lib/payroll-calculator';
 
 export const dynamic = 'force-dynamic';
 
@@ -24,7 +25,7 @@ export async function POST(request: NextRequest) {
             return NextResponse.json({ success: false, message: 'Permission denied' }, { status: 403 });
         }
         const body = await request.json();
-        const { month, employeeIds, payrollIds } = body;
+        const { month, employeeIds, payrollIds, includeOT = true } = body;
 
         if (!month) {
             return NextResponse.json({ success: false, message: 'Month parameter is required' }, { status: 400 });
@@ -114,14 +115,17 @@ export async function POST(request: NextRequest) {
             const basic = parseFloat(emp.pr_basic_salary) || 0;
             const da = parseFloat(emp.pr_da) || 0;
             const basicPlusDa = basic + da;
-            const grossWages = parseFloat(emp.pr_gross_salary) || 0;
+            const rawOt = parseFloat(emp.pr_ot_amount) || 0;
+            const grossWages = includeOT ? (parseFloat(emp.pr_gross_salary) || 0) : Math.max(0, (parseFloat(emp.pr_gross_salary) || 0) - rawOt);
             
             const pf = parseFloat(emp.pr_pf_employee) || 0;
             const esi = parseFloat(emp.pr_esi_employee) || 0;
             const esiEmployer = parseFloat(emp.pr_esi_employer) || 0;
             const advance = parseFloat(emp.pr_advance_deduction) || 0;
             const deductions = parseFloat(emp.pr_total_deductions) || 0;
-            const net = parseFloat(emp.pr_net_salary) || 0;
+            const net = includeOT
+                ? (parseFloat(emp.pr_net_salary) || 0)
+                : applyNetPayableRounding(Math.max(0, grossWages - deductions), emp.pr_net_payable_rounding ?? data.company?.pr_net_payable_rounding);
             const daysWorked = parseFloat(emp.pr_present_days) || 0;
 
             // Calculate dynamic balance advance (Outstanding Balance)
@@ -154,6 +158,7 @@ export async function POST(request: NextRequest) {
                 console.error('Error fetching balance advance:', e);
             }
 
+            const round2 = (v: number) => Math.round((v + Number.EPSILON) * 100) / 100;
             wsData.push([
                 slNo,
                 formatEmployeeName(emp.pr_first_name, emp.pr_middle_name, emp.pr_last_name).toUpperCase(),
@@ -161,18 +166,18 @@ export async function POST(request: NextRequest) {
                 emp.pr_pf_number || '-',
                 emp.pr_esi_number || '-',
                 daysWorked,
-                Math.round(monthlyRate),
-                Math.round(dailyRate),
-                Math.round(basic),
-                Math.round(da),
-                Math.round(basicPlusDa),
-                Math.round(grossWages),
-                Math.round(pf),
-                Math.round(esi),
-                Math.round(advance),
-                Math.round(deductions),
-                Math.round(balanceAdvance),
-                Math.round(net)
+                round2(monthlyRate),
+                round2(dailyRate),
+                round2(basic),
+                round2(da),
+                round2(basicPlusDa),
+                round2(grossWages),
+                round2(pf),
+                round2(esi),
+                round2(advance),
+                round2(deductions),
+                round2(balanceAdvance),
+                round2(net)
             ]);
 
             // Running totals
@@ -203,6 +208,7 @@ export async function POST(request: NextRequest) {
         }
 
         // Add TOTAL Row
+        const round2Total = (v: number) => Math.round((v + Number.EPSILON) * 100) / 100;
         wsData.push([
             '',
             'TOTAL',
@@ -210,18 +216,18 @@ export async function POST(request: NextRequest) {
             '',
             '',
             totalDaysWorked,
-            Math.round(totalWorkingDaysRate),
-            Math.round(totalDailyRate),
-            Math.round(totalBasicWages),
-            Math.round(totalDa),
-            Math.round(totalBasicPlusDa),
-            Math.round(totalWages),
-            Math.round(totalPf),
-            Math.round(totalEsi),
-            Math.round(totalAdvance),
-            Math.round(totalDeductions),
-            Math.round(totalBalanceAdvance),
-            Math.round(totalNet)
+            round2Total(totalWorkingDaysRate),
+            round2Total(totalDailyRate),
+            round2Total(totalBasicWages),
+            round2Total(totalDa),
+            round2Total(totalBasicPlusDa),
+            round2Total(totalWages),
+            round2Total(totalPf),
+            round2Total(totalEsi),
+            round2Total(totalAdvance),
+            round2Total(totalDeductions),
+            round2Total(totalBalanceAdvance),
+            round2Total(totalNet)
         ]);
 
         // Add Spacer Rows

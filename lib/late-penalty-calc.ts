@@ -54,9 +54,9 @@ export function computePenaltyCycles(rule: PenaltyRuleConfig) {
 }
 
 /**
- * Pure, deterministic, continuous stepper for independent Late and Early Exit
- * counters. Counters do not reset at month boundaries; a counter resets to 0
- * only when its own penalty cycle is reached and applied.
+ * Pure, deterministic stepper for independent Late and Early Exit counters.
+ * Callers reset counters at month boundaries; a counter also resets to 0
+ * when its own penalty cycle is reached and applied.
  */
 export function advancePenaltyCounters(
   state: PenaltyCounterState,

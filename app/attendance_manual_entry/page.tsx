@@ -73,22 +73,6 @@ const normalizeShiftDetail = (detail: string | null | undefined, shiftStart?: st
     return res;
 };
 
-const STANDARD_LEAVE_CATEGORIES = [
-    'Casual Leave (CL)',
-    'Sick Leave (SL)',
-    'Earned Leave (EL)',
-    'Personal Leave (PL)',
-    'On Duty (OD)',
-    'Festivals',
-    'Saturday',
-    'Sunday',
-    'Weekend',
-    'General',
-    'Emergency',
-    'Comp Ops',
-    'Other',
-];
-
 interface Employee {
     id: number;
     pr_employee_id: number;
@@ -871,8 +855,8 @@ export default function ManualAttendanceEntryPage() {
 
             return matchesSearch && matchesDepartment && matchesSubdepartment && matchesDesignation;
         }).sort((a, b) => {
-            const idA = String(a.pr_employee_id ?? a.pr_employee_code ?? a.id ?? '').trim();
-            const idB = String(b.pr_employee_id ?? b.pr_employee_code ?? b.id ?? '').trim();
+            const idA = String(a.pr_employee_id ?? a.id ?? '').trim();
+            const idB = String(b.pr_employee_id ?? b.id ?? '').trim();
             const comp = idA.localeCompare(idB, undefined, { numeric: true, sensitivity: 'base' });
             if (comp !== 0) return comp;
             return getEmployeeDisplayName(a).localeCompare(getEmployeeDisplayName(b));
@@ -1074,8 +1058,7 @@ export default function ManualAttendanceEntryPage() {
             const targetId = selectedEmployeeIds[0];
             const emp = employees.find(e =>
                 String(e.id) === String(targetId) ||
-                String(e.pr_employee_id) === String(targetId) ||
-                String(e.pr_employee_code) === String(targetId)
+                String(e.pr_employee_id) === String(targetId)
             );
             if (emp) {
                 const empNameStr = `${getEmployeeDisplayName(emp)} (Emp ID: ${emp.pr_employee_id || ''})`;
@@ -1576,7 +1559,7 @@ export default function ManualAttendanceEntryPage() {
                                                 onBlur={() => {
                                                     setTimeout(() => {
                                                         if (selectedEmployeeIds.length === 1) {
-                                                            const emp = employees.find(e => String(e.id) === selectedEmployeeIds[0] || String(e.pr_employee_id) === selectedEmployeeIds[0] || String(e.pr_employee_code) === selectedEmployeeIds[0]);
+                                                            const emp = employees.find(e => String(e.id) === selectedEmployeeIds[0] || String(e.pr_employee_id) === selectedEmployeeIds[0]);
                                                             if (emp) setSearchTerm(`${getEmployeeDisplayName(emp)} (Emp ID: ${emp.pr_employee_id || ''})`);
                                                         }
                                                     }, 200);

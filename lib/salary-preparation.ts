@@ -5,8 +5,16 @@ import { calculatePayroll, PAYROLL_INSERT_COLUMNS, PayrollCalculationData, build
 import { calculateWeeklyPayroll } from './db-payroll-weekly';
 import { calculateDailyPayroll } from './db-payroll-daily';
 import { calculateHourlyPayroll } from './db-payroll-hourly';
-import { logActivityBatch, ActivityLogBatchItem } from './activity-logger';
+import { logActivity, logActivityBatch, ActivityLogBatchItem } from './activity-logger';
+import { createNotification } from '@/app/api/utils/notifications';
 import { sqlEmployeeJoinOn } from './utils/employeeSql';
+import { applyNetPayableRounding } from './payroll-calculator';
+import {
+    SalaryOTSyncItem,
+    getOTPayoutMode,
+    getSalaryOTDecisions,
+    syncSalaryPeriodsOTLedger,
+} from './db-ot-ledger';
 
 export type SalaryPrepType = 'Monthly' | 'Weekly' | 'Daily' | 'Hourly';
 export type PreparationCycle = 'Monthly' | 'Weekly';
@@ -1054,10 +1062,82 @@ async function insertPreparedSnapshotInConn(
         userId,
     ];
 
-    await conn.query(
+    const [prepInsertRes]: any = await conn.query(
         `INSERT INTO pr_salary_preparation (${prepColumns.join(', ')}) VALUES (${prepColumns.map(() => '?').join(', ')})`,
         prepValues
     );
+
+    await logActivity(
+        companyId,
+        'Salary Preparation',
+        'pr_salary_preparation',
+        prepInsertRes?.insertId || `${employee.pr_employee_id}_${payrollMonth}`,
+        'INSERT',
+        null,
+        {
+            pr_company_id: companyId,
+            employee_id: employee.pr_employee_id,
+            payroll_month: payrollMonth,
+            salary_type: expectedPayrollType,
+            period_start: periodStart,
+            period_end: periodEnd,
+            prepared_mode: mode,
+            gross_salary: Number(payroll.grossSalary || 0),
+            total_deductions: Number(payroll.totalDeductions || 0),
+            net_salary: Number(payroll.netSalary || 0),
+            is_locked: 1,
+        },
+        userId,
+        employee.pr_employee_id,
+        'pr_salary_preparation_activity_logs'
+    );
+}
+
+async function notifyLockedPayslips(items: Array<{
+    companyId: number;
+    employeeId: number;
+    salaryType: SalaryPrepType;
+    payrollMonth: string;
+    netSalary: number;
+}>) {
+    if (!items || items.length === 0) return;
+    try {
+        const empIds = Array.from(new Set(items.map((i) => Number(i.employeeId)).filter((id) => id > 0)));
+        const userByEmpId = new Map<number, number>();
+        if (empIds.length > 0) {
+            try {
+                const [uRows]: any = await pool.query(
+                    `SELECT pr_user_id, pr_employee_id FROM pr_users WHERE pr_employee_id IN (?)`,
+                    [empIds]
+                );
+                for (const u of uRows || []) {
+                    if (u.pr_employee_id && u.pr_user_id) {
+                        userByEmpId.set(Number(u.pr_employee_id), Number(u.pr_user_id));
+                    }
+                }
+            } catch {
+                // ignore user lookup failure; pr_employee_id still matches in GET /api/notifications
+            }
+        }
+
+        await Promise.allSettled(
+            items.map((item) => {
+                const netFormatted = Number(item.netSalary || 0).toLocaleString('en-IN');
+                return (createNotification as any)({
+                    userId: userByEmpId.get(Number(item.employeeId)) ?? null,
+                    employeeId: Number(item.employeeId),
+                    companyId: item.companyId || 1,
+                    category: 'PAYROLL',
+                    title: `Payslip Ready (${item.payrollMonth})`,
+                    message: `Your ${item.salaryType} salary for ${item.payrollMonth} has been finalized and locked (Net Pay: ₹${netFormatted}). Tap to view your payslip.`,
+                    relatedId: `payslip_${item.employeeId}_${item.payrollMonth}`,
+                    actionRoute: 'Payroll',
+                });
+            })
+        );
+    } catch (err) {
+        console.error('Failed to send locked payslip notifications:', err);
+    }
 }
 
 export async function prepareAndLockSalary(params: PrepareSalaryParams): Promise<PrepareSalaryResult> {
@@ -1169,8 +1249,15 @@ export async function prepareAndLockSalary(params: PrepareSalaryParams): Promise
             [companyId]
         );
         const savedToggles = resolveCalcTogglePrefs(companyPrefRows?.[0]?.pr_calc_toggle_prefs, salaryType);
+        const otPayoutMode = await getOTPayoutMode(companyId).catch(() => 'ask_before_salary' as const);
+        const defaultOtToggle =
+            otPayoutMode === 'standalone_only'
+                ? false
+                : otPayoutMode === 'auto_include'
+                    ? true
+                    : savedToggles.includeOT;
         const effectiveToggles: CalcToggleOptions = {
-            includeOT: typeof toggleOverrides?.includeOT === 'boolean' ? toggleOverrides.includeOT : savedToggles.includeOT,
+            includeOT: typeof toggleOverrides?.includeOT === 'boolean' ? toggleOverrides.includeOT : defaultOtToggle,
             includeAdvanceGiven:
                 typeof toggleOverrides?.includeAdvanceGiven === 'boolean'
                     ? toggleOverrides.includeAdvanceGiven
@@ -1180,6 +1267,10 @@ export async function prepareAndLockSalary(params: PrepareSalaryParams): Promise
                     ? toggleOverrides.includeAdvanceDeduction
                     : savedToggles.includeAdvanceDeduction,
         };
+        const decisionMonthStr = periodEnd.slice(0, 7);
+        const otDecisionsMap = effectiveToggles.includeOT
+            ? await getSalaryOTDecisions(companyId, decisionMonthStr).catch(() => new Map())
+            : new Map();
 
         // Hybrid resolution: preserve already-saved pr_payroll rows, auto-calculate missing employees before DB writes.
         const preparedItems: Array<{
@@ -1256,6 +1347,41 @@ export async function prepareAndLockSalary(params: PrepareSalaryParams): Promise
 
             if (!payroll) {
                 throw new Error(`Salary calculation returned empty result for employee ${emp.pr_employee_code || emp.pr_employee_id}`);
+            }
+
+            const empDec = otDecisionsMap.get(Number(emp.pr_employee_id));
+            if (effectiveToggles.includeOT && empDec) {
+                const prevOt = Number(payroll.otAmount || 0);
+                if (empDec.decision === 'skip') {
+                    payroll.otAmount = 0;
+                    payroll.otHours = 0;
+                    payroll.otEligibleHours = 0;
+                    payroll.otSystemHours = 0;
+                    payroll.otSystemAmount = 0;
+                    payroll.otRatePerHour = 0;
+                    if (prevOt > 0) {
+                        payroll.grossSalary = Math.round((payroll.grossSalary - prevOt) * 100) / 100;
+                        payroll.netSalary = applyNetPayableRounding(
+                            Math.max(0, payroll.grossSalary - payroll.totalDeductions),
+                            payroll.netPayableRounding
+                        );
+                        if (payroll.remainingAmount !== undefined) {
+                            payroll.remainingAmount = Math.max(0, Math.round((payroll.netSalary - (payroll.splitAmount || 0)) * 100) / 100);
+                        }
+                    }
+                } else if (empDec.decision === 'partial') {
+                    const partialAmt = Math.max(0, Math.round(Number(empDec.amount || 0) * 100) / 100);
+                    const diff = partialAmt - prevOt;
+                    payroll.otAmount = partialAmt;
+                    payroll.grossSalary = Math.round((payroll.grossSalary + diff) * 100) / 100;
+                    payroll.netSalary = applyNetPayableRounding(
+                        Math.max(0, payroll.grossSalary - payroll.totalDeductions),
+                        payroll.netPayableRounding
+                    );
+                    if (payroll.remainingAmount !== undefined) {
+                        payroll.remainingAmount = Math.max(0, Math.round((payroll.netSalary - (payroll.splitAmount || 0)) * 100) / 100);
+                    }
+                }
             }
 
             preparedItems.push({ employee: emp, payroll, fromSavedPayroll: false });
@@ -1350,6 +1476,37 @@ export async function prepareAndLockSalary(params: PrepareSalaryParams): Promise
             await conn.commit();
             if (pendingPayrollLogs.length > 0) {
                 await logActivityBatch(pendingPayrollLogs);
+            }
+            await notifyLockedPayslips(
+                preparedItems.map((it) => ({
+                    companyId,
+                    employeeId: Number(it.payroll.employeeId || it.employee.pr_employee_id),
+                    salaryType,
+                    payrollMonth,
+                    netSalary: Number(it.payroll.netSalary || 0),
+                }))
+            );
+            const autoLedgerItems: SalaryOTSyncItem[] = preparedItems
+                .filter((it) => !it.fromSavedPayroll)
+                .map((it) => ({
+                    companyId,
+                    rawEmployeeId: Number(it.payroll.employeeId || it.employee.pr_employee_id),
+                    payrollType: expectedPayrollType,
+                    fromDate: periodStart,
+                    toDate: periodEnd,
+                    prevPaidAmount: 0,
+                    paidAmount: Number(it.payroll.otAmount || 0),
+                    earnedHoursInPeriod: Number(it.payroll.otSystemHours ?? it.payroll.otEligibleHours ?? it.payroll.otHours ?? 0),
+                    earnedAmountInPeriod: Number(it.payroll.otSystemAmount ?? it.payroll.otAmount ?? 0),
+                    knownFullMonthEarned: expectedPayrollType === 'MONTHLY' && effectiveToggles.includeOT && otDecisionsMap.get(Number(it.employee.pr_employee_id))?.decision !== 'skip',
+                    remarks: `Auto-prepared ${salaryType} Salary (${payrollMonth})`,
+                }));
+            if (autoLedgerItems.length > 0) {
+                try {
+                    await syncSalaryPeriodsOTLedger(autoLedgerItems);
+                } catch (ledgerErr) {
+                    console.error('Failed to sync OT ledger on salary preparation:', ledgerErr);
+                }
             }
             return {
                 alreadyPrepared: false,
@@ -1497,6 +1654,13 @@ export async function lockSavedEmployeesIfPastPeriod(params: {
             }
 
             let count = 0;
+            const lockedNotifyItems: Array<{
+                companyId: number;
+                employeeId: number;
+                salaryType: SalaryPrepType;
+                payrollMonth: string;
+                netSalary: number;
+            }> = [];
             await conn.beginTransaction();
             try {
                 for (const emp of unlockedEmployees) {
@@ -1525,9 +1689,19 @@ export async function lockSavedEmployeesIfPastPeriod(params: {
                         mode: 'MANUAL',
                         userId: params.userId,
                     });
+                    lockedNotifyItems.push({
+                        companyId,
+                        employeeId: Number(emp.pr_employee_id),
+                        salaryType: params.salaryType,
+                        payrollMonth,
+                        netSalary: Number(mapped.netSalary || 0),
+                    });
                     count += 1;
                 }
                 await conn.commit();
+                if (lockedNotifyItems.length > 0) {
+                    await notifyLockedPayslips(lockedNotifyItems);
+                }
                 return count;
             } catch (err) {
                 await conn.rollback();

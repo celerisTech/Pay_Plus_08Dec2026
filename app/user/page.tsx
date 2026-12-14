@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
-import { Users, Search, Plus, Edit, Trash2, UserPlus, AlertTriangle, Eye, EyeOff, ArrowLeft, ShieldCheck, RefreshCw, CheckCircle, XCircle, Key, Copy, Smartphone, Monitor, ChevronDown, X, Check } from "lucide-react";
+import { Users, Search, Plus, Edit, Trash2, UserPlus, AlertTriangle, Eye, EyeOff, ArrowLeft, ShieldCheck, RefreshCw, CheckCircle, XCircle, Key, Copy, Smartphone, Monitor, ChevronDown, X } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { usePermissions } from "@/lib/auth/PermissionsContext";
 import { useModal } from "@/components/ModalProvider";
@@ -36,7 +36,8 @@ const MODULE_DISPLAY_LABELS: Record<string, string> = {
     SHIFT_ASSIGNMENT: 'Shift Change / Assignment',
     OVERTIME_HOURS: 'OT Entry',
     ADVANCE_DEDUCTION: 'Advance & Deduction',
-    LEAVE_ENTITLEMENT: 'Leave Updates',
+    LEAVE_APPLY: 'Leave Apply',
+  EMPLOYEE_LEAVE_ALLOCATION: 'Leave Allocation',
     LEAVE_REQUEST: 'Leave Approval (Team)',
     MY_LEAVE: 'Personal Leave (My Leave)',
     MESS_WHATSAPP: 'Mess Whatsapp Alert',
@@ -217,6 +218,16 @@ function ConfirmPasswordBox({
     );
 }
 
+interface BulkEmployeeSelection {
+    employeeId: string;
+    name: string;
+    email: string;
+    phone: string;
+    deptId: string;
+    deptName: string;
+    hasAccount: boolean;
+}
+
 export default function UserPage(props: any) {
     const {
         initialMode = 'list',
@@ -247,9 +258,13 @@ export default function UserPage(props: any) {
         permission_id?: number | null;
     }>>({});
     const [empSearchTerm, setEmpSearchTerm] = useState("");
+    const [empAccountFilter, setEmpAccountFilter] = useState<'all' | 'without_account' | 'has_account'>('all');
+    const [selectedBulkEmployees, setSelectedBulkEmployees] = useState<BulkEmployeeSelection[]>([]);
     const [isDropdownOpen, setIsDropdownOpen] = useState(false);
     const [activeIndex, setActiveIndex] = useState(-1);
     const nameDropdownRef = useRef<HTMLDivElement>(null);
+    const dropdownSearchRef = useRef<HTMLInputElement>(null);
+    const selectAllCheckboxRef = useRef<HTMLInputElement>(null);
     const nameOptionRefs = useRef<Array<HTMLLIElement | null>>([]);
     const employeeUserLookupSeqRef = useRef(0);
     const [showPassword, setShowPassword] = useState(false);
@@ -559,6 +574,8 @@ export default function UserPage(props: any) {
         setDeviceAccess([]);
         setFormAccountStatus('ACTIVE');
         setEmpSearchTerm("");
+        setEmpAccountFilter('all');
+        setSelectedBulkEmployees([]);
         setIsDropdownOpen(false);
         setActiveIndex(-1);
         setEditingEmployeeId(null);
@@ -580,6 +597,8 @@ export default function UserPage(props: any) {
         employeeUserLookupSeqRef.current += 1;
         applyExistingUserToForm(u, targetId);
         setEmpSearchTerm("");
+        setEmpAccountFilter('all');
+        setSelectedBulkEmployees([]);
         setIsDropdownOpen(false);
         setActiveIndex(-1);
         setIsEditMode(true);
@@ -901,31 +920,6 @@ export default function UserPage(props: any) {
         }
     };
 
-    const filteredEmployees = useMemo(() => {
-        const query = empSearchTerm.trim();
-        if (!query) return employees;
-        return employees.filter(emp => matchesEmployeeFilter(emp, query));
-    }, [employees, empSearchTerm]);
-
-    // Close Full Name employee dropdown when clicking outside (keeps scrollbar drag working)
-    useEffect(() => {
-        if (!isDropdownOpen) return;
-        const handleClickOutside = (event: MouseEvent) => {
-            if (nameDropdownRef.current && !nameDropdownRef.current.contains(event.target as Node)) {
-                setIsDropdownOpen(false);
-                setActiveIndex(-1);
-            }
-        };
-        document.addEventListener('mousedown', handleClickOutside);
-        return () => document.removeEventListener('mousedown', handleClickOutside);
-    }, [isDropdownOpen]);
-
-    // Keep highlighted employee item visible when navigating via keyboard
-    useEffect(() => {
-        if (!isDropdownOpen || activeIndex < 0) return;
-        nameOptionRefs.current[activeIndex]?.scrollIntoView({ block: 'nearest' });
-    }, [activeIndex, isDropdownOpen]);
-
     const findExistingUserForEmployee = useCallback((emp: EmployeeOption | null): ExistingUserRecord | null => {
         if (!emp) return null;
         const empUsername = String(emp.pr_username || '').trim().toLowerCase();
@@ -948,13 +942,100 @@ export default function UserPage(props: any) {
         }) || null;
     }, [users]);
 
-    const handleSelectEmployee = async (emp: EmployeeOption) => {
+    const employeeAccountCounts = useMemo(() => {
+        let withAccount = 0;
+        let withoutAccount = 0;
+        employees.forEach((emp) => {
+            const hasAcc = Boolean(emp.pr_username || findExistingUserForEmployee(emp));
+            if (hasAcc) withAccount++;
+            else withoutAccount++;
+        });
+        return { withAccount, withoutAccount };
+    }, [employees, findExistingUserForEmployee]);
+
+    const filteredEmployees = useMemo(() => {
+        const query = empSearchTerm.trim();
+        const lower = query.toLowerCase();
+        return employees.filter(emp => {
+            const hasAccount = Boolean(emp.pr_username || findExistingUserForEmployee(emp));
+            if (empAccountFilter === 'without_account' && hasAccount) return false;
+            if (empAccountFilter === 'has_account' && !hasAccount) return false;
+            if (!query) return true;
+            return (
+                matchesEmployeeFilter(emp, query) ||
+                String(emp.pr_phone || '').toLowerCase().includes(lower) ||
+                String(emp.pr_employee_code || '').toLowerCase().includes(lower)
+            );
+        });
+    }, [employees, empSearchTerm, empAccountFilter, findExistingUserForEmployee]);
+
+    const selectedBulkEmployeeIdSet = useMemo(
+        () => new Set(selectedBulkEmployees.map((e) => e.employeeId)),
+        [selectedBulkEmployees]
+    );
+
+    const filteredEmployeeIds = useMemo(
+        () => filteredEmployees
+            .map((emp) => String(emp.pr_employee_id ?? emp.id ?? '').trim())
+            .filter(Boolean),
+        [filteredEmployees]
+    );
+
+    const allFilteredSelected = useMemo(
+        () => filteredEmployeeIds.length > 0 && filteredEmployeeIds.every((id) => selectedBulkEmployeeIdSet.has(id)),
+        [filteredEmployeeIds, selectedBulkEmployeeIdSet]
+    );
+
+    const someFilteredSelected = useMemo(
+        () => filteredEmployeeIds.some((id) => selectedBulkEmployeeIdSet.has(id)),
+        [filteredEmployeeIds, selectedBulkEmployeeIdSet]
+    );
+
+    useEffect(() => {
+        if (selectAllCheckboxRef.current) {
+            selectAllCheckboxRef.current.indeterminate = someFilteredSelected && !allFilteredSelected;
+        }
+    }, [someFilteredSelected, allFilteredSelected, isDropdownOpen]);
+
+    // Close Full Name employee dropdown when clicking outside (keeps scrollbar drag working)
+    useEffect(() => {
+        if (!isDropdownOpen) return;
+        const handleClickOutside = (event: MouseEvent) => {
+            if (nameDropdownRef.current && !nameDropdownRef.current.contains(event.target as Node)) {
+                setIsDropdownOpen(false);
+                setActiveIndex(-1);
+            }
+        };
+        document.addEventListener('mousedown', handleClickOutside);
+        return () => document.removeEventListener('mousedown', handleClickOutside);
+    }, [isDropdownOpen]);
+
+    // Keep highlighted employee item visible when navigating via keyboard
+    useEffect(() => {
+        if (!isDropdownOpen || activeIndex < 0) return;
+        nameOptionRefs.current[activeIndex]?.scrollIntoView({ block: 'nearest' });
+    }, [activeIndex, isDropdownOpen]);
+
+    const buildBulkSelectionItem = useCallback((emp: EmployeeOption): BulkEmployeeSelection => {
+        const existingUser = findExistingUserForEmployee(emp);
+        const empIdStr = String(emp.pr_employee_id ?? emp.id ?? '');
+        const fullName = getEmployeeFullName(emp) || emp.pr_username || '';
+        return {
+            employeeId: empIdStr,
+            name: fullName,
+            email: existingUser?.pr_email || emp.pr_email || '',
+            phone: normalizePhone10(existingUser?.pr_phone || emp.pr_phone || ''),
+            deptId: existingUser?.pr_department_id
+                ? String(existingUser.pr_department_id)
+                : (emp.pr_department_id ? String(emp.pr_department_id) : ''),
+            deptName: emp.pr_department_name || '',
+            hasAccount: Boolean(emp.pr_username || existingUser),
+        };
+    }, [findExistingUserForEmployee, getEmployeeFullName, normalizePhone10]);
+
+    const loadSingleEmployeeIntoForm = useCallback(async (emp: EmployeeOption) => {
         const lookupSeq = ++employeeUserLookupSeqRef.current;
         const existingUser = findExistingUserForEmployee(emp);
-
-        setEmpSearchTerm("");
-        setActiveIndex(-1);
-        setIsDropdownOpen(false);
 
         if (existingUser || emp?.pr_username) {
             const targetUserId = String(existingUser?.pr_user_id || existingUser?.user_id || emp.pr_employee_id || emp.id || "");
@@ -1007,12 +1088,115 @@ export default function UserPage(props: any) {
             confirmPassword: "",
             employeeId: String(emp.pr_employee_id || emp.id || ""),
         });
+    }, [applyExistingUserToForm, findExistingUserForEmployee, getEmployeeFullName, normalizePhone10, normalizeRoleValue]);
+
+    const applyBulkSelectionList = useCallback((nextSelected: BulkEmployeeSelection[]) => {
+        setSelectedBulkEmployees(nextSelected);
+        if (nextSelected.length === 0) {
+            employeeUserLookupSeqRef.current += 1;
+            setEditingEmployeeId(null);
+            setDeviceAccess([]);
+            setFormAccountStatus('ACTIVE');
+            setUserPermissionsState({});
+            setFormData({
+                name: "",
+                email: "",
+                phone: "",
+                role: "",
+                deptId: "",
+                password: "",
+                confirmPassword: "",
+                employeeId: "",
+            });
+            return;
+        }
+
+        if (nextSelected.length === 1) {
+            const matchedEmp = employees.find((e) => String(e.pr_employee_id ?? e.id ?? '') === nextSelected[0].employeeId);
+            if (matchedEmp) {
+                loadSingleEmployeeIntoForm(matchedEmp);
+            }
+            return;
+        }
+
+        // 2+ employees selected -> Bulk mode
+        employeeUserLookupSeqRef.current += 1;
+        const wasLoadedExistingUser = Boolean(editingEmployeeId);
+        setEditingEmployeeId(null);
+        if (wasLoadedExistingUser) {
+            setDeviceAccess([]);
+            setFormAccountStatus('ACTIVE');
+            setUserPermissionsState({});
+            setShowPassword(false);
+            setShowConfirmPassword(false);
+            setFormData({
+                name: "",
+                email: "",
+                phone: "",
+                role: "",
+                deptId: "",
+                password: "",
+                confirmPassword: "",
+                employeeId: "",
+            });
+        } else {
+            setFormData((prev) => ({
+                ...prev,
+                name: "",
+                email: "",
+                phone: "",
+                employeeId: "",
+            }));
+        }
+    }, [editingEmployeeId, employees, loadSingleEmployeeIntoForm]);
+
+    const handleToggleEmployee = useCallback((emp: EmployeeOption) => {
+        const empIdStr = String(emp.pr_employee_id ?? emp.id ?? '');
+        if (!empIdStr) return;
+
+        const exists = selectedBulkEmployees.some((item) => item.employeeId === empIdStr);
+        const nextSelected = exists
+            ? selectedBulkEmployees.filter((item) => item.employeeId !== empIdStr)
+            : [...selectedBulkEmployees, buildBulkSelectionItem(emp)];
+
+        applyBulkSelectionList(nextSelected);
+    }, [applyBulkSelectionList, buildBulkSelectionItem, selectedBulkEmployees]);
+
+    const handleToggleSelectAllFiltered = useCallback(() => {
+        if (filteredEmployees.length === 0) return;
+        const filteredIdSet = new Set(filteredEmployeeIds);
+
+        if (allFilteredSelected) {
+            const nextSelected = selectedBulkEmployees.filter((item) => !filteredIdSet.has(item.employeeId));
+            applyBulkSelectionList(nextSelected);
+        } else {
+            const existingMap = new Map(selectedBulkEmployees.map((item) => [item.employeeId, item]));
+            filteredEmployees.forEach((emp) => {
+                const empIdStr = String(emp.pr_employee_id ?? emp.id ?? '');
+                if (empIdStr && !existingMap.has(empIdStr)) {
+                    existingMap.set(empIdStr, buildBulkSelectionItem(emp));
+                }
+            });
+            applyBulkSelectionList(Array.from(existingMap.values()));
+        }
+    }, [allFilteredSelected, applyBulkSelectionList, buildBulkSelectionItem, filteredEmployeeIds, filteredEmployees, selectedBulkEmployees]);
+
+    const handleSelectEmployee = async (emp: EmployeeOption) => {
+        const item = buildBulkSelectionItem(emp);
+        setEmpSearchTerm("");
+        setActiveIndex(-1);
+        setIsDropdownOpen(false);
+        setSelectedBulkEmployees([item]);
+        await loadSingleEmployeeIntoForm(emp);
     };
 
     const handleBackToList = () => {
         employeeUserLookupSeqRef.current += 1;
         setIsDropdownOpen(false);
         setActiveIndex(-1);
+        setSelectedBulkEmployees([]);
+        setEmpSearchTerm("");
+        setEmpAccountFilter('all');
         if (initialMode === 'form') {
             router.push('/user');
         } else {
@@ -1026,12 +1210,128 @@ export default function UserPage(props: any) {
     const handleFormSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
 
-        if (!formData.name.trim()) {
-            await showAlert("Full name is required!", 'error');
+        const isBulkSubmit = !isEditMode && selectedBulkEmployees.length > 1;
+
+        if (isBulkSubmit) {
+            for (const empItem of selectedBulkEmployees) {
+                if (!empItem.name.trim()) {
+                    await showAlert(`Full name is required for Employee ID ${empItem.employeeId}!`, 'error');
+                    return;
+                }
+                if (!empItem.phone.trim()) {
+                    await showAlert(`Phone number is required for ${empItem.name} (ID: ${empItem.employeeId})!`, 'error');
+                    return;
+                }
+                const phoneRes = validatePhone(empItem.phone);
+                if (!phoneRes.isValid) {
+                    await showAlert(`${empItem.name} (ID: ${empItem.employeeId}): ${phoneRes.message}`, 'error');
+                    return;
+                }
+            }
+
+            if (!(formData.role || '').trim()) {
+                await showAlert("Please select a role!", 'error');
+                return;
+            }
+            if (formData.role.trim().toUpperCase() === 'DEPT_HEAD' && !formData.deptId) {
+                await showAlert("Please choose a department for the Department Head role!", 'error');
+                return;
+            }
+
+            const effectiveDeviceAccess = deviceAccess.filter((d) => allowedDeviceValues.includes(d as DeviceAccessToken));
+            if (formAccountStatus === 'ACTIVE' && effectiveDeviceAccess.length === 0) {
+                await showAlert(`Please select at least one Device Access (${allowedDeviceOptions.map((o) => o.label).join(' or ')})!`, 'error');
+                return;
+            }
+
+            const hasNewEmployeeAccounts = selectedBulkEmployees.some((item) => !item.hasAccount);
+            if (hasNewEmployeeAccounts) {
+                if (!formData.password) {
+                    await showAlert("Password is required for creating new user accounts!", 'error');
+                    return;
+                }
+                if (!formData.confirmPassword) {
+                    await showAlert("Please confirm your password!", 'error');
+                    return;
+                }
+            }
+
+            if (formData.password || formData.confirmPassword) {
+                if (formData.password !== formData.confirmPassword) {
+                    await showAlert("Passwords do not match!", 'error');
+                    return;
+                }
+                if (formData.password.length < 6) {
+                    await showAlert("Password must be at least 6 characters long!", 'error');
+                    return;
+                }
+            }
+
+            setSubmitting(true);
+            try {
+                const permissionsPayload = activeModulesForRole.map(m => {
+                    const cur = userPermissionsState[m.module] || {
+                        can_view: m.can_view,
+                        can_create: m.can_create,
+                        can_edit: m.can_edit,
+                        can_delete: m.can_delete,
+                        permission_id: m.permId
+                    };
+                    return {
+                        module: m.module,
+                        permission_id: cur.permission_id ?? m.permId,
+                        can_view: cur.can_view ? 1 : 0,
+                        can_create: cur.can_create ? 1 : 0,
+                        can_edit: cur.can_edit ? 1 : 0,
+                        can_delete: cur.can_delete ? 1 : 0,
+                    };
+                });
+
+                const res = await authenticatedFetch('/api/user/bulk', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        employees: selectedBulkEmployees.map((empItem) => ({
+                            employeeId: empItem.employeeId,
+                            name: empItem.name.trim(),
+                            phone: empItem.phone.trim(),
+                            deptId: formData.deptId || empItem.deptId || null,
+                        })),
+                        role: formData.role,
+                        deptId: formData.deptId,
+                        password: formData.password,
+                        device_access: effectiveDeviceAccess.join(','),
+                        is_active: formAccountStatus === 'ACTIVE' ? 1 : 0,
+                        account_status: formAccountStatus === 'ACTIVE' ? 'ACTIVE' : 'DEACTIVATED',
+                        permissions: permissionsPayload,
+                    }),
+                }).then(r => r.json());
+
+                if (res.success) {
+                    await showAlert(res.message || `${selectedBulkEmployees.length} users saved successfully!`, 'success');
+                    setSelectedBulkEmployees([]);
+                    if (initialMode === 'form') {
+                        router.push('/user');
+                    } else {
+                        setViewMode('list');
+                        fetchUsers();
+                        fetchEmployees();
+                        setTimeout(() => focusOnPrimary(), 100);
+                    }
+                } else {
+                    await showAlert("Error: " + (res.message || "Bulk save failed"), 'error');
+                }
+            } catch (error) {
+                console.error("Bulk save error:", error);
+                await showAlert("Failed to save users. Please check your connection.", 'error');
+            } finally {
+                setSubmitting(false);
+            }
             return;
         }
-        if (!formData.email.trim()) {
-            await showAlert("Email is required!", 'error');
+
+        if (!formData.name.trim()) {
+            await showAlert("Full name is required!", 'error');
             return;
         }
         if (!(formData.role || '').trim()) {
@@ -1113,6 +1413,7 @@ export default function UserPage(props: any) {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     ...formData,
+                    email: undefined,
                     device_access: effectiveDeviceAccess.join(','),
                     is_active: formAccountStatus === 'ACTIVE' ? 1 : 0,
                     account_status: formAccountStatus === 'ACTIVE' ? 'ACTIVE' : 'DEACTIVATED',
@@ -1146,7 +1447,7 @@ export default function UserPage(props: any) {
             const lower = searchTerm.toLowerCase();
             const matchSearch = !searchTerm || (
                 matchesEmployeeFilter(user, searchTerm) ||
-                (user.pr_email || "").toLowerCase().includes(lower) ||
+                (user.pr_phone || "").toLowerCase().includes(lower) ||
                 (user.pr_role || "").toLowerCase().includes(lower) ||
                 (user.pr_username || "").toLowerCase().includes(lower) ||
                 (user.device_access || "").toLowerCase().includes(lower)
@@ -1165,7 +1466,11 @@ export default function UserPage(props: any) {
         });
     }, [users, searchTerm, selectedAccountStatus]);
 
-    const isUpdatingUser = isEditMode || Boolean(editingEmployeeId);
+    const isBulkMode = !isEditMode && selectedBulkEmployees.length > 1;
+    const isUpdatingUser = !isBulkMode && (isEditMode || Boolean(editingEmployeeId));
+    const isPasswordRequired = isBulkMode
+        ? selectedBulkEmployees.some((item) => !item.hasAccount)
+        : !isUpdatingUser;
 
     if (permissionsLoading) return (
         <div className="flex flex-col items-center justify-center min-h-[40vh] w-full bg-white" style={{ fontFamily: "'Times New Roman', Times, serif" }}>
@@ -1233,7 +1538,11 @@ export default function UserPage(props: any) {
                                 <ArrowLeft size={15} /> Back to User List
                             </button>
                             <h1 className="text-xl sm:text-2xl font-extrabold text-gray-900 tracking-tight">
-                                {isUpdatingUser ? (formData.name ? `Update User: ${formData.name}` : "Update User") : "Add New User"}
+                                {isUpdatingUser
+                                    ? (formData.name ? `Update User: ${formData.name}` : "Update User")
+                                    : isBulkMode
+                                        ? `Bulk Add Users (${selectedBulkEmployees.length} Selected)`
+                                        : "Add New User"}
                             </h1>
                         </div>
 
@@ -1252,7 +1561,13 @@ export default function UserPage(props: any) {
                                 className="px-4 py-1.5 bg-gray-800 hover:bg-gray-900 text-white text-xs sm:text-sm font-semibold rounded shadow transition flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
                             >
                                 {isUpdatingUser ? <RefreshCw size={15} className={submitting ? "animate-spin" : ""} /> : <UserPlus size={15} />}
-                                {submitting ? (isUpdatingUser ? "Updating..." : "Saving...") : (isUpdatingUser ? "Update User" : "Create User")}
+                                {submitting
+                                    ? (isUpdatingUser ? "Updating..." : "Saving...")
+                                    : isUpdatingUser
+                                        ? "Update User"
+                                        : isBulkMode
+                                            ? `Save ${selectedBulkEmployees.length} Users`
+                                            : "Create User"}
                             </button>
                         </div>
                     </div>
@@ -1274,32 +1589,47 @@ export default function UserPage(props: any) {
                         <form onSubmit={handleFormSubmit} noValidate className="p-4 sm:p-6 space-y-5">
                             {/* Main Input Grid */}
                             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                                {/* Full Name (Searchable Employee Dropdown in Add Mode) */}
+                                {/* Full Name (Searchable Single/Bulk Employee Dropdown in Add Mode) */}
                                 <div ref={nameDropdownRef} className="relative">
-                                    <label className="block text-xs font-bold text-gray-800 mb-1">
-                                        Full Name <span className="text-red-500">*</span>
-                                    </label>
+                                    <div className="flex items-center justify-between mb-1">
+                                        <label className="block text-xs font-bold text-gray-800">
+                                            {isBulkMode ? 'Selected Employees' : 'Full Name'} <span className="text-red-500">*</span>
+                                        </label>
+                                        {!isEditMode && selectedBulkEmployees.length > 0 && (
+                                            <span className="text-[11px] font-bold text-blue-700 bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded">
+                                                {selectedBulkEmployees.length} Selected
+                                            </span>
+                                        )}
+                                    </div>
                                     <div className="relative">
                                         <input
                                             ref={formNameRef}
                                             type="text"
-                                            required
+                                            required={!isBulkMode}
+                                            readOnly={isBulkMode}
                                             role={!isEditMode ? "combobox" : undefined}
                                             aria-expanded={!isEditMode ? isDropdownOpen : undefined}
                                             aria-autocomplete={!isEditMode ? "list" : undefined}
-                                            className={`w-full pl-3 ${!isEditMode ? (formData.name ? 'pr-14' : 'pr-9') : 'pr-3'} py-2 text-sm border border-gray-300 rounded text-gray-900 bg-white focus:border-gray-500 outline-none shadow-sm`}
-                                            placeholder={!isEditMode ? "Select or search employee by name or ID..." : "Enter full name"}
-                                            value={formData.name}
+                                            className={`w-full pl-3 ${!isEditMode ? ((formData.name || isBulkMode) ? 'pr-14' : 'pr-9') : 'pr-3'} py-2 text-sm border rounded outline-none shadow-sm ${
+                                                isBulkMode
+                                                    ? 'border-blue-400 bg-blue-50/40 text-blue-900 font-bold cursor-pointer'
+                                                    : 'border-gray-300 text-gray-900 bg-white focus:border-gray-500'
+                                            }`}
+                                            placeholder={!isEditMode ? "Select or search employees (single or bulk)..." : "Enter full name"}
+                                            value={isBulkMode ? `${selectedBulkEmployees.length} Employees Selected (Bulk Mode)` : formData.name}
                                             onClick={() => {
                                                 if (!isEditMode) {
                                                     setIsDropdownOpen(true);
+                                                    setTimeout(() => dropdownSearchRef.current?.focus(), 20);
                                                 }
                                             }}
                                             onChange={e => {
+                                                if (isBulkMode) return;
                                                 const nextName = e.target.value;
                                                 if (!isEditMode) {
                                                     employeeUserLookupSeqRef.current += 1;
                                                     const hadLoadedExistingUser = Boolean(editingEmployeeId);
+                                                    setSelectedBulkEmployees([]);
                                                     if (hadLoadedExistingUser) {
                                                         setEditingEmployeeId(null);
                                                         setDeviceAccess([]);
@@ -1332,7 +1662,7 @@ export default function UserPage(props: any) {
                                                 }
                                             }}
                                             onKeyDown={(e) => {
-                                                if (isEditMode) return;
+                                                if (isEditMode || isBulkMode) return;
                                                 if (e.key === 'ArrowDown') {
                                                     e.preventDefault();
                                                     if (!isDropdownOpen) {
@@ -1355,33 +1685,20 @@ export default function UserPage(props: any) {
                                                 }
                                             }}
                                         />
-                                        {!isEditMode && formData.name && (
+                                        {!isEditMode && (formData.name || isBulkMode) && (
                                             <button
                                                 type="button"
                                                 tabIndex={-1}
-                                                aria-label="Clear full name"
-                                                title="Clear"
+                                                aria-label="Clear selected employees"
+                                                title="Clear selection"
                                                 onClick={(e) => {
                                                     e.preventDefault();
                                                     e.stopPropagation();
-                                                    employeeUserLookupSeqRef.current += 1;
-                                                    setEditingEmployeeId(null);
-                                                    setDeviceAccess([]);
-                                                    setUserPermissionsState({});
-                                                    setFormData({
-                                                        name: "",
-                                                        email: "",
-                                                        phone: "",
-                                                        role: "",
-                                                        deptId: "",
-                                                        password: "",
-                                                        confirmPassword: "",
-                                                        employeeId: "",
-                                                    });
+                                                    applyBulkSelectionList([]);
                                                     setEmpSearchTerm("");
                                                     setActiveIndex(-1);
                                                     setIsDropdownOpen(true);
-                                                    formNameRef.current?.focus();
+                                                    setTimeout(() => dropdownSearchRef.current?.focus(), 20);
                                                 }}
                                                 className="absolute right-8 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 p-0.5 cursor-pointer"
                                             >
@@ -1400,8 +1717,8 @@ export default function UserPage(props: any) {
                                                     setIsDropdownOpen(prev => {
                                                         const next = !prev;
                                                         if (next) {
-                                                            setEmpSearchTerm("");
                                                             setActiveIndex(-1);
+                                                            setTimeout(() => dropdownSearchRef.current?.focus(), 20);
                                                         }
                                                         return next;
                                                     });
@@ -1413,111 +1730,214 @@ export default function UserPage(props: any) {
                                         )}
                                     </div>
                                     {!isEditMode && (
-                                        <p className={`text-[11px] mt-1 ${editingEmployeeId ? 'text-blue-600 font-semibold' : 'text-gray-400'}`}>
-                                            {editingEmployeeId
-                                                ? 'Existing account details loaded. Submitting will update this user.'
-                                                : 'Click to select from all employees or type name/ID to search.'}
+                                        <p className={`text-[11px] mt-1 ${isBulkMode || editingEmployeeId ? 'text-blue-600 font-semibold' : 'text-gray-400'}`}>
+                                            {isBulkMode
+                                                ? `${selectedBulkEmployees.length} employees selected. Review phone numbers below and set shared role & access.`
+                                                : editingEmployeeId
+                                                    ? 'Existing account details loaded. Check more employees to switch to bulk mode.'
+                                                    : 'Click to search & select one or multiple employees in bulk, or type a name.'}
                                         </p>
                                     )}
                                     {!isEditMode && isDropdownOpen && (
-                                        <div className="absolute left-0 right-0 top-full mt-1 z-50 bg-white border border-gray-300 rounded-lg shadow-xl max-h-64 overflow-y-auto">
-                                            <div className="sticky top-0 z-10 px-3 py-1.5 bg-gray-50 border-b border-gray-200 flex items-center justify-between text-[11px] text-gray-500 font-semibold">
-                                                <span className="flex items-center gap-1">
-                                                    <Search className="w-3 h-3 text-gray-400" />
-                                                    {empSearchTerm.trim()
-                                                        ? `Matches (${filteredEmployees.length} of ${employees.length})`
-                                                        : `All Employees (${employees.length})`}
-                                                </span>
-                                                {formData.employeeId && (
-                                                    <span className="text-blue-600 font-bold">ID: {formData.employeeId}</span>
+                                        <div className="absolute left-0 right-0 sm:min-w-[380px] top-full mt-1 z-50 bg-white border border-gray-300 rounded-lg shadow-xl overflow-hidden flex flex-col max-h-96">
+                                            {/* Sticky Search + Filter + Select All Header */}
+                                            <div className="bg-gray-50 border-b border-gray-200 p-2.5 space-y-2 shrink-0">
+                                                {/* Dedicated Search Input inside dropdown */}
+                                                <div className="relative">
+                                                    <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                                                    <input
+                                                        ref={dropdownSearchRef}
+                                                        type="text"
+                                                        value={empSearchTerm}
+                                                        onChange={(e) => {
+                                                            setEmpSearchTerm(e.target.value);
+                                                            setActiveIndex(-1);
+                                                        }}
+                                                        onKeyDown={(e) => {
+                                                            if (e.key === 'Escape') {
+                                                                setIsDropdownOpen(false);
+                                                            }
+                                                        }}
+                                                        placeholder="Search employee by name, ID, dept, or phone..."
+                                                        className="w-full pl-8 pr-7 py-1.5 text-xs bg-white border border-gray-300 rounded text-gray-900 focus:border-blue-500 outline-none"
+                                                    />
+                                                    {empSearchTerm && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                                setEmpSearchTerm("");
+                                                                dropdownSearchRef.current?.focus();
+                                                            }}
+                                                            aria-label="Clear search"
+                                                            className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 cursor-pointer"
+                                                        >
+                                                            <X className="w-3.5 h-3.5" />
+                                                        </button>
+                                                    )}
+                                                </div>
+
+                                                {/* Quick Account Status Filter Pills */}
+                                                <div className="flex items-center gap-1 flex-wrap text-[11px]">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setEmpAccountFilter('all')}
+                                                        className={`px-2 py-0.5 rounded font-semibold border cursor-pointer transition ${
+                                                            empAccountFilter === 'all'
+                                                                ? 'bg-gray-800 text-white border-gray-800'
+                                                                : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-100'
+                                                        }`}
+                                                    >
+                                                        All ({employees.length})
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setEmpAccountFilter('without_account')}
+                                                        className={`px-2 py-0.5 rounded font-semibold border cursor-pointer transition ${
+                                                            empAccountFilter === 'without_account'
+                                                                ? 'bg-emerald-700 text-white border-emerald-700'
+                                                                : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-100'
+                                                        }`}
+                                                    >
+                                                        No Account ({employeeAccountCounts.withoutAccount})
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setEmpAccountFilter('has_account')}
+                                                        className={`px-2 py-0.5 rounded font-semibold border cursor-pointer transition ${
+                                                            empAccountFilter === 'has_account'
+                                                                ? 'bg-amber-700 text-white border-amber-700'
+                                                                : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-100'
+                                                        }`}
+                                                    >
+                                                        Has Account ({employeeAccountCounts.withAccount})
+                                                    </button>
+                                                </div>
+
+                                                {/* Select All & Selection Counter Row */}
+                                                <div className="flex items-center justify-between gap-2 pt-1 border-t border-gray-200 text-[11px]">
+                                                    <label className="inline-flex items-center gap-1.5 font-bold text-gray-800 cursor-pointer select-none">
+                                                        <input
+                                                            ref={selectAllCheckboxRef}
+                                                            type="checkbox"
+                                                            checked={allFilteredSelected}
+                                                            disabled={filteredEmployees.length === 0}
+                                                            onChange={handleToggleSelectAllFiltered}
+                                                            className="w-3.5 h-3.5 rounded border-gray-300 text-blue-600 focus:ring-0 cursor-pointer"
+                                                        />
+                                                        <span>
+                                                            Select All{empSearchTerm.trim() || empAccountFilter !== 'all' ? ` Filtered (${filteredEmployees.length})` : ` (${filteredEmployees.length})`}
+                                                        </span>
+                                                    </label>
+                                                    <div className="flex items-center gap-2">
+                                                        {selectedBulkEmployees.length > 0 && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => applyBulkSelectionList([])}
+                                                                className="text-rose-600 hover:text-rose-800 font-bold cursor-pointer"
+                                                            >
+                                                                Clear ({selectedBulkEmployees.length})
+                                                            </button>
+                                                        )}
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setIsDropdownOpen(false)}
+                                                            className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white font-bold cursor-pointer"
+                                                        >
+                                                            Done
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            {/* Scrollable Employee Checkbox List */}
+                                            <div className="overflow-y-auto flex-1 max-h-60">
+                                                {filteredEmployees.length > 0 ? (
+                                                    <ul className="py-1 divide-y divide-gray-100">
+                                                        {filteredEmployees.map((emp, index) => {
+                                                            const empIdStr = String(emp.pr_employee_id ?? emp.id ?? '');
+                                                            const isChecked = Boolean(
+                                                                (empIdStr && selectedBulkEmployeeIdSet.has(empIdStr)) ||
+                                                                (!isBulkMode && formData.employeeId && formData.employeeId === empIdStr)
+                                                            );
+                                                            const isHighlighted = index === activeIndex;
+                                                            const empFullName = getEmployeeFullName(emp) || emp.pr_username || '-';
+                                                            const hasAccount = Boolean(emp.pr_username || findExistingUserForEmployee(emp));
+                                                            return (
+                                                                <li
+                                                                    key={empIdStr || index}
+                                                                    ref={(el) => { nameOptionRefs.current[index] = el; }}
+                                                                    className={`px-3 py-2 cursor-pointer flex items-center gap-2.5 transition-colors ${
+                                                                        isHighlighted
+                                                                            ? 'bg-blue-50'
+                                                                            : isChecked
+                                                                                ? 'bg-blue-50/70'
+                                                                                : 'hover:bg-gray-50'
+                                                                    }`}
+                                                                    onMouseDown={(e) => {
+                                                                        e.preventDefault();
+                                                                        handleToggleEmployee(emp);
+                                                                    }}
+                                                                >
+                                                                    <input
+                                                                        type="checkbox"
+                                                                        checked={isChecked}
+                                                                        onChange={() => {}}
+                                                                        tabIndex={-1}
+                                                                        className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-0 cursor-pointer shrink-0 pointer-events-none"
+                                                                    />
+                                                                    <div className="min-w-0 flex-1">
+                                                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                                                            <span className={`text-sm font-bold truncate ${isChecked ? 'text-blue-800' : 'text-gray-800'}`}>
+                                                                                {empFullName}
+                                                                            </span>
+                                                                            {hasAccount && (
+                                                                                <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200 shrink-0">
+                                                                                    Has Account
+                                                                                </span>
+                                                                            )}
+                                                                        </div>
+                                                                        <div className="text-xs text-gray-500 truncate">
+                                                                            ID: {empIdStr}
+                                                                            {emp.pr_department_name && ` | ${emp.pr_department_name}`}
+                                                                            {emp.pr_phone && ` | ${emp.pr_phone}`}
+                                                                        </div>
+                                                                    </div>
+                                                                </li>
+                                                            );
+                                                        })}
+                                                    </ul>
+                                                ) : (
+                                                    <div className="px-3.5 py-4 text-xs text-gray-500 text-center">
+                                                        {employees.length === 0
+                                                            ? 'No employees available.'
+                                                            : `No employees matching "${empSearchTerm.trim()}" found.`}
+                                                    </div>
                                                 )}
                                             </div>
-                                            {filteredEmployees.length > 0 ? (
-                                                <ul className="py-1 divide-y divide-gray-100">
-                                                    {filteredEmployees.map((emp, index) => {
-                                                        const empIdStr = String(emp.pr_employee_id ?? emp.id ?? '');
-                                                        const isSelected = Boolean(formData.employeeId && formData.employeeId === empIdStr);
-                                                        const isHighlighted = index === activeIndex;
-                                                        const empFullName = getEmployeeFullName(emp) || emp.pr_username || '-';
-                                                        const hasAccount = Boolean(emp.pr_username || findExistingUserForEmployee(emp));
-                                                        return (
-                                                            <li
-                                                                key={empIdStr || index}
-                                                                ref={(el) => { nameOptionRefs.current[index] = el; }}
-                                                                className={`px-3.5 py-2 cursor-pointer flex items-center justify-between gap-2 transition-colors ${
-                                                                    isHighlighted
-                                                                        ? 'bg-blue-50'
-                                                                        : isSelected
-                                                                            ? 'bg-blue-50/60'
-                                                                            : 'hover:bg-gray-50'
-                                                                }`}
-                                                                onMouseDown={(e) => {
-                                                                    e.preventDefault();
-                                                                    handleSelectEmployee(emp);
-                                                                }}
-                                                            >
-                                                                <div className="min-w-0 flex-1">
-                                                                    <div className="flex items-center gap-1.5 flex-wrap">
-                                                                        <span className={`text-sm font-bold truncate ${isSelected ? 'text-blue-800' : 'text-gray-800'}`}>
-                                                                            {empFullName}
-                                                                        </span>
-                                                                        {hasAccount && (
-                                                                            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200 shrink-0">
-                                                                                Has Account
-                                                                            </span>
-                                                                        )}
-                                                                    </div>
-                                                                    <div className="text-xs text-gray-500 truncate">
-                                                                        ID: {empIdStr}
-                                                                        {emp.pr_department_name && ` | ${emp.pr_department_name}`}
-                                                                        {emp.pr_phone && ` | ${emp.pr_phone}`}
-                                                                    </div>
-                                                                </div>
-                                                                {isSelected && <Check className="w-4 h-4 text-blue-600 shrink-0" />}
-                                                            </li>
-                                                        );
-                                                    })}
-                                                </ul>
-                                            ) : (
-                                                <div className="px-3.5 py-3 text-xs text-gray-500 text-center">
-                                                    {employees.length === 0
-                                                        ? 'No employees available.'
-                                                        : `No employees matching "${empSearchTerm.trim()}" found. You can still type a new full name.`}
-                                                </div>
-                                            )}
                                         </div>
                                     )}
-                                </div>
-
-                                {/* Email */}
-                                <div>
-                                    <label className="block text-xs font-bold text-gray-800 mb-1">
-                                        Email Address <span className="text-red-500">*</span>
-                                    </label>
-                                    <input
-                                        type="email"
-                                        required
-                                        className="w-full px-3 py-2 text-sm border border-gray-300 rounded text-gray-900 bg-white focus:border-gray-500 outline-none shadow-sm"
-                                        placeholder="example@company.com"
-                                        value={formData.email}
-                                        onChange={e => setFormData({ ...formData, email: e.target.value })}
-                                    />
                                 </div>
 
                                 {/* Phone */}
                                 <div>
                                     <label className="block text-xs font-bold text-gray-800 mb-1">
-                                        Phone Number <span className="text-red-500">*</span>
+                                        Phone Number {!isBulkMode && <span className="text-red-500">*</span>}
                                     </label>
-                                    <input
-                                        type="tel"
-                                        required
-                                        maxLength={10}
-                                        className="w-full px-3 py-2 text-sm border border-gray-300 rounded text-gray-900 bg-white focus:border-gray-500 outline-none shadow-sm"
-                                        placeholder="10-digit mobile number"
-                                        value={formData.phone}
-                                        onChange={e => setFormData({ ...formData, phone: e.target.value.replace(/\D/g, '').slice(0, 10) })}
-                                    />
+                                    {isBulkMode ? (
+                                        <div className="w-full px-3 py-2 text-xs font-semibold border border-dashed border-gray-300 rounded text-gray-500 bg-gray-50">
+                                            Uses each employee&apos;s phone (editable below)
+                                        </div>
+                                    ) : (
+                                        <input
+                                            type="tel"
+                                            required
+                                            maxLength={10}
+                                            className="w-full px-3 py-2 text-sm border border-gray-300 rounded text-gray-900 bg-white focus:border-gray-500 outline-none shadow-sm"
+                                            placeholder="10-digit mobile number"
+                                            value={formData.phone}
+                                            onChange={e => setFormData({ ...formData, phone: e.target.value.replace(/\D/g, '').slice(0, 10) })}
+                                        />
+                                    )}
                                 </div>
 
                                 {/* Role */}
@@ -1569,14 +1989,14 @@ export default function UserPage(props: any) {
                                 {/* Password */}
                                 <div>
                                     <label className="block text-xs font-bold text-gray-800 mb-1">
-                                        {isUpdatingUser ? "Password" : <>Password <span className="text-red-500">*</span></>}
+                                        {isPasswordRequired ? <>Password <span className="text-red-500">*</span></> : "Password"}
                                     </label>
                                     <div className="relative">
                                         <input
                                             type={showPassword ? "text" : "password"}
-                                            required={!isUpdatingUser}
+                                            required={isPasswordRequired}
                                             className="w-full pl-3 pr-9 py-2 text-sm border border-gray-300 rounded text-gray-900 bg-white focus:border-gray-500 outline-none shadow-sm"
-                                            placeholder={isUpdatingUser ? "Leave blank to keep current password" : "Enter password (min 6 chars)"}
+                                            placeholder={!isPasswordRequired ? "Leave blank to keep current password" : isBulkMode ? "Shared password for selected users (min 6 chars)" : "Enter password (min 6 chars)"}
                                             value={formData.password}
                                             onChange={e => setFormData({ ...formData, password: e.target.value })}
                                         />
@@ -1596,14 +2016,14 @@ export default function UserPage(props: any) {
                                 {/* Confirm Password */}
                                 <div>
                                     <label className="block text-xs font-bold text-gray-800 mb-1">
-                                        {isUpdatingUser ? "Confirm Password" : <>Confirm Password <span className="text-red-500">*</span></>}
+                                        {isPasswordRequired ? <>Confirm Password <span className="text-red-500">*</span></> : "Confirm Password"}
                                     </label>
                                     <div className="relative">
                                         <input
                                             type={showConfirmPassword ? "text" : "password"}
-                                            required={!isUpdatingUser && Boolean(formData.password)}
+                                            required={isPasswordRequired || Boolean(formData.password)}
                                             className="w-full pl-3 pr-9 py-2 text-sm border border-gray-300 rounded text-gray-900 bg-white focus:border-gray-500 outline-none shadow-sm"
-                                            placeholder={isUpdatingUser ? "Confirm new password" : "Re-enter password"}
+                                            placeholder={!isPasswordRequired ? "Confirm new password" : "Re-enter password"}
                                             value={formData.confirmPassword}
                                             onChange={e => setFormData({ ...formData, confirmPassword: e.target.value })}
                                         />
@@ -1668,6 +2088,124 @@ export default function UserPage(props: any) {
                                     </p>
                                 </div>
                             </div>
+
+                            {/* BULK SELECTED EMPLOYEES REVIEW TABLE */}
+                            {isBulkMode && (
+                                <div className="pt-4 border-t border-gray-200">
+                                    <div className="bg-blue-50/40 border border-blue-200 rounded-lg overflow-hidden shadow-xs">
+                                        <div className="bg-blue-50 px-4 py-2.5 border-b border-blue-200 flex flex-wrap items-center justify-between gap-2">
+                                            <div className="flex items-center gap-2 flex-wrap">
+                                                <Users className="w-4 h-4 text-blue-800" />
+                                                <h3 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-blue-950">
+                                                    Selected Employees ({selectedBulkEmployees.length})
+                                                </h3>
+                                                <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                                    {selectedBulkEmployees.filter((e) => !e.hasAccount).length} New
+                                                </span>
+                                                {selectedBulkEmployees.some((e) => e.hasAccount) && (
+                                                    <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-amber-100 text-amber-800 border border-amber-200">
+                                                        {selectedBulkEmployees.filter((e) => e.hasAccount).length} Existing (Will Update)
+                                                    </span>
+                                                )}
+                                            </div>
+                                            <div className="flex items-center gap-2">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setIsDropdownOpen(true);
+                                                        setTimeout(() => dropdownSearchRef.current?.focus(), 20);
+                                                    }}
+                                                    className="px-2.5 py-1 text-xs font-semibold rounded border border-blue-300 bg-white hover:bg-blue-50 text-blue-700 transition cursor-pointer flex items-center gap-1"
+                                                >
+                                                    <Plus size={12} /> Add / Search Employees
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => applyBulkSelectionList([])}
+                                                    className="px-2.5 py-1 text-xs font-semibold rounded border border-rose-300 bg-white hover:bg-rose-50 text-rose-700 transition cursor-pointer"
+                                                >
+                                                    Clear All
+                                                </button>
+                                            </div>
+                                        </div>
+
+                                        <div className="max-h-64 overflow-y-auto bg-white">
+                                            <table className="w-full text-left border-collapse text-xs">
+                                                <thead className="sticky top-0 z-10 bg-gray-100 border-b border-gray-200 text-gray-800 font-bold uppercase tracking-wider text-[11px]">
+                                                    <tr>
+                                                        <th className="py-2 px-3 border-r border-gray-200 w-20">Emp ID</th>
+                                                        <th className="py-2 px-3 border-r border-gray-200">Employee</th>
+                                                        <th className="py-2 px-3 border-r border-gray-200 w-44">Phone Number <span className="text-red-500">*</span></th>
+                                                        <th className="py-2 px-3 text-center w-16">Remove</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody className="divide-y divide-gray-200">
+                                                    {selectedBulkEmployees.map((empItem) => (
+                                                        <tr key={empItem.employeeId} className="hover:bg-gray-50/70">
+                                                            <td className="py-2 px-3 border-r border-gray-200 font-bold text-gray-900">
+                                                                {empItem.employeeId}
+                                                            </td>
+                                                            <td className="py-2 px-3 border-r border-gray-200">
+                                                                <div className="flex items-center gap-1.5 flex-wrap">
+                                                                    <span className="font-bold text-gray-900">{empItem.name}</span>
+                                                                    <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                                                                        empItem.hasAccount
+                                                                            ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                                                            : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                                                    }`}>
+                                                                        {empItem.hasAccount ? 'Has Account' : 'New'}
+                                                                    </span>
+                                                                </div>
+                                                                {empItem.deptName && (
+                                                                    <div className="text-[11px] text-gray-500">{empItem.deptName}</div>
+                                                                )}
+                                                            </td>
+                                                            <td className="py-1.5 px-2.5 border-r border-gray-200">
+                                                                <input
+                                                                    type="tel"
+                                                                    maxLength={10}
+                                                                    value={empItem.phone}
+                                                                    onChange={(e) => {
+                                                                        const nextVal = e.target.value.replace(/\D/g, '').slice(0, 10);
+                                                                        setSelectedBulkEmployees((prev) =>
+                                                                            prev.map((item) =>
+                                                                                item.employeeId === empItem.employeeId
+                                                                                    ? { ...item, phone: nextVal }
+                                                                                    : item
+                                                                            )
+                                                                        );
+                                                                    }}
+                                                                    placeholder="10-digit number"
+                                                                    className={`w-full px-2 py-1 text-xs border rounded outline-none ${
+                                                                        empItem.phone.replace(/\D/g, '').length < 10
+                                                                            ? 'border-rose-400 bg-rose-50/50'
+                                                                            : 'border-gray-300 bg-white focus:border-blue-500'
+                                                                    }`}
+                                                                />
+                                                            </td>
+                                                            <td className="py-1.5 px-2 text-center">
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => {
+                                                                        const nextSelected = selectedBulkEmployees.filter(
+                                                                            (item) => item.employeeId !== empItem.employeeId
+                                                                        );
+                                                                        applyBulkSelectionList(nextSelected);
+                                                                    }}
+                                                                    title={`Remove ${empItem.name}`}
+                                                                    className="p-1 rounded text-gray-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                                                                >
+                                                                    <X className="w-3.5 h-3.5" />
+                                                                </button>
+                                                            </td>
+                                                        </tr>
+                                                    ))}
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
 
                             {/* SECTION 2: ROLE-BASED MODULE ACCESS & USER PERMISSIONS */}
                             <div className="pt-4 border-t border-gray-200">
@@ -1868,7 +2406,13 @@ export default function UserPage(props: any) {
                                     className="px-5 py-2 rounded bg-gray-800 hover:bg-gray-900 text-white text-xs sm:text-sm font-semibold shadow transition disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
                                 >
                                     {isUpdatingUser ? <RefreshCw size={15} className={submitting ? "animate-spin" : ""} /> : <UserPlus size={15} />}
-                                    {submitting ? (isUpdatingUser ? "Updating..." : "Saving...") : (isUpdatingUser ? "Update User" : "Create User")}
+                                    {submitting
+                                        ? (isUpdatingUser ? "Updating..." : "Saving...")
+                                        : isUpdatingUser
+                                            ? "Update User"
+                                            : isBulkMode
+                                                ? `Save ${selectedBulkEmployees.length} Users`
+                                                : "Create User"}
                                 </button>
                             </div>
                         </form>
@@ -1883,13 +2427,13 @@ export default function UserPage(props: any) {
                     <div className="flex flex-wrap justify-between items-center gap-3">
                         <div>
                             <h1 className="text-xl sm:text-2xl font-extrabold text-gray-900 tracking-tight">User Management</h1>
-                            <p className="text-xs text-gray-500 mt-0.5">Manage user credentials, system roles, device access, and account approval requests.</p>
+                            <p className="text-xs text-gray-500 mt-0.5">Manage user credentials, system roles, device access, and password update requests.</p>
                         </div>
                         <div className="flex items-center gap-2 flex-wrap">
                             <span className="px-2.5 py-1 rounded text-xs font-bold uppercase tracking-wider bg-blue-100 text-blue-900 border border-blue-300">
                                 {users.length} User{users.length !== 1 ? 's' : ''}
                             </span>
-                            {hasPermission('USERS', 'create') && (
+                            {(hasPermission('USERS', 'create') || hasPermission('USER', 'create')) && (
                                 <button
                                     onClick={handleAddUserClick}
                                     className="primary-action px-3.5 py-1.5 bg-gray-800 hover:bg-gray-900 text-white text-xs sm:text-sm font-semibold rounded shadow transition-colors flex items-center gap-1.5"
@@ -1911,7 +2455,7 @@ export default function UserPage(props: any) {
                             <div className="relative flex-1 min-w-[220px]">
                                 <input
                                     type="text"
-                                    placeholder="Search by name, ID, dept, designation, email, phone or role..."
+                                    placeholder="Search by name, ID, dept, designation, phone or role..."
                                     className="w-full bg-white border border-gray-300 rounded pl-9 pr-3 py-1.5 text-sm focus:border-gray-500 outline-none transition-all shadow-sm"
                                     value={searchTerm}
                                     onChange={(e) => setSearchTerm(e.target.value)}
@@ -1924,21 +2468,16 @@ export default function UserPage(props: any) {
                             {/* Account Status Filter Dropdown */}
                             <div className="relative min-w-[220px] w-full sm:w-auto">
                                 <select
-                                    className={`w-full appearance-none border rounded pl-3 pr-8 py-1.5 text-xs sm:text-sm font-bold focus:outline-none focus:ring-1 transition-all cursor-pointer ${selectedAccountStatus === 'pending'
-                                            ? 'bg-amber-50 border-amber-300 text-amber-900'
-                                            : selectedAccountStatus === 'deactivated'
-                                                ? 'bg-red-50 border-red-300 text-red-900'
-                                                : selectedAccountStatus === 'password_pending'
-                                                    ? 'bg-indigo-50 border-indigo-300 text-indigo-900'
-                                                    : 'bg-white border-gray-300 text-gray-800 hover:bg-gray-50'
+                                    className={`w-full appearance-none border rounded pl-3 pr-8 py-1.5 text-xs sm:text-sm font-bold focus:outline-none focus:ring-1 transition-all cursor-pointer ${selectedAccountStatus === 'deactivated'
+                                            ? 'bg-red-50 border-red-300 text-red-900'
+                                            : selectedAccountStatus === 'password_pending'
+                                                ? 'bg-indigo-50 border-indigo-300 text-indigo-900'
+                                                : 'bg-white border-gray-300 text-gray-800 hover:bg-gray-50'
                                         }`}
                                     value={selectedAccountStatus}
                                     onChange={(e) => setSelectedAccountStatus(e.target.value)}
                                 >
                                     <option value="all">All Account Statuses</option>
-                                    <option value="pending">
-                                        ⏳ Pending Account Approval {pendingCount > 0 ? `(${pendingCount})` : ''}
-                                    </option>
                                     <option value="active">✓ Active / Approved</option>
                                     <option value="deactivated">❌ Deactivated Accounts</option>
                                     <option value="password_pending">
@@ -1980,7 +2519,7 @@ export default function UserPage(props: any) {
                                             <th className="px-3.5 py-2.5 text-xs font-bold text-gray-800 uppercase tracking-wider border-r border-gray-300">Name</th>
                                             <th className="px-3.5 py-2.5 text-xs font-bold text-gray-800 uppercase tracking-wider border-r border-gray-300">Department</th>
                                             <th className="px-3.5 py-2.5 text-xs font-bold text-gray-800 uppercase tracking-wider border-r border-gray-300">Designation</th>
-                                            <th className="px-3.5 py-2.5 text-xs font-bold text-gray-800 uppercase tracking-wider border-r border-gray-300">Email / Phone</th>
+                                            <th className="px-3.5 py-2.5 text-xs font-bold text-gray-800 uppercase tracking-wider border-r border-gray-300">Mobile Number</th>
                                             <th className="px-3.5 py-2.5 text-xs font-bold text-gray-800 uppercase tracking-wider border-r border-gray-300 text-center">System Role</th>
                                             <th className="px-3.5 py-2.5 text-xs font-bold text-gray-800 uppercase tracking-wider border-r border-gray-300 text-center">Device Access</th>
                                             <th className="px-3.5 py-2.5 text-xs font-bold text-gray-800 uppercase tracking-wider border-r border-gray-300 text-center">Status</th>
@@ -2016,9 +2555,8 @@ export default function UserPage(props: any) {
                                                     <td className="px-3.5 py-2.5 border-r border-gray-300 text-xs text-gray-900 font-medium">
                                                         {user.pr_designation_name || '-'}
                                                     </td>
-                                                    <td className="px-3.5 py-2.5 border-r border-gray-300 text-xs text-gray-900 font-medium">
-                                                        <div>{user.pr_email || '-'}</div>
-                                                        <div className="text-gray-500 text-[11px]">{user.pr_phone || '-'}</div>
+                                                    <td className="px-3.5 py-2.5 border-r border-gray-300 text-xs text-gray-900 font-semibold">
+                                                        {user.pr_phone || '-'}
                                                     </td>
                                                     <td className="px-3.5 py-2.5 border-r border-gray-300 text-xs text-gray-900 font-semibold text-center">
                                                         <span className="px-2 py-0.5 rounded text-[11px] font-bold uppercase bg-gray-100 text-gray-800 border border-gray-200">
@@ -2043,10 +2581,6 @@ export default function UserPage(props: any) {
                                                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold bg-indigo-50 text-indigo-800 border border-indigo-200 whitespace-nowrap">
                                                                 🔑 Password Pending
                                                             </span>
-                                                        ) : isPendingAccount ? (
-                                                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold bg-amber-50 text-amber-800 border border-amber-200 animate-pulse whitespace-nowrap">
-                                                                ⏳ Pending Approval
-                                                            </span>
                                                         ) : isDeactivated ? (
                                                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold bg-red-50 text-red-800 border border-red-200 whitespace-nowrap">
                                                                 ❌ Deactivated
@@ -2066,30 +2600,9 @@ export default function UserPage(props: any) {
                                                     {/* Actions Column */}
                                                     <td className="px-3 py-2 border-r border-gray-300 text-center whitespace-nowrap">
                                                         <div className="flex flex-col justify-center items-center gap-1.5">
-                                                            {/* Row 1: Pending Account / Password Approval Actions */}
-                                                            {(hasPermission('USERS', 'edit') || hasPermission('USER', 'edit')) && (isPendingAccount || isPendingPassword) && (
+                                                            {/* Row 1: Pending Password Approval Actions */}
+                                                            {(hasPermission('USERS', 'edit') || hasPermission('USER', 'edit')) && isPendingPassword && (
                                                                 <div className="flex justify-center items-center gap-1.5 flex-nowrap whitespace-nowrap">
-                                                                    {(hasPermission('USERS', 'edit') || hasPermission('USER', 'edit')) && isPendingAccount && (
-                                                                        <>
-                                                                            <button
-                                                                                type="button"
-                                                                                onClick={() => openConfirmModal('APPROVE_ACCOUNT', user)}
-                                                                                className="px-2 py-1 bg-green-600 hover:bg-green-700 text-white rounded text-[11px] font-bold transition flex items-center gap-1 shadow-xs cursor-pointer whitespace-nowrap"
-                                                                                title="Review & Approve Account Creation Request"
-                                                                            >
-                                                                                <CheckCircle size={12} /> Approve
-                                                                            </button>
-                                                                            <button
-                                                                                type="button"
-                                                                                onClick={() => openConfirmModal('DECLINE_ACCOUNT', user)}
-                                                                                className="px-2 py-1 bg-red-100 hover:bg-red-200 text-red-700 rounded text-[11px] font-bold border border-red-200 transition flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                                                                                title="Decline Account Request"
-                                                                            >
-                                                                                <XCircle size={12} /> Decline
-                                                                            </button>
-                                                                        </>
-                                                                    )}
-
                                                                     {(hasPermission('USERS', 'edit') || hasPermission('USER', 'edit')) && isPendingPassword && (
                                                                         <>
                                                                             <button
@@ -2114,9 +2627,9 @@ export default function UserPage(props: any) {
                                                             )}
 
                                                             {/* Row 2: Edit and Delete Actions */}
-                                                            {(hasPermission('USERS', 'edit') || (currentUser && currentUser.userId === user.pr_user_id) || hasPermission('USERS', 'delete')) && (
+                                                            {(hasPermission('USERS', 'edit') || hasPermission('USER', 'edit') || (currentUser && currentUser.userId === user.pr_user_id) || hasPermission('USERS', 'delete') || hasPermission('USER', 'delete')) && (
                                                                 <div className="flex justify-center items-center gap-2 flex-nowrap whitespace-nowrap">
-                                                                    {(hasPermission('USERS', 'edit') || (currentUser && currentUser.userId === user.pr_user_id)) && (
+                                                                    {(hasPermission('USERS', 'edit') || hasPermission('USER', 'edit') || (currentUser && currentUser.userId === user.pr_user_id)) && (
                                                                         <button
                                                                             type="button"
                                                                             onClick={() => handleEditUserClick(user)}
@@ -2127,7 +2640,7 @@ export default function UserPage(props: any) {
                                                                         </button>
                                                                     )}
 
-                                                                    {hasPermission('USERS', 'delete') && (
+                                                                    {(hasPermission('USERS', 'delete') || hasPermission('USER', 'delete')) && (
                                                                         <button
                                                                             type="button"
                                                                             onClick={() => handleDeleteUser(user.pr_user_id || user.user_id || user.id || user.pr_employee_id)}
@@ -2184,10 +2697,6 @@ export default function UserPage(props: any) {
                                                         <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-50 text-indigo-800 border border-indigo-200">
                                                             🔑 Password Pending
                                                         </span>
-                                                    ) : isPendingAccount ? (
-                                                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
-                                                            ⏳ Pending Approval
-                                                        </span>
                                                     ) : isDeactivated ? (
                                                         <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-red-50 text-red-800 border border-red-200">
                                                             ❌ Deactivated
@@ -2213,11 +2722,6 @@ export default function UserPage(props: any) {
                                                     <span className="text-gray-400 font-medium">Devices:</span> <span className="font-semibold text-gray-800">{devList.length > 0 ? devList.map((d: string) => d === 'MOBILE' ? 'Mobile' : 'Desktop').join(', ') : 'Select device'}</span>
                                                 </div>
                                             </div>
-                                            {user.pr_email && (
-                                                <div className="text-xs text-gray-600 truncate">
-                                                    <span className="text-gray-400 font-medium">Email:</span> {user.pr_email}
-                                                </div>
-                                            )}
                                             {lastUpdated && (
                                                 <div className="text-xs text-gray-600">
                                                     <span className="text-gray-400 font-medium">Last Update:</span>{' '}
@@ -2225,24 +2729,6 @@ export default function UserPage(props: any) {
                                                 </div>
                                             )}
                                             <div className="flex justify-end items-center gap-2 pt-2 border-t border-gray-100 flex-wrap">
-                                                {(hasPermission('USERS', 'edit') || hasPermission('USER', 'edit')) && isPendingAccount && (
-                                                    <>
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => openConfirmModal('APPROVE_ACCOUNT', user)}
-                                                            className="px-2.5 py-1 bg-green-600 hover:bg-green-700 text-white text-xs font-bold rounded flex items-center gap-1 transition"
-                                                        >
-                                                            <CheckCircle size={12} /> Approve
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => openConfirmModal('DECLINE_ACCOUNT', user)}
-                                                            className="px-2.5 py-1 bg-red-100 hover:bg-red-200 text-red-700 text-xs font-bold rounded flex items-center gap-1 transition"
-                                                        >
-                                                            <XCircle size={12} /> Decline
-                                                        </button>
-                                                    </>
-                                                )}
                                                 {(hasPermission('USERS', 'edit') || hasPermission('USER', 'edit')) && isPendingPassword && (
                                                     <>
                                                         <button
@@ -2261,7 +2747,7 @@ export default function UserPage(props: any) {
                                                         </button>
                                                     </>
                                                 )}
-                                                {(hasPermission('USERS', 'edit') || (currentUser && currentUser.userId === user.pr_user_id)) && (
+                                                {(hasPermission('USERS', 'edit') || hasPermission('USER', 'edit') || (currentUser && currentUser.userId === user.pr_user_id)) && (
                                                     <button
                                                         type="button"
                                                         onClick={() => handleEditUserClick(user)}
@@ -2270,7 +2756,7 @@ export default function UserPage(props: any) {
                                                         <Edit size={13} /> Edit
                                                     </button>
                                                 )}
-                                                {hasPermission('USERS', 'delete') && (
+                                                {(hasPermission('USERS', 'delete') || hasPermission('USER', 'delete')) && (
                                                     <button
                                                         type="button"
                                                         onClick={() => handleDeleteUser(user.pr_user_id || user.user_id || user.id || user.pr_employee_id)}
@@ -2383,7 +2869,6 @@ export default function UserPage(props: any) {
 
                                     <div className="flex items-center gap-4 mt-2.5 pt-2 border-t border-gray-200/60 text-xs text-gray-500 font-medium">
                                         <span>📱 {confirmModal.user.pr_phone || 'No phone'}</span>
-                                        <span>✉️ {confirmModal.user.pr_email || 'No email'}</span>
                                     </div>
                                 </div>
                             </div>

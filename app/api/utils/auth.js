@@ -265,19 +265,39 @@ export async function checkPermission(userIdOrUser, moduleName, action) {
         }
 
         const effectiveRole = dbUserRole || 'EMPLOYEE';
-        const permKey = `${activeDbKey}:${effectiveRole}:${modCandidates.join('|')}:${actionColumn}`;
+        const permKey = userId
+            ? `${activeDbKey}:roles:${userId}:${effectiveRole}:${modCandidates.join('|')}:${actionColumn}`
+            : `${activeDbKey}:${effectiveRole}:${modCandidates.join('|')}:${actionColumn}`;
         let results = getCached(permissionCache.perms, permKey);
 
         // Query permissions from pr_role_permission and pr_module_master (cache miss only)
         if (results === undefined) {
-            results = await executeQuery(`
-                SELECT MAX(rp.${actionColumn}) as allowed
-                FROM pr_module_master pm
-                LEFT JOIN pr_role_permission rp
-                    ON (pm.pr_module_id = rp.pr_module_id OR pm.pr_module_id = rp.pr_permission_id)
-                   AND (UPPER(rp.pr_role_name) = UPPER(?) OR rp.role_id = (SELECT id FROM roles WHERE UPPER(name) = UPPER(?) LIMIT 1))
-                WHERE UPPER(pm.pr_module_code) IN (${placeholders})
-            `, [effectiveRole, effectiveRole, ...modCandidates]);
+            if (userId) {
+                results = await executeQuery(`
+                    SELECT MAX(rp.${actionColumn}) as allowed
+                    FROM pr_module_master pm
+                    LEFT JOIN pr_role_permission rp
+                        ON (pm.pr_module_id = rp.pr_module_id OR pm.pr_module_id = rp.pr_permission_id)
+                       AND (
+                           UPPER(rp.pr_role_name) = UPPER(?)
+                           OR rp.role_id = (SELECT id FROM roles WHERE UPPER(name) = UPPER(?) LIMIT 1)
+                           OR rp.role_id IN (SELECT ur.role_id FROM user_roles ur WHERE ur.user_id = ?)
+                           OR UPPER(rp.pr_role_name) IN (
+                               SELECT UPPER(r.name) FROM user_roles ur JOIN roles r ON ur.role_id = r.id WHERE ur.user_id = ?
+                           )
+                       )
+                    WHERE UPPER(pm.pr_module_code) IN (${placeholders})
+                `, [effectiveRole, effectiveRole, userId, userId, ...modCandidates]);
+            } else {
+                results = await executeQuery(`
+                    SELECT MAX(rp.${actionColumn}) as allowed
+                    FROM pr_module_master pm
+                    LEFT JOIN pr_role_permission rp
+                        ON (pm.pr_module_id = rp.pr_module_id OR pm.pr_module_id = rp.pr_permission_id)
+                       AND (UPPER(rp.pr_role_name) = UPPER(?) OR rp.role_id = (SELECT id FROM roles WHERE UPPER(name) = UPPER(?) LIMIT 1))
+                    WHERE UPPER(pm.pr_module_code) IN (${placeholders})
+                `, [effectiveRole, effectiveRole, ...modCandidates]);
+            }
             setCached(permissionCache.perms, permKey, results);
         }
 

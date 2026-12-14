@@ -196,9 +196,10 @@ export async function calculateHourlyPayroll(
             periodEndDate: toDate
         });
 
+        const safeOtMultiplier = otMultiplier && Number.isFinite(otMultiplier) && otMultiplier > 0 ? otMultiplier : 1.0;
         const isEmpOtGiven = includeOT ? otCalc.isAssigned : Boolean((attendance as any).isOtAssigned);
-        const otRatePerHour = includeOT ? otCalc.ratePerHour : 0;
-        const otAmount = includeOT ? otCalc.amount : 0;
+        const otRatePerHour = includeOT && isEmpOtGiven ? Math.round(otCalc.ratePerHour * safeOtMultiplier * 100) / 100 : 0;
+        const otAmount = includeOT && isEmpOtGiven ? Math.round(otCalc.amount * safeOtMultiplier * 100) / 100 : 0;
         const otMessage = includeOT ? otCalc.summaryText : 'Overtime excluded from calculation.';
 
         // Incentives, Custom Deductions, Advance Deductions & Advance Payments (fetched in initial parallel batch)

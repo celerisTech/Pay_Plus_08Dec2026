@@ -18,22 +18,6 @@ import {
     Plus
 } from 'lucide-react';
 
-const STANDARD_LEAVE_CATEGORIES = [
-    'Casual Leave (CL)',
-    'Sick Leave (SL)',
-    'Earned Leave (EL)',
-    'Personal Leave (PL)',
-    'On Duty (OD)',
-    'Festivals',
-    'Saturday',
-    'Sunday',
-    'Weekend',
-    'General',
-    'Emergency',
-    'Comp Ops',
-    'Other',
-];
-
 interface LeaveEntitlementItem {
     pr_leave_type_id: number;
     pr_leave_code: string;
@@ -49,6 +33,7 @@ interface LeaveRequest {
     pr_leave_request_id: number;
     pr_employee_id: number;
     pr_first_name: string;
+    pr_middle_name?: string;
     pr_last_name: string;
     pr_employee_code: string;
     pr_leave_name: string;
@@ -117,6 +102,13 @@ export default function LeaveRequestPage() {
     const [rejectionReasonText, setRejectionReasonText] = useState('');
     const [viewingEntitlementsEmp, setViewingEntitlementsEmp] = useState<LeaveRequest | null>(null);
     const [actionLoading, setActionLoading] = useState(false);
+
+    // Edit Leave Request Modal States (matching Mobile rules)
+    const [editModalLeave, setEditModalLeave] = useState<LeaveRequest | null>(null);
+    const [editFromDate, setEditFromDate] = useState('');
+    const [editToDate, setEditToDate] = useState('');
+    const [editDuration, setEditDuration] = useState<'Full Day' | 'Half Day (Forenoon)' | 'Half Day (Afternoon)'>('Full Day');
+    const [editSaving, setEditSaving] = useState(false);
 
     // Record Leave for Employee Modal States (Manager/Admin Entry)
     const [isRecordModalOpen, setIsRecordModalOpen] = useState(false);
@@ -518,8 +510,8 @@ export default function LeaveRequestPage() {
     };
 
     const userRole = (user?.role || '').toUpperCase();
-    const canApproveRejectLeave = hasPermission('LEAVE_REQUEST', 'edit') || hasPermission('LEAVE_ENTITLEMENT', 'edit');
-    const canDeleteLeave = hasPermission('LEAVE_REQUEST', 'delete') || hasPermission('LEAVE_ENTITLEMENT', 'delete');
+    const canApproveRejectLeave = hasPermission('LEAVE_REQUEST', 'edit') || hasPermission('LEAVE_APPLY', 'edit');
+    const canDeleteLeave = hasPermission('LEAVE_REQUEST', 'delete') || hasPermission('LEAVE_APPLY', 'delete');
     const isManagerOrAdmin = canApproveRejectLeave;
     const isOwnerOrAdmin = ['OWNER', 'ADMIN', 'MASTER', 'SUPERADMIN'].includes(userRole);
 
@@ -607,6 +599,108 @@ export default function LeaveRequestPage() {
         }
     };
 
+    const openEditLeaveModal = (leave: LeaveRequest) => {
+        const fDate = String(leave.pr_from_date || '').split('T')[0];
+        const tDate = String(leave.pr_to_date || fDate).split('T')[0];
+        const durRaw = String(leave.pr_leave_duration || '').toLowerCase();
+        let dur: 'Full Day' | 'Half Day (Forenoon)' | 'Half Day (Afternoon)' = 'Full Day';
+        if (durRaw.includes('afternoon') || durRaw.includes('second') || durRaw.includes('2nd')) {
+            dur = 'Half Day (Afternoon)';
+        } else if (durRaw.includes('forenoon') || durRaw.includes('morning') || durRaw.includes('first') || durRaw.includes('1st') || durRaw.includes('half')) {
+            dur = 'Half Day (Forenoon)';
+        }
+        setEditModalLeave(leave);
+        setEditFromDate(fDate);
+        setEditToDate(tDate);
+        setEditDuration(dur);
+    };
+
+    const computeEditDays = (fromD: string, toD: string, dur: string) => {
+        if (!fromD || !toD || toD < fromD) return 0;
+        if (fromD === toD && dur !== 'Full Day') return 0.5;
+        let count = 0;
+        const cur = new Date(`${fromD}T00:00:00`);
+        const end = new Date(`${toD}T00:00:00`);
+        let guard = 0;
+        while (cur <= end && guard < 120) {
+            if (cur.getDay() !== 0) count++;
+            cur.setDate(cur.getDate() + 1);
+            guard++;
+        }
+        return count > 0 ? count : 1;
+    };
+
+    const computeToDateForEditDays = (fromD: string, targetDays: number) => {
+        if (!fromD || targetDays <= 0) return fromD;
+        const needed = Math.max(1, Math.round(targetDays));
+        const cur = new Date(`${fromD}T00:00:00`);
+        let counted = cur.getDay() !== 0 ? 1 : 0;
+        let guard = 0;
+        while (counted < needed && guard < 120) {
+            cur.setDate(cur.getDate() + 1);
+            if (cur.getDay() !== 0) counted++;
+            guard++;
+        }
+        const y = cur.getFullYear();
+        const m = String(cur.getMonth() + 1).padStart(2, '0');
+        const d = String(cur.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+    };
+
+    const editComputedDays = computeEditDays(editFromDate, editToDate, editDuration);
+    const editWholeRequested = Math.max(1, Math.round(Number(editModalLeave?.pr_total_days || 1)));
+
+    const handleSaveEditedLeave = async (approveNow: boolean) => {
+        if (!editModalLeave) return;
+        if (!editFromDate || !editToDate || editToDate < editFromDate) {
+            await showAlert('To Date cannot be earlier than From Date.', 'error');
+            return;
+        }
+        setEditSaving(true);
+        try {
+            const roleUpper = (user?.role || '').toUpperCase();
+            const approverRole = roleUpper === 'MANAGER' ? 'MANAGER' : 'ADMIN';
+            const res = await authenticatedFetch('/api/leave-request', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    pr_leave_request_id: editModalLeave.pr_leave_request_id,
+                    pr_leave_type_id: editModalLeave.pr_leave_type_id,
+                    pr_from_date: editFromDate,
+                    pr_to_date: editToDate,
+                    pr_total_days: editComputedDays,
+                    pr_leave_duration: editFromDate === editToDate ? editDuration : 'Full Day',
+                    pr_status: approveNow ? 'APPROVED' : editModalLeave.pr_status,
+                    pr_approver_role: approverRole,
+                }),
+            });
+            const data = await res.json();
+            if (res.ok && data.success) {
+                setEditModalLeave(null);
+                const rejCount = Number(data?.rejectedDays || 0);
+                const appCount = Number(data?.approvedDays ?? editComputedDays);
+                await showAlert(
+                    approveNow
+                        ? rejCount > 0
+                            ? `${appCount} day(s) approved and ${rejCount} day(s) rejected.`
+                            : `Leave updated to ${appCount} day(s) and approved.`
+                        : `Leave request updated to ${editComputedDays} day(s).`,
+                    'success'
+                );
+                void fetchLeaves();
+                if (typeof window !== 'undefined') {
+                    window.dispatchEvent(new CustomEvent('refresh-pending-requests'));
+                }
+            } else {
+                await showAlert(data?.message || 'Failed to update leave request.', 'error');
+            }
+        } catch (err: any) {
+            await showAlert(err?.message || 'Error updating leave request.', 'error');
+        } finally {
+            setEditSaving(false);
+        }
+    };
+
     const handleUpdateStatus = async (id: number, newStatus: string, rejectionRemarks: string = '') => {
         setActionLoading(true);
         try {
@@ -683,7 +777,7 @@ export default function LeaveRequestPage() {
         }
     };
 
-    if (!hasPermission('LEAVE_REQUEST', 'view') && !hasPermission('LEAVE_ENTITLEMENT', 'view') && !isManagerOrAdmin) {
+    if (!hasPermission('LEAVE_REQUEST', 'view') && !hasPermission('LEAVE_APPLY', 'view') && !isManagerOrAdmin) {
         return (
             <div className="flex h-full items-center justify-center p-8 biometric-modal-font">
                 <div className="bg-red-50 text-red-600 p-6 rounded-xl border border-red-100 shadow-sm flex items-center gap-3 text-sm font-medium">
@@ -862,7 +956,7 @@ export default function LeaveRequestPage() {
                                                 <td className="px-4 py-3.5 border-r border-slate-200/80 align-top">
                                                     <div className="font-semibold text-slate-900 text-[13.5px] leading-snug">{getEmployeeDisplayName(leave)}</div>
                                                     <div className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                                                        Code: <span className="font-medium text-slate-700">{leave.pr_employee_code || leave.pr_employee_id}</span>
+                                                        ID: <span className="font-medium text-slate-700">{leave.pr_employee_id}</span>
                                                     </div>
                                                 </td>
 
@@ -901,11 +995,25 @@ export default function LeaveRequestPage() {
                                                             {leave.pr_leave_duration}
                                                         </span>
                                                     )}
-                                                    {leave.pr_reason && (
-                                                        <div className="text-xs text-slate-500 italic mt-1 max-w-xs truncate" title={leave.pr_reason}>
-                                                            "{leave.pr_reason}"
-                                                        </div>
-                                                    )}
+                                                    {leave.pr_reason && (() => {
+                                                        const leavePrefix = (leave.pr_leave_name || '').trim();
+                                                        let cleanReason = String(leave.pr_reason).trim();
+                                                        if (leavePrefix && cleanReason.toLowerCase().startsWith(`${leavePrefix.toLowerCase()} - `)) {
+                                                            cleanReason = cleanReason.slice(leavePrefix.length + 3).trim();
+                                                        } else if (leavePrefix && cleanReason.toLowerCase().startsWith(`${leavePrefix.toLowerCase()}-`)) {
+                                                            cleanReason = cleanReason.slice(leavePrefix.length + 1).trim();
+                                                        }
+                                                        if (!cleanReason) return null;
+                                                        return (
+                                                            <div
+                                                                className="mt-1.5 w-full max-w-[260px] inline-flex flex-wrap items-start gap-1.5 bg-amber-50 border border-amber-200 text-amber-900 rounded-md px-2.5 py-1 text-xs font-medium shadow-2xs"
+                                                                title={cleanReason}
+                                                            >
+                                                                <span className="font-bold text-amber-700 shrink-0">Reason:</span>
+                                                                <span className="break-words min-w-0">{cleanReason}</span>
+                                                            </div>
+                                                        );
+                                                    })()}
                                                 </td>
 
                                                 {/* 4. Total Days */}
@@ -968,7 +1076,20 @@ export default function LeaveRequestPage() {
 
                                                 {/* 7. Created & Action By */}
                                                 <td className="px-4 py-3.5 border-r border-slate-200/80 align-top text-xs">
-                                                    <div className="text-xs text-slate-800 font-medium">By: {leave.pr_created_by || 'EMPLOYEE'}</div>
+                                                    <div className="text-xs text-slate-800 font-medium">
+                                                        By: {(() => {
+                                                            const empClean = [leave.pr_first_name, leave.pr_middle_name, leave.pr_last_name]
+                                                                .filter(Boolean)
+                                                                .filter((part, idx, arr) => idx === 0 || String(part).toLowerCase() !== String(arr[idx - 1]).toLowerCase())
+                                                                .join(' ')
+                                                                .trim();
+                                                            const createdBy = (leave.pr_created_by || '').trim();
+                                                            if (!createdBy || (empClean && createdBy.toLowerCase().includes(String(leave.pr_first_name || '').toLowerCase()))) {
+                                                                return empClean || createdBy || 'EMPLOYEE';
+                                                            }
+                                                            return createdBy;
+                                                        })()}
+                                                    </div>
                                                     <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">{formatDateTime(leave.pr_created_at)}</div>
                                                     {leave.pr_status !== 'PENDING' && (
                                                         <div className="mt-1.5 pt-1.5 border-t border-slate-200/80 text-[11px]">
@@ -996,6 +1117,13 @@ export default function LeaveRequestPage() {
                                                         <>
                                                             {isManagerOrAdmin && (
                                                                 <>
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => openEditLeaveModal(leave)}
+                                                                        className="px-3 py-1.5 text-xs font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors shadow-xs inline-flex items-center gap-1"
+                                                                    >
+                                                                        Edit
+                                                                    </button>
                                                                     <button
                                                                         type="button"
                                                                         onClick={() => setApprovalModalLeave(leave)}
@@ -1056,7 +1184,7 @@ export default function LeaveRequestPage() {
                                                     {getEmployeeDisplayName(leave)}
                                                 </div>
                                                 <div className="text-xs text-gray-500 font-mono">
-                                                    Code: {leave.pr_employee_code || leave.pr_employee_id}
+                                                    ID: {leave.pr_employee_id}
                                                 </div>
                                                 {(leave.pr_department_name || leave.pr_designation_name) && (
                                                     <div className="text-xs text-gray-600 mt-0.5">
@@ -1164,6 +1292,13 @@ export default function LeaveRequestPage() {
                                                     <>
                                                         <button
                                                             type="button"
+                                                            onClick={() => openEditLeaveModal(leave)}
+                                                            className="flex-1 px-3 py-2 text-xs font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors flex items-center justify-center gap-1 shadow-xs"
+                                                        >
+                                                            Edit
+                                                        </button>
+                                                        <button
+                                                            type="button"
                                                             onClick={() => setApprovalModalLeave(leave)}
                                                             className="flex-1 px-3 py-2 text-xs font-bold text-white bg-green-600 hover:bg-green-700 rounded-lg transition-colors flex items-center justify-center gap-1 shadow-xs"
                                                         >
@@ -1238,7 +1373,7 @@ export default function LeaveRequestPage() {
                                         {getEmployeeDisplayName(approvalModalLeave)}
                                     </div>
                                     <div className="text-xs text-gray-500 font-mono">
-                                        Code: <span className="font-semibold text-gray-800">{approvalModalLeave.pr_employee_code || approvalModalLeave.pr_employee_id}</span>
+                                        ID: <span className="font-semibold text-gray-800">{approvalModalLeave.pr_employee_id}</span>
                                         {approvalModalLeave.pr_department_name && ` • ${approvalModalLeave.pr_department_name}`}
                                         {approvalModalLeave.pr_designation_name && ` • ${approvalModalLeave.pr_designation_name}`}
                                     </div>
@@ -1390,6 +1525,147 @@ export default function LeaveRequestPage() {
                 </div>
             )}
 
+            {/* Edit Leave Request Modal (matching Mobile rules) */}
+            {editModalLeave && (
+                <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+                    <div className="bg-white rounded-2xl shadow-xl border border-gray-200 w-full max-w-md overflow-hidden">
+                        <div className="px-5 py-4 bg-blue-600 text-white flex items-center justify-between">
+                            <div>
+                                <h3 className="text-base font-bold">Edit Leave Request</h3>
+                                <p className="text-xs text-blue-100 mt-0.5">
+                                    {(editModalLeave as any).pr_employee_name || [editModalLeave.pr_first_name, editModalLeave.pr_last_name].filter(Boolean).join(' ') || `Employee #${editModalLeave.pr_employee_id}`} · Requested: {editModalLeave.pr_total_days} day(s) → Approving: {editComputedDays} day(s)
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => !editSaving && setEditModalLeave(null)}
+                                className="text-blue-100 hover:text-white text-lg font-bold p-1"
+                            >
+                                ✕
+                            </button>
+                        </div>
+
+                        <div className="p-5 space-y-4 text-sm">
+                            {/* Approve Days Stepper (Capped to requested days, supports 0.5 Half Day) */}
+                            <div className="bg-gray-50 border border-gray-200 rounded-xl p-3 flex items-center justify-between gap-3">
+                                <div>
+                                    <div className="text-xs font-bold text-gray-800">Approve Days</div>
+                                    <div className="text-[11px] text-gray-500">Adjust days (max {editWholeRequested})</div>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                    <button
+                                        type="button"
+                                        disabled={editComputedDays <= 0.5}
+                                        onClick={() => {
+                                            if (editComputedDays === 1 && editFromDate === editToDate) {
+                                                setEditDuration('Half Day (Forenoon)');
+                                            } else {
+                                                const nextDays = Math.max(1, Math.floor(editComputedDays) - 1);
+                                                setEditToDate(computeToDateForEditDays(editFromDate, nextDays));
+                                                setEditDuration('Full Day');
+                                            }
+                                        }}
+                                        className="w-8 h-8 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 font-bold disabled:opacity-40"
+                                    >
+                                        -
+                                    </button>
+                                    <span className="min-w-[48px] text-center text-xs font-bold text-gray-900 bg-white border border-gray-300 rounded-lg py-1.5 px-2">
+                                        {editComputedDays} d
+                                    </span>
+                                    <button
+                                        type="button"
+                                        disabled={editComputedDays >= editWholeRequested}
+                                        onClick={() => {
+                                            if (editComputedDays < 1) {
+                                                setEditDuration('Full Day');
+                                            } else {
+                                                const nextDays = Math.min(editWholeRequested, Math.max(1, Math.ceil(editComputedDays) + 1));
+                                                setEditToDate(computeToDateForEditDays(editFromDate, nextDays));
+                                                setEditDuration('Full Day');
+                                            }
+                                        }}
+                                        className="w-8 h-8 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 font-bold disabled:opacity-40"
+                                    >
+                                        +
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-3">
+                                <div>
+                                    <label className="block text-xs font-semibold text-gray-700 mb-1">From Date</label>
+                                    <input
+                                        type="date"
+                                        value={editFromDate}
+                                        onChange={(e) => {
+                                            const val = e.target.value;
+                                            if (computeEditDays(val, editToDate, editDuration) <= editWholeRequested || val > editFromDate) {
+                                                setEditFromDate(val);
+                                                if (val > editToDate) setEditToDate(val);
+                                            }
+                                        }}
+                                        className="w-full px-3 py-2 text-xs border border-gray-300 rounded-lg"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="block text-xs font-semibold text-gray-700 mb-1">To Date</label>
+                                    <input
+                                        type="date"
+                                        value={editToDate}
+                                        min={editFromDate}
+                                        onChange={(e) => {
+                                            const val = e.target.value;
+                                            if (computeEditDays(editFromDate, val, editDuration) <= editWholeRequested) {
+                                                setEditToDate(val);
+                                            }
+                                        }}
+                                        className="w-full px-3 py-2 text-xs border border-gray-300 rounded-lg"
+                                    />
+                                </div>
+                            </div>
+
+                            {editFromDate === editToDate && editComputedDays > 0 && (
+                                <div className="grid grid-cols-3 gap-2">
+                                    {(['Full Day', 'Half Day (Forenoon)', 'Half Day (Afternoon)'] as const).map((opt) => (
+                                        <button
+                                            key={opt}
+                                            type="button"
+                                            onClick={() => setEditDuration(opt)}
+                                            className={`py-2 px-2 text-xs font-semibold rounded-lg border transition-colors ${
+                                                editDuration === opt
+                                                    ? 'bg-blue-600 text-white border-blue-600'
+                                                    : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                                            }`}
+                                        >
+                                            {opt === 'Full Day' ? 'Full' : opt.includes('Forenoon') ? '1st Half' : '2nd Half'}
+                                        </button>
+                                    ))}
+                                </div>
+                            )}
+
+                            <div className="flex items-center justify-end gap-2 pt-2 border-t border-gray-100">
+                                <button
+                                    type="button"
+                                    disabled={editSaving || editComputedDays <= 0}
+                                    onClick={() => handleSaveEditedLeave(false)}
+                                    className="px-4 py-2 text-xs font-semibold text-gray-700 bg-white hover:bg-gray-100 border border-gray-300 rounded-lg disabled:opacity-50"
+                                >
+                                    Save Only
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={editSaving || editComputedDays <= 0}
+                                    onClick={() => handleSaveEditedLeave(true)}
+                                    className="px-4 py-2 text-xs font-bold text-white bg-green-600 hover:bg-green-700 rounded-lg disabled:opacity-50"
+                                >
+                                    {editSaving ? 'Saving...' : 'Save & Approve'}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            )}
+
             {/* ========================================================= */}
             {/* 2. REJECTION REMARKS MODAL */}
             {/* ========================================================= */}
@@ -1471,7 +1747,7 @@ export default function LeaveRequestPage() {
                                 <div>
                                     <h3 className="font-extrabold text-base">Employee Leave Entitlements</h3>
                                     <p className="text-xs text-purple-200">
-                                        {getEmployeeDisplayName(viewingEntitlementsEmp)} ({viewingEntitlementsEmp.pr_employee_code || viewingEntitlementsEmp.pr_employee_id})
+                                        {getEmployeeDisplayName(viewingEntitlementsEmp)} ({viewingEntitlementsEmp.pr_employee_id})
                                     </p>
                                 </div>
                             </div>
@@ -1603,7 +1879,7 @@ export default function LeaveRequestPage() {
                                             const id = String(emp.id || emp.pr_employee_id);
                                             return (
                                                 <option key={id} value={id}>
-                                                    {emp.pr_employee_code ? `[${emp.pr_employee_code}] ` : ''}
+                                                    {emp.pr_employee_id ? `[${emp.pr_employee_id}] ` : ''}
                                                     {getEmployeeDisplayName(emp)}
                                                     {emp.pr_department_name ? ` (${emp.pr_department_name})` : ''}
                                                 </option>
