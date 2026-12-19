@@ -1082,14 +1082,22 @@ export default function PayrollViewPage() {
                         toDate = `${month}-${String(lastDay).padStart(2, '0')}`;
                     }
                     if (fromDate && toDate) {
-                        const cId = result.data?.pr_company_id || '';
                         const attEmpId = result.data?.pr_employee_id || employeeId;
                         const attRes = await authenticatedFetch(
-                            `/api/attendance?employeeId=${encodeURIComponent(String(attEmpId))}&startDate=${fromDate}&endDate=${toDate}${cId ? `&companyId=${cId}` : ''}`
+                            `/api/attendance?employeeId=${encodeURIComponent(String(attEmpId))}&startDate=${fromDate}&endDate=${toDate}`
                         );
                         if (attRes.ok) {
                             const attJson = await attRes.json();
-                            const rows = Array.isArray(attJson) ? attJson : (attJson.records || attJson.data || attJson.attendance || []);
+                            let rows = Array.isArray(attJson) ? attJson : (attJson.records || attJson.data || attJson.attendance || []);
+                            if (rows.length === 0 && String(employeeId) !== String(attEmpId)) {
+                                const fallbackRes = await authenticatedFetch(
+                                    `/api/attendance?employeeId=${encodeURIComponent(String(employeeId))}&startDate=${fromDate}&endDate=${toDate}`
+                                );
+                                if (fallbackRes.ok) {
+                                    const fallbackJson = await fallbackRes.json();
+                                    rows = Array.isArray(fallbackJson) ? fallbackJson : (fallbackJson.records || fallbackJson.data || fallbackJson.attendance || []);
+                                }
+                            }
                             setDailyRecords(rows);
                         }
                     }

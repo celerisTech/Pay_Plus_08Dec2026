@@ -188,17 +188,44 @@ export async function POST(request: NextRequest) {
             const pdfDoc = generatePayrollPDF(fullData);
             const pdfBuffer = Buffer.from(pdfDoc.output('arraybuffer'));
             
-            const form = new FormData();
-            form.append('reqtype', 'fileupload');
-            form.append('fileToUpload', new Blob([pdfBuffer], { type: 'application/pdf' }), filename);
+            const customUploadUrl = process.env.PAYPLUS_PDF_UPLOAD_URL?.trim();
+            if (customUploadUrl) {
+              const form = new FormData();
+              form.append('file', new Blob([pdfBuffer], { type: 'application/pdf' }), filename);
+              form.append('companyId', String(record.pr_company_id || companyId || 'default'));
+              const uploadRes = await fetch(customUploadUrl, {
+                method: 'POST',
+                body: form,
+              });
+              const uploadText = await uploadRes.text();
+              let uploadJson: any = null;
+              try {
+                uploadJson = JSON.parse(uploadText);
+              } catch {
+                uploadJson = null;
+              }
+              if (uploadRes.ok && uploadJson?.url && String(uploadJson.url).startsWith('http')) {
+                docMediaUrl = String(uploadJson.url);
+              } else {
+                console.error('PAYPLUS_PDF_UPLOAD_URL failed:', {
+                  url: customUploadUrl,
+                  status: uploadRes.status,
+                  response: uploadText.slice(0, 500),
+                });
+              }
+            } else {
+              const form = new FormData();
+              form.append('reqtype', 'fileupload');
+              form.append('fileToUpload', new Blob([pdfBuffer], { type: 'application/pdf' }), filename);
 
-            const uploadRes = await fetch('https://catbox.moe/user/api.php', {
-              method: 'POST',
-              body: form,
-            });
-            const directUrl = (await uploadRes.text()).trim();
-            if (directUrl.startsWith('http')) {
-              docMediaUrl = directUrl;
+              const uploadRes = await fetch('https://catbox.moe/user/api.php', {
+                method: 'POST',
+                body: form,
+              });
+              const directUrl = (await uploadRes.text()).trim();
+              if (directUrl.startsWith('http')) {
+                docMediaUrl = directUrl;
+              }
             }
           }
         } catch (pdfErr: any) {
@@ -212,6 +239,7 @@ export async function POST(request: NextRequest) {
       }
 
       try {
+        console.log('Sending WhatsApp Salary Slip:', { empId, rawPhone, docMediaUrl });
         const res = await sendWhatsAppGeneralAlert({
           toMobileNumber: rawPhone,
           name: empName,
@@ -220,7 +248,9 @@ export async function POST(request: NextRequest) {
           contactNumber: fullCompanyPhone,
           documentUrl: docMediaUrl,
           documentFilename: filename,
+          sendAsNativeDocument: true,
         });
+        console.log('MSG91 WhatsApp Response:', res);
 
         if (res.success) {
           results.push({

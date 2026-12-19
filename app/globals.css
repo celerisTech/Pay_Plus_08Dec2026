@@ -921,7 +921,7 @@ input[data-search-input="true"]::placeholder {
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  padding: 10px 24px 14px 24px;
+  padding: 6px 24px 8px 24px;
   position: sticky;
   top: 0;
   z-index: 40;
@@ -1053,7 +1053,7 @@ input[data-search-input="true"]::placeholder {
    ========================================================================== */
 @media (max-width: 1280px) {
   .quick-actions-header-wrapper {
-    padding: 8px 12px 10px 12px;
+    padding: 6px 12px 6px 12px;
   }
 
   .quick-actions-capsule {
@@ -1075,7 +1075,7 @@ input[data-search-input="true"]::placeholder {
 
 @media (max-width: 1024px) {
   .quick-actions-header-wrapper {
-    padding: 8px 10px 10px 10px;
+    padding: 6px 10px 6px 10px;
   }
 
   .quick-actions-capsule {
@@ -1179,9 +1179,9 @@ input[data-search-input="true"]::placeholder {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  padding: 6px 10px;
-  border-radius: 12px;
+  gap: 2px;
+  padding: 4px 9px;
+  border-radius: 10px;
   background: #fff1f2;
   border: 1px solid #fecdd3;
   box-shadow: 0 2px 8px rgba(225, 29, 72, 0.08);
@@ -1190,7 +1190,7 @@ input[data-search-input="true"]::placeholder {
 .quick-actions-pending-row {
   display: flex;
   align-items: center;
-  line-height: 1.2;
+  line-height: 1.15;
 }
 
 .quick-actions-pending-link {
@@ -1198,12 +1198,12 @@ input[data-search-input="true"]::placeholder {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  font-size: 11.5px;
+  gap: 8px;
+  font-size: 11px;
   font-weight: 600;
   color: #1d4ed8;
   text-decoration: none;
-  padding: 1px 4px;
+  padding: 0 4px;
   border-radius: 6px;
   white-space: nowrap;
   transition: background-color 0.15s ease, color 0.15s ease;
@@ -1236,11 +1236,11 @@ input[data-search-input="true"]::placeholder {
 }
 
 .quick-actions-pending-count {
-  min-width: 20px;
-  height: 17px;
-  padding: 0 6px;
+  min-width: 18px;
+  height: 15px;
+  padding: 0 5px;
   border-radius: 9999px;
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 800;
   display: inline-flex;
   align-items: center;
@@ -1313,4 +1313,37 @@ input[data-search-input="true"]::placeholder {
     display: block !important;
     width: 100% !important;
   }
+}
+
+/* Keep MUI Autocomplete and TextField clean inside Shift Transfer pages */
+html body .shift-transfer-page *:focus,
+html body .shift-transfer-page *:focus-visible,
+html body .shift-transfer-history-page *:focus,
+html body .shift-transfer-history-page *:focus-visible {
+  outline: none !important;
+  outline-width: 0 !important;
+  outline-style: none !important;
+  outline-offset: 0 !important;
+  box-shadow: none !important;
+}
+
+html body .shift-transfer-page input,
+html body .shift-transfer-page input:focus,
+html body .shift-transfer-page input:focus-visible,
+html body .shift-transfer-history-page input,
+html body .shift-transfer-history-page input:focus,
+html body .shift-transfer-history-page input:focus-visible {
+  border: none !important;
+  -webkit-appearance: none !important;
+}
+
+html body .shift-transfer-page .MuiOutlinedInput-root.Mui-focused .MuiOutlinedInput-notchedOutline,
+html body .shift-transfer-history-page .MuiOutlinedInput-root.Mui-focused .MuiOutlinedInput-notchedOutline {
+  border-color: rgba(0, 0, 0, 0.23) !important;
+  border-width: 1px !important;
+}
+
+html body .shift-transfer-page .MuiInputLabel-root.Mui-focused,
+html body .shift-transfer-history-page .MuiInputLabel-root.Mui-focused {
+  color: rgba(0, 0, 0, 0.6) !important;
 }

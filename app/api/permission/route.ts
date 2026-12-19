@@ -3,10 +3,31 @@ import pool, { RowDataPacket, ResultSetHeader } from '@/lib/db';
 import { getEmployeeShiftForDate, shiftYMD, timeToMinutes } from '@/lib/shift-attendance';
 import { logActivity } from '@/lib/activity-logger';
 import { verifyAuth, checkPermission } from '../utils/auth';
-import { sqlEmployeeJoinOn } from '@/lib/utils/employeeSql';
 import { syncApprovedPermissionToAttendance } from '@/lib/permission-attendance-sync';
 
 export const dynamic = 'force-dynamic';
+
+/**
+ * Fetches a permission entry along with its resolved company ID using LEFT JOINs
+ * so records displayed by GET remain editable/deletable even if the employee link does not match.
+ */
+async function fetchPermissionEntryWithCompany(permissionId: number | string): Promise<RowDataPacket | null> {
+    const [rows] = await pool.query<RowDataPacket[]>(
+        `SELECT p.*, COALESCE(e_pk.pr_company_id, e_biz.pr_company_id, p.pr_company_id) as pr_company_id
+         FROM pr_permission_entry p
+         LEFT JOIN pr_employee_master e_pk
+           ON p.pr_employee_id = e_pk.id
+          AND (p.pr_company_id = e_pk.pr_company_id OR p.pr_company_id IS NULL OR e_pk.pr_company_id IS NULL)
+         LEFT JOIN pr_employee_master e_biz
+           ON e_pk.id IS NULL
+          AND p.pr_employee_id = e_biz.pr_employee_id
+          AND (p.pr_company_id = e_biz.pr_company_id OR p.pr_company_id IS NULL OR e_biz.pr_company_id IS NULL)
+         WHERE p.pr_permission_id = ?
+         LIMIT 1`,
+        [permissionId]
+    );
+    return rows.length > 0 ? rows[0] : null;
+}
 
 // GET - Fetch permissions with filters
 export async function GET(request: NextRequest) {
@@ -15,14 +36,23 @@ export async function GET(request: NextRequest) {
         if (!authenticated) {
             return NextResponse.json({ success: false, message: 'Unauthorized access' }, { status: 401 });
         }
-        const hasGlobalView =
-            (await checkPermission(user, 'PERMISSIONS', 'view')) ||
-            (await checkPermission(user, 'ATTENDANCE_RECORDS', 'view')) ||
-            (await checkPermission(user, 'MANUAL_ATTENDANCE', 'view')) ||
-            (await checkPermission(user, 'LEAVE_REQUEST', 'view'));
-        const hasSelfView =
-            (await checkPermission(user, 'MY_LEAVE', 'view')) ||
-            (await checkPermission(user, 'MY_LEAVE', 'create'));
+        let hasGlobalView = await checkPermission(user, 'PERMISSIONS', 'view');
+        if (!hasGlobalView) {
+            const [attRec, manualAtt, leaveReq] = await Promise.all([
+                checkPermission(user, 'ATTENDANCE_RECORDS', 'view'),
+                checkPermission(user, 'MANUAL_ATTENDANCE', 'view'),
+                checkPermission(user, 'LEAVE_REQUEST', 'view'),
+            ]);
+            hasGlobalView = attRec || manualAtt || leaveReq;
+        }
+        let hasSelfView = false;
+        if (!hasGlobalView) {
+            const [myLeaveView, myLeaveCreate] = await Promise.all([
+                checkPermission(user, 'MY_LEAVE', 'view'),
+                checkPermission(user, 'MY_LEAVE', 'create'),
+            ]);
+            hasSelfView = myLeaveView || myLeaveCreate;
+        }
         if (!hasGlobalView && !hasSelfView) {
             return NextResponse.json({ success: false, message: 'Permission denied' }, { status: 403 });
         }
@@ -48,23 +78,34 @@ export async function GET(request: NextRequest) {
         p.pr_reason,
         p.pr_permission_category_id,
         p.pr_status,
-        e.pr_first_name,
-        e.pr_middle_name,
-        e.pr_last_name,
-        e.pr_employee_code,
+        p.pr_approved_by,
+        p.pr_approved_at,
+        COALESCE(e_pk.pr_first_name, e_biz.pr_first_name) as pr_first_name,
+        COALESCE(e_pk.pr_middle_name, e_biz.pr_middle_name) as pr_middle_name,
+        COALESCE(e_pk.pr_last_name, e_biz.pr_last_name) as pr_last_name,
+        COALESCE(e_pk.pr_employee_code, e_biz.pr_employee_code) as pr_employee_code,
         c.pr_company_name,
         pm.pr_permission_name as pr_category_name
       FROM pr_permission_entry p
-      LEFT JOIN pr_employee_master e ON ${sqlEmployeeJoinOn('p', 'e', { preference: 'pk_first' })}
-      LEFT JOIN pr_company_master c ON e.pr_company_id = c.pr_company_id
+      LEFT JOIN pr_employee_master e_pk
+        ON p.pr_employee_id = e_pk.id
+       AND (p.pr_company_id = e_pk.pr_company_id OR p.pr_company_id IS NULL OR e_pk.pr_company_id IS NULL)
+      LEFT JOIN pr_employee_master e_biz
+        ON e_pk.id IS NULL
+       AND p.pr_employee_id = e_biz.pr_employee_id
+       AND (p.pr_company_id = e_biz.pr_company_id OR p.pr_company_id IS NULL OR e_biz.pr_company_id IS NULL)
+      LEFT JOIN pr_company_master c ON COALESCE(e_pk.pr_company_id, e_biz.pr_company_id) = c.pr_company_id
       LEFT JOIN pr_permission_master pm ON p.pr_permission_category_id = pm.pr_permission_id
-      WHERE (e.pr_employee_type IS NULL OR e.pr_employee_type != 'DRIVER')
+      WHERE (
+        COALESCE(e_pk.pr_employee_type, e_biz.pr_employee_type) IS NULL
+        OR COALESCE(e_pk.pr_employee_type, e_biz.pr_employee_type) != 'DRIVER'
+      )
     `;
-        const params: any[] = [];
+        const params: Array<string | number> = [];
 
         if (companyId) {
-            query += ' AND e.pr_company_id = ?';
-            params.push(companyId);
+            query += ' AND (e_pk.pr_company_id = ? OR (e_pk.id IS NULL AND e_biz.pr_company_id = ?))';
+            params.push(companyId, companyId);
         }
 
         if (employeeId) {
@@ -73,8 +114,8 @@ export async function GET(request: NextRequest) {
         }
 
         if (departmentId) {
-            query += ' AND e.pr_department_id = ?';
-            params.push(departmentId);
+            query += ' AND (e_pk.pr_department_id = ? OR (e_pk.id IS NULL AND e_biz.pr_department_id = ?))';
+            params.push(departmentId, departmentId);
         }
 
         if (status) {
@@ -94,11 +135,7 @@ export async function GET(request: NextRequest) {
 
         query += ' ORDER BY p.pr_date DESC, p.pr_created_at DESC';
 
-        console.log('Fetching permissions with query:', query);
-        console.log('Parameters:', params);
-
         const [rows] = await pool.query<RowDataPacket[]>(query, params);
-        console.log(`Fetched ${rows.length} permission records`);
 
         const res = NextResponse.json({ success: true, data: rows });
         res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
@@ -350,7 +387,25 @@ export async function POST(request: NextRequest) {
 export async function PUT(request: NextRequest) {
     try {
         const body = await request.json();
-        const { pr_permission_id, pr_status, pr_reason, pr_from_time, pr_to_time, pr_duration_minutes, pr_date, pr_permission_category_id } = body;
+        const {
+            pr_permission_id,
+            pr_status,
+            pr_reason,
+            pr_rejection_reason,
+            pr_from_time,
+            pr_to_time,
+            pr_duration_minutes,
+            pr_date,
+            pr_permission_category_id
+        } = body;
+
+        const normalizedStatus = pr_status ? String(pr_status).toUpperCase() : undefined;
+        if (normalizedStatus && !['PENDING', 'APPROVED', 'REJECTED'].includes(normalizedStatus)) {
+            return NextResponse.json(
+                { success: false, message: 'Invalid permission status' },
+                { status: 400 }
+            );
+        }
 
         if (!pr_permission_id) {
             return NextResponse.json(
@@ -367,11 +422,7 @@ export async function PUT(request: NextRequest) {
             return NextResponse.json({ success: false, message: 'Permission denied' }, { status: 403 });
         }
 
-        const [oldRows] = await pool.query<RowDataPacket[]>(
-            `SELECT p.*, e.pr_company_id FROM pr_permission_entry p JOIN pr_employee_master e ON ${sqlEmployeeJoinOn('p', 'e', { preference: 'pk_first' })} WHERE p.pr_permission_id = ?`, 
-            [pr_permission_id]
-        );
-        const oldData = oldRows.length > 0 ? oldRows[0] : null;
+        const oldData = await fetchPermissionEntryWithCompany(pr_permission_id);
 
         if (!oldData) {
             return NextResponse.json(
@@ -391,14 +442,11 @@ export async function PUT(request: NextRequest) {
             
             // If the permission starts between Midnight (0) and 12:00 PM (720)
             if (reqFromMins >= 0 && reqFromMins <= 720) {
-                // Determine the previous calendar date
-                const reqDateObj = new Date(targetDate);
-                reqDateObj.setDate(reqDateObj.getDate() - 1);
-                
-                // Keep local timezone YYYY-MM-DD
-                const prevDateStr = new Date(reqDateObj.getTime() - (reqDateObj.getTimezoneOffset() * 60000))
-                    .toISOString()
-                    .split('T')[0];
+                // Determine the previous calendar date without local-timezone drift
+                const cleanTargetDate = typeof targetDate === 'string'
+                    ? targetDate.split('T')[0]
+                    : new Date(targetDate).toISOString().split('T')[0];
+                const prevDateStr = shiftYMD(cleanTargetDate, -1);
                 
                 // Check if they were scheduled for a cross-midnight shift on the previous day
                 const prevShift = await getEmployeeShiftForDate(targetEmployeeId, prevDateStr);
@@ -423,7 +471,7 @@ export async function PUT(request: NextRequest) {
         }
 
         // --- OVERLAPPING TIMINGS VALIDATION ---
-        const statusToCheck = pr_status || oldData.pr_status;
+        const statusToCheck = normalizedStatus || oldData.pr_status;
         const targetToTime = pr_to_time || oldData.pr_to_time;
         if (statusToCheck !== 'REJECTED' && targetFromTime && targetToTime) {
             const resolvedDateStr = typeof resolvedDate === 'string' ? resolvedDate.split('T')[0] : resolvedDate;
@@ -456,7 +504,7 @@ export async function PUT(request: NextRequest) {
         const durationToCheck = pr_duration_minutes !== undefined ? pr_duration_minutes : oldData.pr_duration_minutes;
         const dateToCheck = resolvedDate ? (typeof resolvedDate === 'string' ? resolvedDate.split('T')[0] : resolvedDate) : oldData.pr_date;
         
-        if (categoryIdToCheck) {
+        if (statusToCheck !== 'REJECTED' && categoryIdToCheck) {
             // Get Category Limits
             const [limits] = await pool.query<RowDataPacket[]>(
                 'SELECT pr_max_minutes_per_month, pr_max_count_per_month FROM pr_permission_master WHERE pr_permission_id = ? AND pr_is_active = 1',
@@ -512,15 +560,39 @@ export async function PUT(request: NextRequest) {
         }
 
         const updates: string[] = [];
-        const params: any[] = [];
+        const params: unknown[] = [];
 
-        if (pr_status) {
+        if (normalizedStatus) {
             updates.push('pr_status = ?');
-            params.push(pr_status);
+            params.push(normalizedStatus);
+
+            if (normalizedStatus === 'APPROVED' || normalizedStatus === 'REJECTED') {
+                const parsedApproverId =
+                    authenticated && user?.userId !== undefined && user?.userId !== null && !Number.isNaN(Number(user.userId))
+                        ? Number(user.userId)
+                        : null;
+                updates.push('pr_approved_by = ?', 'pr_approved_at = NOW()');
+                params.push(parsedApproverId);
+            } else {
+                updates.push('pr_approved_by = NULL', 'pr_approved_at = NULL');
+            }
         }
-        if (pr_reason !== undefined) {
+
+        const trimmedRejectionReason =
+            typeof pr_rejection_reason === 'string' ? pr_rejection_reason.trim() : '';
+        let resolvedReason: string | undefined = pr_reason;
+        if (normalizedStatus === 'REJECTED' && trimmedRejectionReason) {
+            const baseReason = (resolvedReason !== undefined ? String(resolvedReason) : String(oldData.pr_reason || ''))
+                .replace(/\s*\[Rejection Reason:[^\]]*\]/g, '')
+                .trim();
+            resolvedReason = baseReason
+                ? `${baseReason} [Rejection Reason: ${trimmedRejectionReason}]`
+                : `[Rejection Reason: ${trimmedRejectionReason}]`;
+        }
+
+        if (resolvedReason !== undefined) {
             updates.push('pr_reason = ?');
-            params.push(pr_reason);
+            params.push(resolvedReason);
         }
         if (pr_from_time) {
             updates.push('pr_from_time = ?');
@@ -557,11 +629,7 @@ export async function PUT(request: NextRequest) {
             params
         );
 
-        const [newRows] = await pool.query<RowDataPacket[]>(
-            `SELECT p.*, e.pr_company_id FROM pr_permission_entry p JOIN pr_employee_master e ON ${sqlEmployeeJoinOn('p', 'e', { preference: 'pk_first' })} WHERE p.pr_permission_id = ?`, 
-            [pr_permission_id]
-        );
-        const newData = newRows.length > 0 ? newRows[0] : null;
+        const newData = await fetchPermissionEntryWithCompany(pr_permission_id);
 
         if (oldData && newData) {
             await logActivity(
@@ -600,10 +668,10 @@ export async function PUT(request: NextRequest) {
         res.headers.set('Pragma', 'no-cache');
         res.headers.set('Expires', '0');
         return res;
-    } catch (error: any) {
+    } catch (error: unknown) {
         console.error('Error updating permission:', error);
         const res = NextResponse.json(
-            { success: false, message: error.message },
+            { success: false, message: 'Failed to update permission' },
             { status: 500 }
         );
         res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
@@ -634,11 +702,7 @@ export async function DELETE(request: NextRequest) {
             return NextResponse.json({ success: false, message: 'Permission denied' }, { status: 403 });
         }
 
-        const [oldRows] = await pool.query<RowDataPacket[]>(
-            `SELECT p.*, e.pr_company_id FROM pr_permission_entry p JOIN pr_employee_master e ON ${sqlEmployeeJoinOn('p', 'e', { preference: 'pk_first' })} WHERE p.pr_permission_id = ?`, 
-            [permissionId]
-        );
-        const oldData = oldRows.length > 0 ? oldRows[0] : null;
+        const oldData = await fetchPermissionEntryWithCompany(permissionId);
 
         await pool.query('DELETE FROM pr_permission_entry WHERE pr_permission_id = ?', [permissionId]);
 

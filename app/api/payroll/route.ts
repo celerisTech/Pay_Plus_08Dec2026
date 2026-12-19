@@ -71,14 +71,14 @@ export async function GET(request: Request) {
 
         if (enforceLockedOnly && Array.isArray(history) && history.length > 0) {
             try {
-                const lockConds: string[] = ['pr_is_locked = 1'];
+                const lockConds: string[] = ['is_locked = 1'];
                 const lockParams: any[] = [];
                 if (employeeId) {
-                    lockConds.push('pr_employee_id = ?');
+                    lockConds.push('employee_id = ?');
                     lockParams.push(parseInt(employeeId));
                 }
                 if (payrollMonth) {
-                    lockConds.push('pr_payroll_month = ?');
+                    lockConds.push('payroll_month = ?');
                     lockParams.push(payrollMonth);
                 }
                 if (companyIdParam) {
@@ -86,7 +86,7 @@ export async function GET(request: Request) {
                     lockParams.push(parseInt(companyIdParam));
                 }
                 const [lockedRows]: any = await pool.query(
-                    `SELECT pr_employee_id, pr_payroll_month, pr_payroll_id FROM pr_salary_preparation WHERE ${lockConds.join(' AND ')}`,
+                    `SELECT employee_id AS pr_employee_id, payroll_month AS pr_payroll_month, pr_payroll_id FROM pr_salary_preparation WHERE ${lockConds.join(' AND ')}`,
                     lockParams
                 );
                 const lockedKeys = new Set<string>();

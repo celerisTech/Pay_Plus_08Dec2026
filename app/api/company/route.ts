@@ -7,6 +7,7 @@ import { getDbConfig } from '@/lib/db-config';
 import { parseCompanyWritePayload, toNullableString, toNullableBoolInt } from '@/lib/payload-parsers';
 import { normalizeHolidayDateStr, parseAutoSundayHistory } from '@/lib/holiday-utils';
 import { logActivity } from '@/lib/activity-logger';
+import { ensureOnce } from '@/lib/ensure-once';
 import { parseExportFormats, serializeExportFormats } from '@/lib/export-formats';
 import { parseCompanySalaryComponentsConfig, serializeCompanySalaryComponentsConfig, validateCompanySalaryComponentsConfig } from '@/lib/salary-components-config';
 import { normalizeCompanyDeviceAccess } from '@/lib/device-access';
@@ -15,27 +16,31 @@ export const dynamic = 'force-dynamic';
 
 async function ensureCompanyTanCol(db: typeof pool) {
     try {
-        const [cols] = await db.query<RowDataPacket[]>(
-            `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
-             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'pr_company_master' AND COLUMN_NAME = 'pr_tan_number'
-             LIMIT 1`
-        );
-        if (cols.length === 0) {
-            await db.query(`ALTER TABLE pr_company_master ADD COLUMN pr_tan_number VARCHAR(20) NULL DEFAULT NULL`);
-        }
+        await ensureOnce('pr_company_master:pr_tan_number', async () => {
+            const [cols] = await db.query<RowDataPacket[]>(
+                `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'pr_company_master' AND COLUMN_NAME = 'pr_tan_number'
+                 LIMIT 1`
+            );
+            if (cols.length === 0) {
+                await db.query(`ALTER TABLE pr_company_master ADD COLUMN pr_tan_number VARCHAR(20) NULL DEFAULT NULL`);
+            }
+        });
     } catch {}
 }
 
 async function ensureCompanyExportFormatsCol(db: typeof pool) {
     try {
-        const [cols] = await db.query<RowDataPacket[]>(
-            `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
-             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'pr_company_master' AND COLUMN_NAME = 'pr_export_formats'
-             LIMIT 1`
-        );
-        if (cols.length === 0) {
-            await db.query(`ALTER TABLE pr_company_master ADD COLUMN pr_export_formats TEXT NULL DEFAULT NULL`);
-        }
+        await ensureOnce('pr_company_master:pr_export_formats', async () => {
+            const [cols] = await db.query<RowDataPacket[]>(
+                `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'pr_company_master' AND COLUMN_NAME = 'pr_export_formats'
+                 LIMIT 1`
+            );
+            if (cols.length === 0) {
+                await db.query(`ALTER TABLE pr_company_master ADD COLUMN pr_export_formats TEXT NULL DEFAULT NULL`);
+            }
+        });
     } catch {}
 }
 

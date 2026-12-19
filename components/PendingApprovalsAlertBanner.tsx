@@ -31,13 +31,15 @@ export default function PendingApprovalsAlertBanner() {
             navigateToRequest('/leave-request?status=PENDING');
         } else if (counts.passwordRequests > 0) {
             navigateToRequest('/user?status=password_pending');
+        } else if (counts.permissionRequests > 0) {
+            navigateToRequest('/permissions?status=PENDING');
         } else {
             navigateToRequest('/leave-request?status=PENDING');
         }
     };
 
     return (
-        <div className="shrink-0 bg-white px-6 pt-3 pb-2 transition-all">
+        <div className="shrink-0 bg-white px-6 pt-2 pb-1 transition-all">
             <div
                 className="w-full bg-[#FFF1F2] border border-[#FECDD3] rounded-2xl px-4 sm:px-5 py-3 shadow-xs flex flex-wrap lg:flex-nowrap items-center justify-between gap-3 text-gray-900"
                 style={{ fontFamily: 'inherit' }}
@@ -147,6 +149,47 @@ export default function PendingApprovalsAlertBanner() {
                         </span>
                         <span className="text-xs sm:text-sm font-semibold text-gray-800">
                             Password Change Request{counts.passwordRequests !== 1 ? 's' : ''}
+                        </span>
+                        <svg
+                            className="w-3.5 h-3.5 text-gray-400 group-hover:text-gray-600 transition-transform group-hover:translate-x-0.5"
+                            fill="none"
+                            stroke="currentColor"
+                            viewBox="0 0 24 24"
+                        >
+                            <path
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                strokeWidth="2.5"
+                                d="M9 5l7 7-7 7"
+                            />
+                        </svg>
+                    </button>
+
+                    {/* 3. Permission Requests Card */}
+                    <button
+                        type="button"
+                        onClick={() => navigateToRequest('/permissions?status=PENDING')}
+                        className="group bg-white hover:bg-blue-50/50 border border-gray-200/90 hover:border-blue-400 rounded-xl px-3.5 py-2 flex items-center gap-2 shadow-xs transition-all cursor-pointer active:scale-98"
+                        title="View and approve permission requests"
+                    >
+                        <svg
+                            className="w-4 h-4 text-blue-600 shrink-0"
+                            fill="none"
+                            stroke="currentColor"
+                            viewBox="0 0 24 24"
+                        >
+                            <path
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                strokeWidth="2"
+                                d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"
+                            />
+                        </svg>
+                        <span className="text-xs sm:text-sm font-bold text-gray-900">
+                            {counts.permissionRequests}
+                        </span>
+                        <span className="text-xs sm:text-sm font-semibold text-gray-800">
+                            Permission Request{counts.permissionRequests !== 1 ? 's' : ''}
                         </span>
                         <svg
                             className="w-3.5 h-3.5 text-gray-400 group-hover:text-gray-600 transition-transform group-hover:translate-x-0.5"

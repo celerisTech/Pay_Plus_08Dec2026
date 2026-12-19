@@ -988,18 +988,20 @@ export async function findCompaniesByMobileOrUsername(identifier: string): Promi
             }
         };
         try {
-            // Only associate a mobile number when a single distinct account owns that username
+            // Only associate a mobile number when identifier looks like a username (not already pure digits)
             let associatedMobile = '';
-            try {
-                const [uRows]: any = await conn.query(
-                    'SELECT DISTINCT mobile FROM payroll_users WHERE LOWER(username) = LOWER(?) AND mobile IS NOT NULL AND mobile != "" LIMIT 2',
-                    [trimmed]
-                );
-                if (uRows && uRows.length === 1 && uRows[0].mobile) {
-                    const uDigits = uRows[0].mobile.replace(/[\s\-\+]/g, '');
-                    associatedMobile = uDigits.length >= 10 ? uDigits.slice(-10) : uDigits;
-                }
-            } catch { }
+            if (!/^\d{7,}$/.test(digits)) {
+                try {
+                    const [uRows]: any = await conn.query(
+                        'SELECT DISTINCT mobile FROM payroll_users WHERE LOWER(username) = LOWER(?) AND mobile IS NOT NULL AND mobile != "" LIMIT 2',
+                        [trimmed]
+                    );
+                    if (uRows && uRows.length === 1 && uRows[0].mobile) {
+                        const uDigits = uRows[0].mobile.replace(/[\s\-\+]/g, '');
+                        associatedMobile = uDigits.length >= 10 ? uDigits.slice(-10) : uDigits;
+                    }
+                } catch { }
+            }
 
             const query = `
                 SELECT DISTINCT 

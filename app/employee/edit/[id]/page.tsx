@@ -10,9 +10,11 @@ import { authenticatedFetch } from "@/app/utils/authHelper";
 import { clearApiCache, fetchWithCache, getCachedData } from "@/lib/apiCache";
 import { parseJsonSafely } from "@/lib/safeJson";
 import { formatEmployeeName } from "@/lib/utils/employeeFilter";
+import { getEmployeeMasterReturnUrl } from "@/lib/utils/employeeListState";
 import { SalaryStructureForm, SalaryStructureFormHandle } from '@/components/SalaryStructureForm';
 import { LeaveCheckboxDropdown } from '@/components/LeaveCheckboxDropdown';
 import { EmployeeBottomActionBar } from '@/components/EmployeeBottomActionBar';
+import { ScanFace, Camera, ShieldCheck, Clock, Trash2 } from 'lucide-react';
 import {
     lookupPincode,
     INDIAN_STATES,
@@ -89,6 +91,54 @@ export default function EditEmployeePage() {
     const [viewMode, setViewMode] = useState<'steps' | 'scroll'>('steps');
     const isClickScrolling = useRef(false);
     const [todayStr, setTodayStr] = useState('');
+
+    // Face Templates & Biometric Enrolment State
+    const [faceTemplates, setFaceTemplates] = useState<any[]>([]);
+    const [isDeletingFace, setIsDeletingFace] = useState(false);
+    const [showDeleteFaceModal, setShowDeleteFaceModal] = useState(false);
+    const [targetDeleteTemplateId, setTargetDeleteTemplateId] = useState<string | null>(null);
+
+    const fetchFaceTemplates = useCallback((empId: string) => {
+        authenticatedFetch(`/api/face-templates?employee_id=${encodeURIComponent(empId)}`)
+            .then((res) => res.json())
+            .then((res) => {
+                if (res?.data && Array.isArray(res.data)) {
+                    setFaceTemplates(res.data);
+                }
+            })
+            .catch((err) => console.error('Error fetching face templates:', err));
+    }, []);
+
+    const handleDeleteFaceTemplates = async (singleTemplateId?: string) => {
+        setIsDeletingFace(true);
+        try {
+            const empIdOrPrId = employee?.pr_employee_id || id || '';
+            const url = singleTemplateId
+                ? `/api/face-templates?template_id=${encodeURIComponent(singleTemplateId)}`
+                : `/api/face-templates?employee_id=${encodeURIComponent(empIdOrPrId)}`;
+
+            const res = await authenticatedFetch(url, { method: 'DELETE' });
+            const result = await res.json();
+
+            if (res.ok && result.success) {
+                clearApiCache('/api/employee');
+                if (singleTemplateId) {
+                    setFaceTemplates(prev => prev.filter(t => t.template_id !== singleTemplateId));
+                } else {
+                    setFaceTemplates([]);
+                }
+            } else {
+                await showAlert(result.message || 'Failed to delete face templates', 'error');
+            }
+        } catch (err: any) {
+            console.error('Error deleting face templates:', err);
+            await showAlert('Error deleting face templates', 'error');
+        } finally {
+            setIsDeletingFace(false);
+            setShowDeleteFaceModal(false);
+            setTargetDeleteTemplateId(null);
+        }
+    };
 
     useEffect(() => {
         setTodayStr(getTodayISODate());
@@ -929,9 +979,14 @@ export default function EditEmployeePage() {
 
                 // Load historical tables in background without blocking initial page display
                 fetchTransferHistory(employeeId);
+                if (Array.isArray(data.faceTemplates)) {
+                    setFaceTemplates(data.faceTemplates);
+                } else {
+                    fetchFaceTemplates(employeeId);
+                }
             } else {
                 await showAlert("Failed to load employee data", "error");
-                router.push('/import?module=employee');
+                router.push(getEmployeeMasterReturnUrl());
             }
         } catch (error) {
             console.error(error);
@@ -3351,7 +3406,7 @@ export default function EditEmployeePage() {
                 }
                 if (redirect) {
                     await showAlert('Employee updated successfully!', 'success');
-                    router.push('/import?module=employee');
+                    router.push(getEmployeeMasterReturnUrl());
                 } else if (showSuccessAlert) {
                     if (isOtUpdate) {
                         if (result.warning) {
@@ -3427,7 +3482,7 @@ export default function EditEmployeePage() {
         }
     };
 
-    const steps = ['Personal Info', 'Address', 'Qualifications', 'Experience', 'Documents', 'Bank Details', 'Salary Details'];
+    const steps = ['Personal Info', 'Address', 'Qualifications', 'Experience', 'Documents', 'Bank Details', 'Salary Details', 'Face Templates'];
 
     if (loading) {
         return <div className="p-8 text-center text-gray-600">Loading employee details...</div>;
@@ -3442,7 +3497,7 @@ export default function EditEmployeePage() {
                     </div>
                     <h2 className="text-2xl font-bold text-gray-800 mb-2">Access Denied</h2>
                     <p className="text-gray-600 mb-6">You do not have permission to edit employees.</p>
-                    <button onClick={() => router.push('/import?module=employee')} className="bg-purple-600 text-white px-6 py-2 rounded-lg font-medium hover:bg-purple-700 transition-colors">
+                    <button onClick={() => router.push(getEmployeeMasterReturnUrl())} className="bg-purple-600 text-white px-6 py-2 rounded-lg font-medium hover:bg-purple-700 transition-colors">
                         Go Back
                     </button>
                 </div>
@@ -3459,7 +3514,7 @@ export default function EditEmployeePage() {
                     <h1 className="text-xl sm:text-2xl font-extrabold text-gray-900 tracking-tight flex items-center gap-2">
                         <button
                             type="button"
-                            onClick={() => router.push('/import?module=employee')}
+                            onClick={() => router.push(getEmployeeMasterReturnUrl())}
                             className="p-1 rounded text-gray-600 hover:text-gray-900 hover:bg-gray-100 transition-colors"
                             title="Back to List"
                         >
@@ -5338,6 +5393,146 @@ export default function EditEmployeePage() {
                         </div>
                     </div>
                 </div>
+
+                {/* STEP 8: Face Templates & Biometric Enrolment */}
+                <div id="edit-step-7" className={`bg-white border border-gray-300 shadow-sm rounded-lg overflow-hidden ${viewMode === 'steps' && currentStep !== 7 ? 'hidden' : ''}`}>
+                    <div className="bg-gray-100 px-3.5 py-2 border-b border-gray-300 flex items-center justify-between flex-wrap gap-2">
+                        <div className="flex items-center gap-1.5">
+                            <ScanFace className="w-4 h-4 text-purple-700" />
+                            <h2 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-gray-800">8. Face Templates &amp; Biometric Enrolment</h2>
+                        </div>
+                        {faceTemplates.length > 0 && (
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setTargetDeleteTemplateId(null);
+                                    setShowDeleteFaceModal(true);
+                                }}
+                                className="px-3 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-xs font-bold transition-colors flex items-center gap-1 shadow-xs cursor-pointer"
+                            >
+                                <Trash2 size={13} /> Clear / Delete All Face Templates
+                            </button>
+                        )}
+                    </div>
+
+                    <div className="p-4 space-y-4">
+                        {/* Status Summary Cards */}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3">
+                            <div className="p-3 bg-gray-50 border border-gray-200 rounded-lg flex items-center gap-3">
+                                <div className={`p-2.5 rounded-full ${faceTemplates.length > 0 ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>
+                                    <ScanFace className="w-5 h-5" />
+                                </div>
+                                <div>
+                                    <div className="text-[11px] font-bold text-gray-500 uppercase">Enrollment Status</div>
+                                    <div className={`text-sm font-bold ${faceTemplates.length > 0 ? 'text-emerald-700' : 'text-amber-700'}`}>
+                                        {faceTemplates.length > 0 ? '✓ Enrolled' : 'Not Enrolled'}
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div className="p-3 bg-gray-50 border border-gray-200 rounded-lg flex items-center gap-3">
+                                <div className="p-2.5 rounded-full bg-blue-100 text-blue-700">
+                                    <Camera className="w-5 h-5" />
+                                </div>
+                                <div>
+                                    <div className="text-[11px] font-bold text-gray-500 uppercase">Captured Face Poses</div>
+                                    <div className="text-sm font-bold text-gray-900">
+                                        {faceTemplates.length} Poses Stored
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div className="p-3 bg-gray-50 border border-gray-200 rounded-lg flex items-center gap-3">
+                                <div className="p-2.5 rounded-full bg-purple-100 text-purple-700">
+                                    <ShieldCheck className="w-5 h-5" />
+                                </div>
+                                <div>
+                                    <div className="text-[11px] font-bold text-gray-500 uppercase">Model Architecture</div>
+                                    <div className="text-xs font-bold text-gray-900">
+                                        {faceTemplates[0]?.model_version || 'ArcFace 512-d'}
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div className="p-3 bg-gray-50 border border-gray-200 rounded-lg flex items-center gap-3">
+                                <div className="p-2.5 rounded-full bg-indigo-100 text-indigo-700">
+                                    <Clock className="w-5 h-5" />
+                                </div>
+                                <div>
+                                    <div className="text-[11px] font-bold text-gray-500 uppercase">Last Enrolled Date</div>
+                                    <div className="text-xs font-bold text-gray-900">
+                                        {faceTemplates[0]?.created_at ? formatDateForDisplay(faceTemplates[0].created_at) : '-'}
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        {/* Face Poses List Table */}
+                        {faceTemplates.length === 0 ? (
+                            <div className="p-6 bg-gray-50 border border-dashed border-gray-300 rounded-lg text-center">
+                                <ScanFace className="w-10 h-10 text-gray-400 mx-auto mb-2" />
+                                <p className="text-sm font-bold text-gray-700 mb-1">No Face Templates Found</p>
+                                <p className="text-xs text-gray-500">This employee does not have face templates enrolled in the biometric system yet.</p>
+                            </div>
+                        ) : (
+                            <div className="border border-gray-300 rounded-lg overflow-hidden">
+                                <div className="bg-gray-100 px-3.5 py-2 border-b border-gray-300 flex justify-between items-center">
+                                    <h4 className="text-xs font-bold text-gray-800 uppercase">Enrolled Face Poses ({faceTemplates.length})</h4>
+                                </div>
+                                <div className="overflow-x-auto">
+                                    <table className="w-full text-left text-xs border-collapse">
+                                        <thead className="bg-gray-50 text-gray-700 uppercase font-bold border-b border-gray-300">
+                                            <tr>
+                                                <th className="px-3.5 py-2 border-r border-gray-300">Pose Label</th>
+                                                <th className="px-3.5 py-2 border-r border-gray-300">Template ID</th>
+                                                <th className="px-3.5 py-2 border-r border-gray-300 text-center">Quality Score</th>
+                                                <th className="px-3.5 py-2 border-r border-gray-300">Model Version</th>
+                                                <th className="px-3.5 py-2 border-r border-gray-300">Captured At</th>
+                                                <th className="px-3.5 py-2 text-center">Action</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-gray-200 font-medium">
+                                            {faceTemplates.map((ft: any, idx: number) => (
+                                                <tr key={ft.template_id || idx} className="hover:bg-gray-50">
+                                                    <td className="px-3.5 py-2 border-r border-gray-300 font-bold text-gray-900 uppercase">
+                                                        <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200">
+                                                            <Camera size={12} /> {ft.pose_label || `Pose #${idx + 1}`}
+                                                        </span>
+                                                    </td>
+                                                    <td className="px-3.5 py-2 border-r border-gray-300 font-mono text-[11px] text-gray-600">
+                                                        {ft.template_id}
+                                                    </td>
+                                                    <td className="px-3.5 py-2 border-r border-gray-300 text-center font-bold text-gray-800">
+                                                        {ft.quality_score != null ? `${(ft.quality_score * (ft.quality_score <= 1 ? 100 : 1)).toFixed(1)}%` : 'Pass'}
+                                                    </td>
+                                                    <td className="px-3.5 py-2 border-r border-gray-300 text-gray-700">
+                                                        {ft.model_version || 'ArcFace'}
+                                                    </td>
+                                                    <td className="px-3.5 py-2 border-r border-gray-300 text-gray-700">
+                                                        {formatDateForDisplay(ft.created_at) || '-'}
+                                                    </td>
+                                                    <td className="px-3.5 py-2 text-center">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                                setTargetDeleteTemplateId(ft.template_id);
+                                                                setShowDeleteFaceModal(true);
+                                                            }}
+                                                            className="px-2 py-1 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded text-xs font-bold transition-colors inline-flex items-center gap-1 cursor-pointer"
+                                                            title="Delete this single pose template"
+                                                        >
+                                                            <Trash2 size={12} /> Delete
+                                                        </button>
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                </div>
             </div>
 
             {/* Submit & Step Navigation Action Bar - Fixed Above Footer */}
@@ -5345,7 +5540,7 @@ export default function EditEmployeePage() {
                 <button
                     type="button"
                     data-enter-skip="true"
-                    onClick={() => router.push('/import?module=employee')}
+                    onClick={() => router.push(getEmployeeMasterReturnUrl())}
                     className="px-4 sm:px-5 py-2 bg-gray-100 text-gray-700 rounded-lg font-semibold hover:bg-gray-200 transition-all text-xs sm:text-sm cursor-pointer shrink-0"
                 >
                     Cancel
@@ -6265,6 +6460,63 @@ export default function EditEmployeePage() {
                                 </button>
                             </div>
                         </form>
+                    </div>
+                </div>
+            )}
+            {/* Delete Face Confirmation Modal */}
+            {showDeleteFaceModal && (
+                <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
+                    <div className="bg-white rounded-lg border border-gray-300 shadow-2xl max-w-md w-full p-5 space-y-4 animate-in zoom-in-95 duration-150">
+                        <div className="flex items-center gap-3 text-red-600">
+                            <div className="p-3 bg-red-100 rounded-full">
+                                <Trash2 className="w-6 h-6" />
+                            </div>
+                            <div>
+                                <h3 className="text-base font-extrabold text-gray-900">
+                                    {targetDeleteTemplateId ? 'Delete Face Pose Template?' : 'Delete All Face Templates?'}
+                                </h3>
+                                <p className="text-xs text-gray-500">This action cannot be undone.</p>
+                            </div>
+                        </div>
+
+                        <div className="bg-amber-50 border border-amber-200 rounded p-3 text-xs text-amber-800 font-medium">
+                            {targetDeleteTemplateId ? (
+                                <span>Are you sure you want to delete this face pose template for <strong>{formatEmployeeName(ensureString(employee.pr_first_name), ensureString(employee.pr_middle_name), ensureString(employee.pr_last_name))}</strong>?</span>
+                            ) : (
+                                <span>Are you sure you want to delete <strong>ALL ({faceTemplates.length}) face templates</strong> for <strong>{formatEmployeeName(ensureString(employee.pr_first_name), ensureString(employee.pr_middle_name), ensureString(employee.pr_last_name))}</strong> (ID: {employee.pr_employee_id})? Biometric face recognition for this employee will be cleared.</span>
+                            )}
+                        </div>
+
+                        <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-gray-200">
+                            <button
+                                type="button"
+                                disabled={isDeletingFace}
+                                onClick={() => {
+                                    setShowDeleteFaceModal(false);
+                                    setTargetDeleteTemplateId(null);
+                                }}
+                                className="px-4 py-2 bg-gray-100 hover:bg-gray-200 text-gray-800 rounded text-xs font-bold transition-colors cursor-pointer"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                type="button"
+                                disabled={isDeletingFace}
+                                onClick={() => handleDeleteFaceTemplates(targetDeleteTemplateId || undefined)}
+                                className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded text-xs font-bold transition-colors flex items-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-50"
+                            >
+                                {isDeletingFace ? (
+                                    <>
+                                        <span className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+                                        Deleting...
+                                    </>
+                                ) : (
+                                    <>
+                                        <Trash2 size={14} /> Confirm &amp; Delete
+                                    </>
+                                )}
+                            </button>
+                        </div>
                     </div>
                 </div>
             )}

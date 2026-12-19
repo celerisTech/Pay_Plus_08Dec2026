@@ -6,6 +6,7 @@ import Link from 'next/link';
 import { usePermissions } from "@/lib/auth/PermissionsContext";
 import { authenticatedFetch } from "@/app/utils/authHelper";
 import { getActiveCompany, getActiveCompanyId, resolveActiveCompany } from "@/app/utils/companyHelper";
+import { getTimeGreeting } from "@/lib/utils/greeting";
 
 interface DashboardStats {
     totalEmployees: number;
@@ -164,12 +165,29 @@ export default function HomePage() {
         }
     };
 
-    const greetingText = useMemo(() => {
-        const hour = new Date().getHours();
-        if (hour < 12) return 'Good Morning';
-        if (hour < 17) return 'Good Afternoon';
-        return 'Good Evening';
+    const [currentHour, setCurrentHour] = useState(() => new Date().getHours());
+
+    useEffect(() => {
+        const syncCurrentHour = () => {
+            const nextHour = new Date().getHours();
+            setCurrentHour((prev) => (prev === nextHour ? prev : nextHour));
+        };
+        const handleVisibilityChange = () => {
+            if (document.visibilityState === 'visible') {
+                syncCurrentHour();
+            }
+        };
+        const interval = setInterval(syncCurrentHour, 60_000);
+        window.addEventListener('focus', syncCurrentHour);
+        document.addEventListener('visibilitychange', handleVisibilityChange);
+        return () => {
+            clearInterval(interval);
+            window.removeEventListener('focus', syncCurrentHour);
+            document.removeEventListener('visibilitychange', handleVisibilityChange);
+        };
     }, []);
+
+    const greetingText = useMemo(() => getTimeGreeting(currentHour), [currentHour]);
 
     const todayDate = useMemo(() => {
         return new Date().toLocaleDateString('en-US', {

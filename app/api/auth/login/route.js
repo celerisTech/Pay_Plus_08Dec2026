@@ -14,6 +14,32 @@ import { evaluateLicenseExpiry } from '@/lib/license-status';
 
 export const dynamic = 'force-dynamic';
 
+function isSchemaMissingError(err) {
+    if (!err || typeof err !== 'object') return false;
+    return (
+        err.code === 'ER_NO_SUCH_TABLE' ||
+        err.errno === 1146 ||
+        err.code === 'ER_BAD_FIELD_ERROR' ||
+        err.errno === 1054
+    );
+}
+
+/**
+ * Runs a tenant DB operation immediately without blocking on full schema sync,
+ * falling back to `ensureTenantSchemaSynced()` only if a table/column is missing.
+ */
+async function executeWithSchemaFallback(fn) {
+    try {
+        return await fn();
+    } catch (err) {
+        if (isSchemaMissingError(err)) {
+            await ensureTenantSchemaSynced().catch(() => {});
+            return await fn();
+        }
+        throw err;
+    }
+}
+
 /**
  * Queries Master DB with an adaptive timeout (fast offline, resilient remote handshake)
  * and cleans up its timer as soon as lookup finishes.
@@ -116,12 +142,12 @@ export async function POST(request) {
                 const seenKeys = new Set();
                 const seenDbs = new Set();
 
-                // 1. Check current active database FIRST (pool is already warm and answers in <10ms)
+                // 1 & 2. Check current active database AND Master DB IN PARALLEL (eliminates sequential round-trip wait)
                 const currentDbName = (process.env.DB_NAME || '').toLowerCase().trim();
-                if (currentDbName) {
+                const currentDbLookupPromise = (async () => {
+                    if (!currentDbName) return { currentRows: [], currentEmpRows: [] };
                     try {
-                        await ensureTenantSchemaSynced().catch(() => {});
-                        const currentRows = await executeQuery(`
+                        const currentRows = await executeWithSchemaFallback(() => executeQuery(`
                             SELECT u.pr_user_id, u.pr_password_hash, u.pr_plain_password, 
                                    COALESCE(u.pr_company_id, c.pr_company_id) as matched_company_id,
                                    COALESCE(c.pr_company_name, '') as matched_company_name,
@@ -130,91 +156,101 @@ export async function POST(request) {
                             LEFT JOIN pr_employee_master e ON ${sqlEmployeeJoinOn('u', 'e', { preference: 'business_first' })}
                             LEFT JOIN pr_company_master c ON (COALESCE(u.pr_company_id, e.pr_company_id) = c.pr_company_id)
                             WHERE (
-                                LOWER(u.pr_username) = LOWER(?)
-                                OR LOWER(e.pr_employee_code) = LOWER(?)
+                                u.pr_username = ?
+                                OR e.pr_employee_code = ?
                                 OR u.pr_phone = ?
                                 OR e.pr_phone = ?
                                 OR RIGHT(REPLACE(REPLACE(REPLACE(COALESCE(u.pr_phone, ''), '+91', ''), ' ', ''), '-', ''), 10) = ?
                                 OR RIGHT(REPLACE(REPLACE(REPLACE(COALESCE(e.pr_phone, ''), '+91', ''), ' ', ''), '-', ''), 10) = ?
                             )
                             AND u.pr_is_active = 1
-                        `, [trimmedUsername, trimmedUsername, trimmedUsername, trimmedUsername, phone10, phone10]);
+                        `, [trimmedUsername, trimmedUsername, trimmedUsername, trimmedUsername, phone10, phone10]));
 
-                        for (const r of currentRows) {
-                            const cId = r.matched_company_id || 1;
-                            const cName = r.matched_company_name || process.env.DB_NAME;
-                            const key = `${cId}_${process.env.DB_NAME}`;
-                            if (!seenKeys.has(key) && !seenDbs.has(currentDbName)) {
-                                seenKeys.add(key);
-                                seenDbs.add(currentDbName);
-                                candidateCompanies.push({
-                                    company_id: cId,
-                                    company_name: cName,
-                                    company_code: r.matched_company_code || '',
-                                    db_name: process.env.DB_NAME,
-                                    db_host: process.env.DB_HOST || 'localhost',
-                                    db_user: process.env.DB_USER || 'root',
-                                    db_pass: process.env.DB_PASSWORD || '',
-                                    password_hash: r.pr_password_hash,
-                                    plain_password: r.pr_plain_password
-                                });
-                            }
+                        let currentEmpRows = [];
+                        if (!currentRows || currentRows.length === 0) {
+                            try {
+                                currentEmpRows = await executeQuery(`
+                                    SELECT id, pr_employee_id, pr_employee_code, pr_first_name, pr_middle_name, pr_last_name, pr_phone
+                                    FROM pr_employee_master
+                                    WHERE (
+                                        pr_phone = ?
+                                        OR RIGHT(REPLACE(REPLACE(REPLACE(COALESCE(pr_phone, ''), '+91', ''), ' ', ''), '-', ''), 10) = ?
+                                        OR LOWER(TRIM(pr_employee_code)) = LOWER(?)
+                                        OR CAST(pr_employee_id AS CHAR) = ?
+                                    )
+                                    AND (pr_is_active = 1 OR pr_is_active IS NULL)
+                                    AND UPPER(COALESCE(pr_employment_status, 'ACTIVE')) = 'ACTIVE'
+                                    LIMIT 1
+                                `, [trimmedUsername, phone10, trimmedUsername, trimmedUsername]);
+                            } catch { }
                         }
-
-                        // Also check pr_employee_master in current active DB
-                        try {
-                            const currentEmpRows = await executeQuery(`
-                                SELECT id, pr_employee_id, pr_employee_code, pr_first_name, pr_middle_name, pr_last_name, pr_phone
-                                FROM pr_employee_master
-                                WHERE (
-                                    pr_phone = ?
-                                    OR RIGHT(REPLACE(REPLACE(REPLACE(COALESCE(pr_phone, ''), '+91', ''), ' ', ''), '-', ''), 10) = ?
-                                    OR LOWER(TRIM(pr_employee_code)) = LOWER(?)
-                                    OR CAST(pr_employee_id AS CHAR) = ?
-                                )
-                                AND (pr_is_active = 1 OR pr_is_active IS NULL)
-                                AND UPPER(COALESCE(pr_employment_status, 'ACTIVE')) = 'ACTIVE'
-                                LIMIT 1
-                            `, [trimmedUsername, phone10, trimmedUsername, trimmedUsername]);
-                            if (currentEmpRows && currentEmpRows.length > 0) {
-                                candidateEmployees.push({
-                                    ...currentEmpRows[0],
-                                    db_name: process.env.DB_NAME
-                                });
-                            }
-                        } catch { }
+                        return { currentRows: currentRows || [], currentEmpRows: currentEmpRows || [] };
                     } catch (currErr) {
                         console.warn('[API/Login] Current DB lookup notice:', currErr.message);
+                        return { currentRows: [], currentEmpRows: [] };
+                    }
+                })();
+
+                const [currentDbResult, masterLookupResult] = await Promise.all([
+                    currentDbLookupPromise,
+                    findMasterCompaniesWithTimeout(trimmedUsername, isOffline).catch((mErr) => {
+                        console.warn('[API/Login] Master DB lookup notice:', mErr.message);
+                        return [];
+                    }),
+                ]);
+
+                for (const r of currentDbResult.currentRows) {
+                    const cId = r.matched_company_id || 1;
+                    const cName = r.matched_company_name || process.env.DB_NAME;
+                    const key = `${cId}_${process.env.DB_NAME}`;
+                    if (!seenKeys.has(key) && !seenDbs.has(currentDbName)) {
+                        seenKeys.add(key);
+                        seenDbs.add(currentDbName);
+                        candidateCompanies.push({
+                            company_id: cId,
+                            company_name: cName,
+                            company_code: r.matched_company_code || '',
+                            db_name: process.env.DB_NAME,
+                            db_host: process.env.DB_HOST || 'localhost',
+                            db_user: process.env.DB_USER || 'root',
+                            db_pass: process.env.DB_PASSWORD || '',
+                            password_hash: r.pr_password_hash,
+                            plain_password: r.pr_plain_password
+                        });
                     }
                 }
 
-                // 2. Check Master DB (allow time for initial remote handshake; pool makes repeat lookups instant)
-                try {
-                    masterCompanies = await findMasterCompaniesWithTimeout(trimmedUsername, isOffline);
-                    for (const mc of (masterCompanies || [])) {
-                        const key = `${mc.company_id || 0}_${mc.db_name}`;
-                        if (!seenKeys.has(key)) {
-                            seenKeys.add(key);
-                            if (mc.db_name) seenDbs.add(mc.db_name.toLowerCase().trim());
-                            candidateCompanies.push({
-                                company_id: mc.company_id,
-                                company_name: mc.company_name,
-                                company_code: mc.company_code || '',
-                                owner_name: mc.owner_name || '',
-                                db_name: mc.db_name,
-                                db_host: mc.db_host || process.env.DB_HOST || 'localhost',
-                                db_user: mc.db_user || process.env.DB_USER || 'root',
-                                db_pass: mc.db_pass || process.env.DB_PASSWORD || '',
-                                user_password: mc.user_password || null
-                            });
-                        }
-                    }
-                } catch (mErr) {
-                    console.warn('[API/Login] Master DB lookup notice:', mErr.message);
+                for (const empRow of currentDbResult.currentEmpRows) {
+                    candidateEmployees.push({
+                        ...empRow,
+                        db_name: process.env.DB_NAME
+                    });
                 }
 
-                // 3. Scan databases on local MySQL server only if needed (with fast timeout and skip system dbs)
-                if (candidateCompanies.length === 0) {
+                masterCompanies = masterLookupResult || [];
+                for (const mc of masterCompanies) {
+                    const key = `${mc.company_id || 0}_${mc.db_name}`;
+                    if (!seenKeys.has(key)) {
+                        seenKeys.add(key);
+                        if (mc.db_name) seenDbs.add(mc.db_name.toLowerCase().trim());
+                        candidateCompanies.push({
+                            company_id: mc.company_id,
+                            company_name: mc.company_name,
+                            company_code: mc.company_code || '',
+                            owner_name: mc.owner_name || '',
+                            db_name: mc.db_name,
+                            db_host: mc.db_host || process.env.DB_HOST || 'localhost',
+                            db_user: mc.db_user || process.env.DB_USER || 'root',
+                            db_pass: mc.db_pass || process.env.DB_PASSWORD || '',
+                            user_password: mc.user_password || null
+                        });
+                    }
+                }
+
+                // 3. Scan databases on local MySQL server ONLY when running against local MySQL (skip on Vercel/cloud)
+                const configuredHost = (process.env.DB_HOST || 'localhost').toLowerCase().trim();
+                const canScanLocalMysql = !process.env.VERCEL && (configuredHost === 'localhost' || configuredHost === '127.0.0.1' || configuredHost === '');
+                if (candidateCompanies.length === 0 && canScanLocalMysql) {
                     try {
                         const scanConn = await mysql.createConnection({
                             host: 'localhost',
@@ -365,8 +401,7 @@ export async function POST(request) {
                                     password: comp.db_pass !== undefined && comp.db_pass !== null ? comp.db_pass : undefined,
                                 },
                                 async () => {
-                                    await ensureTenantSchemaSynced().catch(() => {});
-                                    const rows = await executeQuery(`
+                                    const rows = await executeWithSchemaFallback(() => executeQuery(`
                                         SELECT u.pr_user_id, u.pr_username, u.pr_phone, u.pr_company_id, u.pr_password_hash, u.pr_plain_password
                                         FROM pr_users u
                                         LEFT JOIN pr_employee_master e ON ${sqlEmployeeJoinOn('u', 'e', { preference: 'business_first' })}
@@ -380,7 +415,7 @@ export async function POST(request) {
                                         )
                                         AND u.pr_is_active = 1
                                         LIMIT 5
-                                    `, [trimmedUsername, trimmedUsername, trimmedUsername, trimmedUsername, phone10, phone10]);
+                                    `, [trimmedUsername, trimmedUsername, trimmedUsername, trimmedUsername, phone10, phone10]));
 
                                     for (const r of (rows || [])) {
                                         if ((r.pr_password_hash && verifyPassword(password, r.pr_password_hash)) || (r.pr_plain_password && r.pr_plain_password === password)) {
@@ -571,20 +606,15 @@ export async function POST(request) {
                 ...details,
             });
 
-        // Ensure all missing tables & columns from MYSQL_SCHEMA exist in this tenant DB on login
-        try {
-            await ensureTenantSchemaSynced();
-        } catch (syncErr) {
-            console.warn('[API/Login] Tenant schema sync notice:', syncErr?.message || syncErr);
-        }
-
-        // Strict License Check: Must have active, non-expired license in pr_license_registry
-        const licenses = await executeQuery(
-            `SELECT pr_license_id, pr_expiry_date
-             FROM pr_license_registry
-             WHERE pr_is_active = 1
-             ORDER BY pr_license_id DESC
-             LIMIT 1`
+        // Strict License Check (run lazily without blocking on full schema sync; sync only if table/column is missing)
+        const licenses = await executeWithSchemaFallback(() =>
+            executeQuery(
+                `SELECT pr_license_id, pr_expiry_date
+                 FROM pr_license_registry
+                 WHERE pr_is_active = 1
+                 ORDER BY pr_license_id DESC
+                 LIMIT 1`
+            )
         );
 
         if (!licenses || licenses.length === 0) {
@@ -994,32 +1024,29 @@ export async function POST(request) {
                 let canAccessMobile = false;
                 let hasUserOverride = false;
 
-                if (user.pr_user_id) {
-                    try {
-                        const userMobRes = await executeQuery(`
+                const [userMobRes, mobileAccessRes] = await Promise.all([
+                    user.pr_user_id
+                        ? executeQuery(`
                             SELECT can_view
                             FROM pr_user_permissions
                             WHERE user_id = ? AND UPPER(module_code) = 'MOBILE_ACCESS'
                             LIMIT 1
-                        `, [user.pr_user_id]);
-                        if (Array.isArray(userMobRes) && userMobRes.length > 0) {
-                            hasUserOverride = true;
-                            canAccessMobile = Number(userMobRes[0].can_view) === 1;
-                        }
-                    } catch {}
-                }
-
-                if (!hasUserOverride) {
-                    // Check if MOBILE_ACCESS permission is explicitly enabled for this role (default: disabled)
-                    const mobileAccessRes = await executeQuery(`
+                        `, [user.pr_user_id]).catch(() => [])
+                        : Promise.resolve([]),
+                    executeQuery(`
                         SELECT MAX(COALESCE(rp.pr_can_view, 0)) as can_view
                         FROM pr_module_master pm
                         LEFT JOIN pr_role_permission rp 
                             ON (pm.pr_module_id = rp.pr_module_id OR pm.pr_module_id = rp.pr_permission_id)
                            AND (UPPER(rp.pr_role_name) = UPPER(?) OR rp.role_id = (SELECT id FROM roles WHERE UPPER(name) = UPPER(?) LIMIT 1))
                         WHERE pm.pr_module_code = 'MOBILE_ACCESS'
-                    `, [userRole, userRole]);
+                    `, [userRole, userRole]).catch(() => []),
+                ]);
 
+                if (Array.isArray(userMobRes) && userMobRes.length > 0) {
+                    hasUserOverride = true;
+                    canAccessMobile = Number(userMobRes[0].can_view) === 1;
+                } else {
                     canAccessMobile = Array.isArray(mobileAccessRes) && mobileAccessRes.length > 0
                         ? Number(mobileAccessRes[0].can_view) === 1
                         : false;
@@ -1046,8 +1073,8 @@ export async function POST(request) {
             }
         }
 
-        // Sync .env and active DB pool after authentication succeeds
-        if (activeSelectedCompany && activeSelectedCompany.db_name) {
+        // Sync .env and active DB pool only in local/desktop mode (skip on stateless Vercel serverless)
+        if (!process.env.VERCEL && activeSelectedCompany && activeSelectedCompany.db_name) {
             try {
                 await syncActiveDbEnvironment({
                     database: activeSelectedCompany.db_name,

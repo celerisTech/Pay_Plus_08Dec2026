@@ -1093,6 +1093,25 @@ CREATE TABLE IF NOT EXISTS pr_shift_assignment (
 
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- Table: pr_shift_transfer
+CREATE TABLE IF NOT EXISTS pr_shift_transfer (
+
+  \`pr_transfer_id\` int NOT NULL AUTO_INCREMENT,
+  \`pr_employee_id\` int NOT NULL,
+  \`pr_from_shift_id\` int NOT NULL,
+  \`pr_to_shift_id\` int NOT NULL,
+  \`pr_from_date\` date NOT NULL,
+  \`pr_to_date\` date NOT NULL,
+  \`pr_replaced_employee_id\` int DEFAULT NULL,
+  \`pr_reason\` varchar(255) DEFAULT NULL,
+  \`pr_status\` varchar(20) NOT NULL DEFAULT 'active',
+  \`pr_created_by\` varchar(100) DEFAULT NULL,
+  \`pr_created_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`pr_transfer_id\`),
+  KEY \`idx_shift_transfer_lookup\` (\`pr_employee_id\`,\`pr_from_date\`,\`pr_to_date\`,\`pr_status\`)
+
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- Table: pr_shift_master
 CREATE TABLE IF NOT EXISTS pr_shift_master (
 
@@ -1622,6 +1641,27 @@ CREATE TABLE IF NOT EXISTS pr_salary_structure_activity_logs (
 
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- Table: pr_shift_transfer_activity_logs
+CREATE TABLE IF NOT EXISTS pr_shift_transfer_activity_logs (
+
+  \`log_id\` int NOT NULL AUTO_INCREMENT,
+  \`pr_company_id\` int NOT NULL,
+  \`pr_employee_id\` int DEFAULT NULL,
+  \`module_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`table_name\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`record_id\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`action_type\` enum('INSERT','UPDATE','DELETE') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`old_data\` json DEFAULT NULL,
+  \`new_data\` json DEFAULT NULL,
+  \`changed_by\` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`changed_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`log_id\`),
+  KEY \`pr_company_id\` (\`pr_company_id\`),
+  KEY \`table_name\` (\`table_name\`,\`record_id\`),
+  KEY \`changed_at\` (\`changed_at\`)
+
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- Table: pr_shift_assignment_activity_logs
 CREATE TABLE IF NOT EXISTS pr_shift_assignment_activity_logs (
 
@@ -1640,6 +1680,25 @@ CREATE TABLE IF NOT EXISTS pr_shift_assignment_activity_logs (
   KEY \`pr_company_id\` (\`pr_company_id\`),
   KEY \`table_name\` (\`table_name\`,\`record_id\`),
   KEY \`changed_at\` (\`changed_at\`)
+
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Table: pr_shift_transfer
+CREATE TABLE IF NOT EXISTS pr_shift_transfer (
+
+  \`pr_transfer_id\` int NOT NULL AUTO_INCREMENT,
+  \`pr_employee_id\` int NOT NULL,
+  \`pr_from_shift_id\` int NOT NULL,
+  \`pr_to_shift_id\` int NOT NULL,
+  \`pr_from_date\` date NOT NULL,
+  \`pr_to_date\` date NOT NULL,
+  \`pr_replaced_employee_id\` int DEFAULT NULL,
+  \`pr_reason\` varchar(255) DEFAULT NULL,
+  \`pr_status\` varchar(20) NOT NULL DEFAULT 'active',
+  \`pr_created_by\` varchar(100) DEFAULT NULL,
+  \`pr_created_at\` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`pr_transfer_id\`),
+  KEY \`idx_shift_transfer_lookup\` (\`pr_employee_id\`,\`pr_from_date\`,\`pr_to_date\`,\`pr_status\`)
 
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

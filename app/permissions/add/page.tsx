@@ -7,6 +7,8 @@ import { focusOnPrimary } from '@/lib/utils/fixInputFocus';
 import { useModal } from '@/components/ModalProvider';
 import { usePermissions } from '@/lib/auth/PermissionsContext';
 import { authenticatedFetch } from "@/app/utils/authHelper";
+import { getActiveCompanyId, resolveActiveCompany } from "@/app/utils/companyHelper";
+import { fetchWithCache } from "@/lib/apiCache";
 import { matchesEmployeeFilter, getEmployeeDisplayName } from "@/lib/utils/employeeFilter";
 
 
@@ -64,6 +66,10 @@ export default function AddPermissionPage() {
     });
 
     useEffect(() => {
+        const activeCompId = getActiveCompanyId();
+        if (activeCompId) {
+            setSelectedCompanyId(activeCompId);
+        }
         fetchCompanies();
         fetchCategories();
     }, []);
@@ -121,7 +127,7 @@ export default function AddPermissionPage() {
             const result = await response.json();
 
             if (result.success) {
-                await fetchCategories();
+                await fetchCategories(true);
                 const newId = result.id || result.data?.insertId || result.pr_permission_id;
                 if (newId) {
                     setFormData(prev => ({ ...prev, pr_permission_category_id: String(newId) }));
@@ -137,11 +143,10 @@ export default function AddPermissionPage() {
         }
     };
 
-    const fetchCategories = async () => {
+    const fetchCategories = async (forceRefresh = false) => {
         try {
-            const res = await authenticatedFetch('/api/permission-categories');
-            const data = await res.json();
-            if (res.ok && data.success) {
+            const data = await fetchWithCache('/api/permission-categories', forceRefresh);
+            if (data?.success) {
                 setCategories(data.data || []);
             }
         } catch (err) {
@@ -151,13 +156,13 @@ export default function AddPermissionPage() {
 
     const fetchCompanies = async () => {
         try {
-            const res = await authenticatedFetch('/api/company');
-            const data = await res.json();
-            if (res.ok) {
-                setCompanies(data.data || []);
-                if (data.data?.length > 0) {
-                    setSelectedCompanyId(String(data.data[0].pr_company_id));
-                }
+            const data = await fetchWithCache('/api/company?lite=true');
+            const list = data?.data || [];
+            setCompanies(list);
+            if (list.length > 0) {
+                const resolved = resolveActiveCompany(list);
+                const resolvedId = String(resolved?.pr_company_id ?? list[0].pr_company_id);
+                setSelectedCompanyId((prev) => (prev === resolvedId ? prev : resolvedId));
             }
         } catch (err) {
             console.error('Failed to fetch companies:', err);
@@ -166,9 +171,8 @@ export default function AddPermissionPage() {
     
     const fetchDepartments = async (companyId: string) => {
         try {
-            const res = await authenticatedFetch(`/api/department?company_id=${companyId}`);
-            const data = await res.json();
-            if (res.ok && data.success) {
+            const data = await fetchWithCache(`/api/department?company_id=${companyId}`);
+            if (data?.success) {
                 setDepartments(data.data || []);
             }
         } catch (err) {
@@ -178,9 +182,8 @@ export default function AddPermissionPage() {
 
     const fetchSubdepartments = async (departmentId: string) => {
         try {
-            const res = await authenticatedFetch(`/api/department-subcategory?departmentId=${departmentId}`);
-            const data = await res.json();
-            if (res.ok && data.success) {
+            const data = await fetchWithCache(`/api/department-subcategory?departmentId=${departmentId}`);
+            if (data?.success) {
                 setSubdepartments(data.data || []);
             } else {
                 setSubdepartments([]);
@@ -193,11 +196,10 @@ export default function AddPermissionPage() {
 
     const fetchEmployees = async (companyId: string, departmentId?: string) => {
         try {
-            let url = `/api/employee?company_id=${companyId}`;
+            let url = `/api/employee?company_id=${companyId}&exclude_photo=true&lite=true`;
             if (departmentId) url += `&department_id=${departmentId}`;
-            const res = await authenticatedFetch(url);
-            const data = await res.json();
-            if (res.ok && data.success) {
+            const data = await fetchWithCache(url);
+            if (data?.success) {
                 setEmployees(data.data || []);
             }
         } catch (err) {
@@ -255,6 +257,9 @@ export default function AddPermissionPage() {
 
             const data = await res.json();
             if (res.ok && data.success) {
+                if (typeof window !== 'undefined') {
+                    window.dispatchEvent(new CustomEvent('refresh-pending-requests'));
+                }
                 router.push('/permissions');
             } else {
                 await showAlert(data.message || 'Failed to add permission', 'error');

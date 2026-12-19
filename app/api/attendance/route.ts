@@ -2116,7 +2116,7 @@ export async function GET(req: NextRequest) {
         IF(COALESCE(e.pr_ot_applicable, 'NO') = 'YES', 1, 0) as is_ot_assigned,
         COALESCE(a.pr_overtime_hours, 0) as otHours,
         CASE 
-          WHEN a.pr_status IN ('HOLIDAY', 'WEEK_OFF', 'WO', 'WEEKOFF', 'OD', 'ON_DUTY') THEN a.pr_status
+          WHEN a.pr_status IN ('HOLIDAY', 'WEEK_OFF', 'WO', 'WEEKOFF', 'OD', 'ON_DUTY', 'LEAVE', 'CASUAL_LEAVE', 'SICK_LEAVE', 'EARNED_LEAVE', 'UNPAID_LEAVE') OR a.pr_status LIKE '%LEAVE%' THEN a.pr_status
           WHEN a.pr_attendance_date = CURRENT_DATE() AND (a.pr_check_in IS NOT NULL AND a.pr_check_in != '' AND a.pr_check_in != '00:00:00') AND (a.pr_check_out IS NULL OR a.pr_check_out = '' OR a.pr_check_out = '00:00:00') THEN COALESCE(NULLIF(a.pr_status, 'ABSENT'), 'PRESENT')
           WHEN (
             ((a.pr_check_in IS NOT NULL AND a.pr_check_in != '' AND a.pr_check_in != '00:00:00') AND (a.pr_check_out IS NULL OR a.pr_check_out = '' OR a.pr_check_out = '00:00:00' OR a.pr_check_out = a.pr_check_in))

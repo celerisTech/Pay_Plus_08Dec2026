@@ -9,6 +9,7 @@ export interface PendingCounts {
     leaveRequests: number;
     accountRequests: number;
     passwordRequests: number;
+    permissionRequests: number;
     totalPending: number;
 }
 
@@ -26,6 +27,7 @@ const DEFAULT_COUNTS: PendingCounts = {
     leaveRequests: 0,
     accountRequests: 0,
     passwordRequests: 0,
+    permissionRequests: 0,
     totalPending: 0,
 };
 
@@ -80,7 +82,11 @@ export function PendingRequestsProvider({ children }: { children: React.ReactNod
             ['ADMIN', 'OWNER', 'MASTER', 'SUPERADMIN', 'MANAGER', 'DEPT_HEAD', 'HR'].includes(role) ||
             user.userId === 1;
         if (isAdminOrManager) return true;
-        return hasPermission('LEAVE_REQUEST', 'view') || hasPermission('USERS', 'view');
+        return (
+            hasPermission('LEAVE_REQUEST', 'view') ||
+            hasPermission('USERS', 'view') ||
+            hasPermission('PERMISSIONS', 'view')
+        );
     }, [user, hasPermission]);
 
     const fetchCounts = useCallback(async () => {
@@ -92,7 +98,13 @@ export function PendingRequestsProvider({ children }: { children: React.ReactNod
             if (res.ok) {
                 const json = await res.json();
                 if (json.success && json.data) {
-                    const newCounts: PendingCounts = json.data;
+                    const newCounts: PendingCounts = {
+                        leaveRequests: Number(json.data.leaveRequests || 0),
+                        accountRequests: Number(json.data.accountRequests || 0),
+                        passwordRequests: Number(json.data.passwordRequests || 0),
+                        permissionRequests: Number(json.data.permissionRequests || 0),
+                        totalPending: Number(json.data.totalPending || 0),
+                    };
                     setCounts(newCounts);
 
                     if (newCounts.totalPending === 0) {
@@ -167,6 +179,8 @@ export function PendingRequestsProvider({ children }: { children: React.ReactNod
                 }
             } else if (pathname === '/leave-request' && path.includes('status=PENDING')) {
                 window.dispatchEvent(new CustomEvent('leave-status-filter', { detail: 'PENDING' }));
+            } else if (pathname === '/permissions' && path.includes('status=PENDING')) {
+                window.dispatchEvent(new CustomEvent('permission-status-filter', { detail: 'PENDING' }));
             }
         },
         [pathname]

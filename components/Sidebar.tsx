@@ -48,6 +48,7 @@ const NAV_GROUPS: NavGroup[] = [
             { label: 'Permission Management', href: '/permissions', icon: 'M12 2l8 4v6c0 5-4 9-8 10-4-1-8-5-8-10V6l8-4z', module: 'PERMISSIONS' },
             { label: 'Driver Trips', href: '/driver_trips', icon: 'M3 7h13l3 4v6a2 2 0 11-4 0H9a2 2 0 11-4 0H4a2 2 0 01-2-2V7z', module: 'DRIVER_TRIPS' },
             { label: 'Shift Change / Assignment', href: '/shift-assignment', icon: 'M15 12a3 3 0 11-6 0 3 3 0 016 0zm6 8a6 6 0 00-12 0', module: 'SHIFT_ASSIGNMENT' },
+            // { label: 'Shift Transfer', href: '/shift-transfer', icon: 'M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4', module: 'SHIFT_TRANSFER' },
             { label: 'Income Tax Declarations', href: '/itd', icon: 'M9 14l6-6m-5.5.5h.01m4.99 5h.01M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16l4-2 4 2 4-2 4 2z', module: 'ITD' },
             { label: 'Employee Transfers', href: '/transfer', icon: 'M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4', module: 'TRANSFER_EMPLOYEE' },
         ],

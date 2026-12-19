@@ -36,10 +36,10 @@ interface LeaveRequest {
     pr_middle_name?: string;
     pr_last_name: string;
     pr_employee_code: string;
-    pr_leave_name: string;
-    pr_leave_type_id: number;
-    pr_leave_code?: string;
-    pr_is_paid?: number;
+    pr_leave_name: string | null;
+    pr_leave_type_id: number | null;
+    pr_leave_code?: string | null;
+    pr_is_paid?: number | null;
     pr_from_date: string;
     pr_to_date: string;
     pr_total_days: number;
@@ -98,6 +98,7 @@ export default function LeaveRequestPage() {
 
     // Modal States for Approval & Rejection & All Balances Drawer
     const [approvalModalLeave, setApprovalModalLeave] = useState<LeaveRequest | null>(null);
+    const [splitRows, setSplitRows] = useState<Array<{ key: string; pr_leave_type_id: string; days: string }>>([]);
     const [rejectionModalLeave, setRejectionModalLeave] = useState<LeaveRequest | null>(null);
     const [rejectionReasonText, setRejectionReasonText] = useState('');
     const [viewingEntitlementsEmp, setViewingEntitlementsEmp] = useState<LeaveRequest | null>(null);
@@ -178,6 +179,10 @@ export default function LeaveRequestPage() {
             })
             .catch(() => setRecordEmpEntitlements([]));
     }, [recordEmployeeId]);
+
+    useEffect(() => {
+        void loadEmployeesAndTypes();
+    }, []);
 
     const loadEmployeesAndTypes = async () => {
         try {
@@ -701,6 +706,216 @@ export default function LeaveRequestPage() {
         }
     };
 
+    const getActiveCompanyLeaveTypes = () => {
+        return (leaveTypesList || []).filter(
+            (lt: any) => lt.pr_is_active === 1 || lt.pr_is_active === '1' || lt.pr_is_active === true
+        );
+    };
+
+    const getDefaultUnpaidLeaveType = () => {
+        const actives = getActiveCompanyLeaveTypes();
+        return actives.find((lt: any) => Number(lt.pr_is_paid) === 0) || null;
+    };
+
+    const getLeaveTypeQuotaInfo = (leave: LeaveRequest, leaveTypeId: number) => {
+        const lt = (leaveTypesList || []).find((t: any) => Number(t.pr_leave_type_id) === Number(leaveTypeId));
+        if (!lt) {
+            return {
+                lt: null,
+                name: 'Unknown',
+                isPaid: false,
+                yearlyAllocated: 0,
+                yearlyBalance: 0,
+                hasMonthlyCap: false,
+                maxPerMonth: 0,
+                usedInMonth: 0,
+                remainingInMonth: Infinity,
+                usableLimit: 0,
+            };
+        }
+        const isPaid = Number(lt.pr_is_paid) === 1;
+        const ent = (leave.all_entitlements || []).find((e) => Number(e.pr_leave_type_id) === Number(leaveTypeId));
+        const yearlyAllocated = ent ? Number(ent.pr_total_allocated || 0) : Number(lt.pr_max_per_year || 0);
+        const yearlyBalance = ent ? Number(ent.pr_balance ?? 0) : Number(lt.pr_max_per_year || 0);
+
+        const carryFwd = Number(lt.pr_carry_forward_allowed || 0);
+        const maxPerMonth = Number(lt.pr_max_per_month || 0);
+        const hasMonthlyCap = isPaid && carryFwd === 0 && maxPerMonth > 0;
+
+        let usedInMonth = 0;
+        let remainingInMonth = Infinity;
+        if (hasMonthlyCap && leave.pr_from_date) {
+            const targetYm = String(leave.pr_from_date).slice(0, 7);
+            usedInMonth = leaveRequests
+                .filter((lr) => {
+                    if (lr.pr_leave_request_id === leave.pr_leave_request_id) return false;
+                    if (String(lr.pr_status || '').toUpperCase() === 'REJECTED') return false;
+                    if (String(lr.pr_employee_id) !== String(leave.pr_employee_id)) return false;
+                    if (Number(lr.pr_leave_type_id) !== Number(leaveTypeId)) return false;
+                    return String(lr.pr_from_date || '').slice(0, 7) === targetYm;
+                })
+                .reduce((sum, lr) => sum + (Number(lr.pr_total_days) || 0), 0);
+            usedInMonth = Number(usedInMonth.toFixed(2));
+            remainingInMonth = Math.max(0, Number((maxPerMonth - usedInMonth).toFixed(2)));
+        }
+
+        const usableLimit = isPaid
+            ? Number(Math.max(0, Math.min(yearlyBalance, remainingInMonth)).toFixed(2))
+            : Infinity;
+
+        return {
+            lt,
+            name: String(lt.pr_leave_name || 'Leave'),
+            isPaid,
+            yearlyAllocated,
+            yearlyBalance,
+            hasMonthlyCap,
+            maxPerMonth,
+            usedInMonth,
+            remainingInMonth,
+            usableLimit,
+        };
+    };
+
+    const openApprovalModal = (leave: LeaveRequest) => {
+        setApprovalModalLeave(leave);
+        setSplitRows([
+            {
+                key: `row-${Date.now()}`,
+                pr_leave_type_id: leave.pr_leave_type_id ? String(leave.pr_leave_type_id) : '',
+                days: String(Number(leave.pr_total_days || 0)),
+            },
+        ]);
+        if (!leaveTypesList || leaveTypesList.length === 0) {
+            void loadEmployeesAndTypes();
+        }
+    };
+
+    const approvalValidation = useMemo(() => {
+        if (!approvalModalLeave) {
+            return { isValid: false, errors: [] as string[], totalAssigned: 0, targetDays: 0, canAutoSplit: null as null | { rowIdx: number; cappedDays: number; excessDays: number; unpaidId: string; unpaidName: string; typeName: string } };
+        }
+        const targetDays = Number((Number(approvalModalLeave.pr_total_days) || 0).toFixed(2));
+        const errors: string[] = [];
+        let totalAssigned = 0;
+        const grouped = new Map<number, number>();
+        let canAutoSplit: null | { rowIdx: number; cappedDays: number; excessDays: number; unpaidId: string; unpaidName: string; typeName: string } = null;
+        const unpaidType = getDefaultUnpaidLeaveType();
+
+        splitRows.forEach((row, idx) => {
+            const ltId = Number(row.pr_leave_type_id);
+            const d = Number(row.days);
+            if (!ltId || Number.isNaN(ltId)) {
+                errors.push(`Row ${idx + 1}: Please select a Leave Type.`);
+                return;
+            }
+            if (!d || Number.isNaN(d) || d <= 0) {
+                errors.push(`Row ${idx + 1}: Days must be greater than 0.`);
+                return;
+            }
+            totalAssigned = Number((totalAssigned + d).toFixed(2));
+            grouped.set(ltId, Number(((grouped.get(ltId) || 0) + d).toFixed(2)));
+        });
+
+        for (const [ltId, assigned] of grouped.entries()) {
+            const info = getLeaveTypeQuotaInfo(approvalModalLeave, ltId);
+            if (!info.isPaid) continue;
+            if (assigned > info.yearlyBalance + 0.001) {
+                errors.push(
+                    `${info.name}: Available yearly balance is only ${info.yearlyBalance.toFixed(2)} day(s), but ${assigned.toFixed(2)} day(s) assigned.`
+                );
+            }
+            if (info.hasMonthlyCap && assigned > info.remainingInMonth + 0.001) {
+                errors.push(
+                    `${info.name}: Monthly limit is ${info.maxPerMonth} day(s)/month (${info.usedInMonth} used, ${info.remainingInMonth.toFixed(2)} left this month), but ${assigned.toFixed(2)} day(s) assigned.`
+                );
+            }
+            if (!canAutoSplit && unpaidType && Number(unpaidType.pr_leave_type_id) !== ltId && assigned > info.usableLimit + 0.001) {
+                const rowIdx = splitRows.findIndex((r) => Number(r.pr_leave_type_id) === ltId);
+                if (rowIdx >= 0) {
+                    const excessDays = Number((assigned - info.usableLimit).toFixed(2));
+                    canAutoSplit = {
+                        rowIdx,
+                        cappedDays: Math.max(0, info.usableLimit),
+                        excessDays,
+                        unpaidId: String(unpaidType.pr_leave_type_id),
+                        unpaidName: String(unpaidType.pr_leave_name || 'Unpaid Leave'),
+                        typeName: info.name,
+                    };
+                }
+            }
+        }
+
+        if (Math.abs(totalAssigned - targetDays) > 0.001) {
+            const diff = Number((targetDays - totalAssigned).toFixed(2));
+            errors.push(
+                diff > 0
+                    ? `Total assigned (${totalAssigned}) is ${diff} day(s) short of requested (${targetDays}).`
+                    : `Total assigned (${totalAssigned}) exceeds requested (${targetDays}) by ${Math.abs(diff)} day(s).`
+            );
+        }
+
+        return {
+            isValid: errors.length === 0 && splitRows.length > 0,
+            errors,
+            totalAssigned,
+            targetDays,
+            canAutoSplit,
+        };
+    }, [approvalModalLeave, splitRows, leaveTypesList, leaveRequests]);
+
+    const handleConfirmSplitApproval = async () => {
+        if (!approvalModalLeave || !approvalValidation.isValid) return;
+        setActionLoading(true);
+        try {
+            let approverRole = 'ADMIN';
+            if (!isOwnerOrAdmin && userRole === 'MANAGER') {
+                approverRole = 'MANAGER';
+            }
+            const cleanSplits = splitRows.map((r) => ({
+                pr_leave_type_id: Number(r.pr_leave_type_id),
+                pr_total_days: Number(r.days),
+                pr_leave_duration: approvalModalLeave.pr_leave_duration || 'Full Day',
+            }));
+
+            const payload: any = {
+                pr_leave_request_id: approvalModalLeave.pr_leave_request_id,
+                pr_status: 'APPROVED',
+                pr_leave_type_id: cleanSplits[0].pr_leave_type_id,
+                pr_from_date: approvalModalLeave.pr_from_date,
+                pr_to_date: approvalModalLeave.pr_to_date,
+                pr_total_days: approvalModalLeave.pr_total_days,
+                pr_leave_duration: approvalModalLeave.pr_leave_duration || 'Full Day',
+                pr_approver_role: approverRole,
+            };
+            if (cleanSplits.length > 1) {
+                payload.split_allocations = cleanSplits;
+            }
+
+            const res = await authenticatedFetch('/api/leave-request', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            const data = await res.json();
+            if (res.ok && data.success) {
+                await showAlert(data.message || 'Leave request approved successfully.', 'success');
+                setApprovalModalLeave(null);
+                setSplitRows([]);
+                void fetchLeaves();
+                if (typeof window !== 'undefined') {
+                    window.dispatchEvent(new CustomEvent('refresh-pending-requests'));
+                }
+            } else {
+                await showAlert(data.message || 'Failed to approve leave request.', 'error');
+            }
+        } catch (err: any) {
+            await showAlert(`Error: ${err.message}`, 'error');
+        } finally {
+            setActionLoading(false);
+        }
+    };
+
     const handleUpdateStatus = async (id: number, newStatus: string, rejectionRemarks: string = '') => {
         setActionLoading(true);
         try {
@@ -941,7 +1156,8 @@ export default function LeaveRequestPage() {
                                 </thead>
                                 <tbody className="text-[13px] divide-y divide-slate-200/80">
                                     {filteredLeaves.map((leave) => {
-                                        const isPaid = leave.pr_is_paid === 1;
+                                        const isUnassigned = !leave.pr_leave_type_id;
+                                        const isPaid = !isUnassigned && leave.pr_is_paid === 1;
                                         const curBal = Number(leave.pr_balance ?? 0);
                                         const totAllocated = Number(leave.pr_total_allocated ?? 0);
                                         const usedDays = Number(leave.pr_used ?? 0);
@@ -976,15 +1192,26 @@ export default function LeaveRequestPage() {
                                                 {/* 3. Leave Type & Pay Status */}
                                                 <td className="px-4 py-3.5 border-r border-slate-200/80 align-top">
                                                     <div className="flex items-center gap-1.5 flex-wrap">
-                                                        <span className="font-semibold text-slate-900 text-[13px]">{leave.pr_leave_name}</span>
-                                                        {isPaid ? (
-                                                            <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-emerald-100 text-emerald-800 border border-emerald-200">
-                                                                PAID
-                                                            </span>
+                                                        {isUnassigned ? (
+                                                            <>
+                                                                <span className="font-semibold text-slate-900 text-[13px]">Leave Request</span>
+                                                                <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-blue-100 text-blue-800 border border-blue-200">
+                                                                    TYPE PENDING
+                                                                </span>
+                                                            </>
                                                         ) : (
-                                                            <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-amber-100 text-amber-800 border border-amber-200">
-                                                                UNPAID (LOP)
-                                                            </span>
+                                                            <>
+                                                                <span className="font-semibold text-slate-900 text-[13px]">{leave.pr_leave_name}</span>
+                                                                {isPaid ? (
+                                                                    <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                                                        PAID
+                                                                    </span>
+                                                                ) : (
+                                                                    <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-amber-100 text-amber-800 border border-amber-200">
+                                                                        UNPAID (LOP)
+                                                                    </span>
+                                                                )}
+                                                            </>
                                                         )}
                                                     </div>
                                                     <div className="text-xs text-slate-600 mt-1 tabular-nums">
@@ -1025,6 +1252,23 @@ export default function LeaveRequestPage() {
 
                                                 {/* 5. Yearly Quota & Available Balance */}
                                                 <td className="px-4 py-3.5 border-r border-slate-200/80 align-top">
+                                                    {isUnassigned ? (
+                                                        <div className="space-y-1">
+                                                            <div className="text-[11px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 px-2 py-1 rounded inline-block">
+                                                                Assign Leave Type on Approve
+                                                            </div>
+                                                            {leave.all_entitlements && leave.all_entitlements.length > 0 && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => setViewingEntitlementsEmp(leave)}
+                                                                    className="text-[11px] text-purple-700 hover:text-purple-900 underline font-semibold flex items-center gap-1 mt-1 cursor-pointer"
+                                                                >
+                                                                    <Layers className="w-3.5 h-3.5" />
+                                                                    View Balances ({leave.all_entitlements.length})
+                                                                </button>
+                                                            )}
+                                                        </div>
+                                                    ) : (
                                                     <div className="space-y-1">
                                                         <div className="flex items-baseline gap-1 text-xs tabular-nums">
                                                             <span className="text-slate-500">Available:</span>
@@ -1060,6 +1304,7 @@ export default function LeaveRequestPage() {
                                                             </button>
                                                         )}
                                                     </div>
+                                                    )}
                                                 </td>
 
                                                 {/* 6. Status */}
@@ -1126,7 +1371,7 @@ export default function LeaveRequestPage() {
                                                                     </button>
                                                                     <button
                                                                         type="button"
-                                                                        onClick={() => setApprovalModalLeave(leave)}
+                                                                        onClick={() => openApprovalModal(leave)}
                                                                         className="px-3 py-1.5 text-xs font-bold text-white bg-green-600 hover:bg-green-700 rounded-lg transition-colors shadow-xs inline-flex items-center gap-1"
                                                                     >
                                                                         <CheckCircle2 className="w-3.5 h-3.5" />
@@ -1299,7 +1544,7 @@ export default function LeaveRequestPage() {
                                                         </button>
                                                         <button
                                                             type="button"
-                                                            onClick={() => setApprovalModalLeave(leave)}
+                                                            onClick={() => openApprovalModal(leave)}
                                                             className="flex-1 px-3 py-2 text-xs font-bold text-white bg-green-600 hover:bg-green-700 rounded-lg transition-colors flex items-center justify-center gap-1 shadow-xs"
                                                         >
                                                             <CheckCircle2 className="w-4 h-4" />
@@ -1338,24 +1583,24 @@ export default function LeaveRequestPage() {
             </div>
 
             {/* ========================================================= */}
-            {/* 1. APPROVAL CONFIRMATION MODAL WITH FULL BALANCE DETAILS */}
+            {/* 1. APPROVAL & SPLIT LEAVE TYPE ASSIGNMENT MODAL           */}
             {/* ========================================================= */}
             {approvalModalLeave && (
                 <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs animate-in fade-in">
-                    <div className="bg-white rounded-2xl shadow-2xl border border-gray-200 max-w-lg w-full overflow-hidden flex flex-col max-h-[90vh]">
+                    <div className="bg-white rounded-2xl shadow-2xl border border-gray-200 max-w-2xl w-full overflow-hidden flex flex-col max-h-[92vh]">
                         {/* Modal Header */}
                         <div className="bg-emerald-600 px-6 py-4 text-white flex items-center justify-between">
                             <div className="flex items-center gap-2.5">
                                 <CheckCircle2 className="w-6 h-6 text-emerald-100" />
                                 <div>
-                                    <h3 className="font-extrabold text-base tracking-tight">Review & Approve Leave Request</h3>
-                                    <p className="text-xs text-emerald-100">Verify yearly entitlement quota and balance deduction</p>
+                                    <h3 className="font-extrabold text-base tracking-tight">Approve &amp; Assign Leave Type (Split Supported)</h3>
+                                    <p className="text-xs text-emerald-100">Assign leave type or split multi-day requests with automatic balance validation</p>
                                 </div>
                             </div>
                             <button
                                 type="button"
                                 onClick={() => setApprovalModalLeave(null)}
-                                className="text-emerald-100 hover:text-white text-lg font-bold p-1"
+                                className="text-emerald-100 hover:text-white text-lg font-bold p-1 cursor-pointer"
                             >
                                 ✕
                             </button>
@@ -1378,119 +1623,232 @@ export default function LeaveRequestPage() {
                                         {approvalModalLeave.pr_designation_name && ` • ${approvalModalLeave.pr_designation_name}`}
                                     </div>
                                 </div>
+                                <div className="text-right">
+                                    <div className="text-[10px] font-bold uppercase text-gray-500">Requested</div>
+                                    <div className="text-lg font-extrabold text-blue-900 tabular-nums">
+                                        {approvalModalLeave.pr_total_days} Day(s)
+                                    </div>
+                                </div>
                             </div>
 
                             {/* Request Details */}
-                            <div className="bg-blue-50/70 p-4 rounded-xl border border-blue-200 space-y-2.5">
-                                <div className="flex justify-between items-center">
-                                    <span className="text-gray-600 font-medium">Leave Type:</span>
-                                    <span className="font-bold text-gray-900 flex items-center gap-2">
-                                        {approvalModalLeave.pr_leave_name}
-                                        {approvalModalLeave.pr_is_paid === 1 ? (
-                                            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
-                                                PAID LEAVE
-                                            </span>
-                                        ) : (
-                                            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-300">
-                                                UNPAID (LOP)
-                                            </span>
-                                        )}
-                                    </span>
-                                </div>
+                            <div className="bg-blue-50/70 p-3.5 rounded-xl border border-blue-200 space-y-2 text-xs">
                                 <div className="flex justify-between items-center">
                                     <span className="text-gray-600 font-medium">Leave Period:</span>
-                                    <span className="font-semibold text-gray-900">
+                                    <span className="font-semibold text-gray-900 tabular-nums">
                                         {formatDate(approvalModalLeave.pr_from_date)} → {formatDate(approvalModalLeave.pr_to_date)}
-                                    </span>
-                                </div>
-                                <div className="flex justify-between items-center">
-                                    <span className="text-gray-600 font-medium">Duration:</span>
-                                    <span className="font-extrabold text-blue-900">
-                                        {approvalModalLeave.pr_total_days} Day(s) {approvalModalLeave.pr_leave_duration ? `(${approvalModalLeave.pr_leave_duration})` : ''}
+                                        {approvalModalLeave.pr_leave_duration ? ` (${approvalModalLeave.pr_leave_duration})` : ''}
                                     </span>
                                 </div>
                                 {approvalModalLeave.pr_reason && (
-                                    <div className="pt-2 border-t border-blue-200/80">
-                                        <span className="text-gray-600 font-medium block mb-0.5">Reason:</span>
-                                        <p className="text-xs text-gray-800 italic bg-white/70 p-2 rounded border border-blue-100">
+                                    <div className="pt-1.5 border-t border-blue-200/80">
+                                        <span className="text-gray-600 font-medium block mb-0.5">Employee Reason:</span>
+                                        <p className="text-xs text-gray-800 italic bg-white/80 p-2 rounded border border-blue-100">
                                             "{approvalModalLeave.pr_reason}"
                                         </p>
                                     </div>
                                 )}
                             </div>
 
-                            {/* Yearly Leave Quota Breakdown */}
+                            {/* Employee's Available Leave Balances */}
                             <div>
-                                <h4 className="text-xs font-bold uppercase tracking-wider text-gray-600 mb-2.5 flex items-center gap-1.5">
-                                    <Briefcase className="w-4 h-4 text-gray-700" />
-                                    Yearly Leave Entitlement & Balance
-                                </h4>
-                                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                                    <div className="bg-gray-50 p-3 rounded-xl border border-gray-200 text-center">
-                                        <div className="text-[10px] text-gray-500 uppercase font-semibold">Total Allocated</div>
-                                        <div className="text-lg font-extrabold text-gray-900 mt-0.5">
-                                            {Number(approvalModalLeave.pr_total_allocated ?? 0).toFixed(1)}
-                                        </div>
-                                        <div className="text-[10px] text-gray-400">Yearly Quota</div>
-                                    </div>
-                                    <div className="bg-gray-50 p-3 rounded-xl border border-gray-200 text-center">
-                                        <div className="text-[10px] text-gray-500 uppercase font-semibold">Already Used</div>
-                                        <div className="text-lg font-extrabold text-gray-700 mt-0.5">
-                                            {Number(approvalModalLeave.pr_used ?? 0).toFixed(1)}
-                                        </div>
-                                        <div className="text-[10px] text-gray-400">Days</div>
-                                    </div>
-                                    <div className="bg-emerald-50 p-3 rounded-xl border border-emerald-200 text-center">
-                                        <div className="text-[10px] text-emerald-800 uppercase font-semibold">Available</div>
-                                        <div className="text-lg font-extrabold text-emerald-700 mt-0.5">
-                                            {Number(approvalModalLeave.pr_balance ?? 0).toFixed(1)}
-                                        </div>
-                                        <div className="text-[10px] text-emerald-600 font-medium">Current Balance</div>
-                                    </div>
-                                    <div className="bg-blue-50 p-3 rounded-xl border border-blue-200 text-center">
-                                        <div className="text-[10px] text-blue-800 uppercase font-semibold">After Approval</div>
-                                        <div className={`text-lg font-extrabold mt-0.5 ${((approvalModalLeave.pr_balance ?? 0) - approvalModalLeave.pr_total_days) < 0 ? 'text-red-600' : 'text-blue-900'}`}>
-                                            {((approvalModalLeave.pr_balance ?? 0) - approvalModalLeave.pr_total_days).toFixed(1)}
-                                        </div>
-                                        <div className="text-[10px] text-blue-600 font-medium">New Balance</div>
+                                <span className="text-xs font-bold text-gray-700 uppercase block mb-2">
+                                    Employee Available Leave Balances:
+                                </span>
+                                <div className="flex flex-wrap gap-2">
+                                    {getActiveCompanyLeaveTypes().map((lt: any) => {
+                                        const info = getLeaveTypeQuotaInfo(approvalModalLeave, Number(lt.pr_leave_type_id));
+                                        return (
+                                            <div
+                                                key={lt.pr_leave_type_id}
+                                                className={`text-[11px] px-2.5 py-1.5 rounded-lg border font-medium ${
+                                                    info.isPaid
+                                                        ? (info.usableLimit <= 0 ? 'bg-red-50 text-red-800 border-red-200' : 'bg-emerald-50 text-emerald-900 border-emerald-200')
+                                                        : 'bg-amber-50 text-amber-900 border-amber-200'
+                                                }`}
+                                            >
+                                                <span className="font-bold">{info.name}</span>:{' '}
+                                                {info.isPaid ? (
+                                                    <>
+                                                        <span className="font-extrabold">{info.yearlyBalance.toFixed(1)}</span>/{info.yearlyAllocated.toFixed(1)} yr
+                                                        {info.hasMonthlyCap && (
+                                                            <span className="ml-1 text-[10px] opacity-80">
+                                                                (Month left: {info.remainingInMonth.toFixed(1)}/{info.maxPerMonth})
+                                                            </span>
+                                                        )}
+                                                    </>
+                                                ) : (
+                                                    <span className="font-bold">Unpaid • No Limit</span>
+                                                )}
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+
+                            {/* Split / Assign Leave Types Editor */}
+                            <div className="border border-gray-200 rounded-xl overflow-hidden">
+                                <div className="bg-gray-100 px-4 py-2.5 border-b border-gray-200 flex items-center justify-between">
+                                    <h4 className="text-xs font-bold uppercase tracking-wider text-gray-700 flex items-center gap-1.5">
+                                        <Briefcase className="w-4 h-4 text-gray-700" />
+                                        Assign / Split Leave Days
+                                    </h4>
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            const remaining = Math.max(0, Number((approvalValidation.targetDays - approvalValidation.totalAssigned).toFixed(2)));
+                                            const unpaid = getDefaultUnpaidLeaveType();
+                                            setSplitRows((prev) => [
+                                                ...prev,
+                                                {
+                                                    key: `row-${Date.now()}-${prev.length}`,
+                                                    pr_leave_type_id: unpaid ? String(unpaid.pr_leave_type_id) : '',
+                                                    days: remaining > 0 ? String(remaining) : '',
+                                                },
+                                            ]);
+                                        }}
+                                        className="px-2.5 py-1 text-[11px] font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md flex items-center gap-1 cursor-pointer"
+                                    >
+                                        <Plus className="w-3.5 h-3.5" /> Add Split Row
+                                    </button>
+                                </div>
+
+                                <div className="p-3 space-y-2.5">
+                                    {splitRows.map((row, idx) => {
+                                        const info = row.pr_leave_type_id
+                                            ? getLeaveTypeQuotaInfo(approvalModalLeave, Number(row.pr_leave_type_id))
+                                            : null;
+                                        const rowDays = Number(row.days || 0);
+                                        const overLimit = info && info.isPaid && rowDays > info.usableLimit + 0.001;
+                                        return (
+                                            <div key={row.key} className="grid grid-cols-12 gap-2 items-center bg-gray-50 p-2.5 rounded-lg border border-gray-200">
+                                                <div className="col-span-6">
+                                                    <select
+                                                        value={row.pr_leave_type_id}
+                                                        onChange={(e) => {
+                                                            const nextId = e.target.value;
+                                                            setSplitRows((prev) =>
+                                                                prev.map((r, i) => (i === idx ? { ...r, pr_leave_type_id: nextId } : r))
+                                                            );
+                                                        }}
+                                                        className="w-full px-2.5 py-1.5 text-xs font-semibold bg-white border border-gray-300 rounded-md focus:ring-2 focus:ring-emerald-500 outline-none"
+                                                    >
+                                                        <option value="">-- Select Leave Type --</option>
+                                                        {getActiveCompanyLeaveTypes().map((lt: any) => {
+                                                            const li = getLeaveTypeQuotaInfo(approvalModalLeave, Number(lt.pr_leave_type_id));
+                                                            return (
+                                                                <option key={lt.pr_leave_type_id} value={String(lt.pr_leave_type_id)}>
+                                                                    {li.name} ({li.isPaid ? `Paid • ${li.usableLimit.toFixed(1)}d left` : 'Unpaid'})
+                                                                </option>
+                                                            );
+                                                        })}
+                                                    </select>
+                                                </div>
+                                                <div className="col-span-3">
+                                                    <input
+                                                        type="number"
+                                                        step="0.5"
+                                                        min="0.5"
+                                                        max={approvalValidation.targetDays}
+                                                        value={row.days}
+                                                        onChange={(e) => {
+                                                            const val = e.target.value;
+                                                            setSplitRows((prev) =>
+                                                                prev.map((r, i) => (i === idx ? { ...r, days: val } : r))
+                                                            );
+                                                        }}
+                                                        placeholder="Days"
+                                                        className={`w-full px-2.5 py-1.5 text-xs font-bold bg-white border rounded-md focus:ring-2 outline-none tabular-nums ${
+                                                            overLimit ? 'border-red-400 text-red-700 focus:ring-red-400' : 'border-gray-300 text-gray-900 focus:ring-emerald-500'
+                                                        }`}
+                                                    />
+                                                </div>
+                                                <div className="col-span-2 text-right text-[10.5px] font-semibold">
+                                                    {info ? (
+                                                        info.isPaid ? (
+                                                            <span className={overLimit ? 'text-red-600 font-bold' : 'text-emerald-700'}>
+                                                                Max {info.usableLimit.toFixed(1)}d
+                                                            </span>
+                                                        ) : (
+                                                            <span className="text-amber-700">Unpaid</span>
+                                                        )
+                                                    ) : (
+                                                        <span className="text-gray-400">-</span>
+                                                    )}
+                                                </div>
+                                                <div className="col-span-1 text-right">
+                                                    {splitRows.length > 1 && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setSplitRows((prev) => prev.filter((_, i) => i !== idx))}
+                                                            className="text-red-500 hover:text-red-700 font-bold text-xs px-1 cursor-pointer"
+                                                            title="Remove row"
+                                                        >
+                                                            ✕
+                                                        </button>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        );
+                                    })}
+
+                                    {/* Summary Strip */}
+                                    <div className="flex items-center justify-between pt-2 px-1 text-xs border-t border-gray-200 tabular-nums">
+                                        <span className="text-gray-600 font-medium">
+                                            Requested: <strong className="text-gray-900">{approvalValidation.targetDays}d</strong>
+                                        </span>
+                                        <span className={`font-bold ${Math.abs(approvalValidation.totalAssigned - approvalValidation.targetDays) < 0.001 ? 'text-emerald-700' : 'text-red-600'}`}>
+                                            Assigned: {approvalValidation.totalAssigned}d / {approvalValidation.targetDays}d
+                                        </span>
                                     </div>
                                 </div>
                             </div>
 
-                            {/* Warning if insufficient balance */}
-                            {(approvalModalLeave.pr_is_paid === 1 && (approvalModalLeave.pr_balance ?? 0) < approvalModalLeave.pr_total_days) && (
-                                <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-red-700 text-xs flex items-start gap-2.5">
-                                    <AlertTriangle className="w-5 h-5 text-red-500 shrink-0 mt-0.5" />
-                                    <div>
-                                        <span className="font-bold">Warning: Insufficient Paid Leave Quota!</span>
-                                        <p className="mt-0.5 text-red-600">
-                                            The employee requested {approvalModalLeave.pr_total_days} days, but only has {approvalModalLeave.pr_balance ?? 0} days remaining in this leave type.
-                                            Approving this will deduct the quota below zero unless converted to Unpaid (LOP).
-                                        </p>
+                            {/* Hard Validation Warning Box + 1-Click Auto-Split Helper */}
+                            {approvalValidation.errors.length > 0 && (
+                                <div className="p-3.5 bg-red-50 border border-red-200 rounded-xl text-red-700 text-xs space-y-2">
+                                    <div className="flex items-start gap-2">
+                                        <AlertTriangle className="w-5 h-5 text-red-500 shrink-0 mt-0.5" />
+                                        <div className="space-y-1 flex-1">
+                                            <div className="font-bold text-red-800">Cannot Approve — Please fix the following:</div>
+                                            <ul className="list-disc pl-4 space-y-0.5">
+                                                {approvalValidation.errors.map((errMsg, i) => (
+                                                    <li key={i}>{errMsg}</li>
+                                                ))}
+                                            </ul>
+                                        </div>
                                     </div>
-                                </div>
-                            )}
-
-                            {/* Other Balances for this Employee */}
-                            {approvalModalLeave.all_entitlements && approvalModalLeave.all_entitlements.length > 0 && (
-                                <div className="border-t border-gray-200 pt-3">
-                                    <span className="text-xs font-bold text-gray-700 uppercase block mb-1.5">
-                                        Other Leave Quotas for this Employee:
-                                    </span>
-                                    <div className="flex flex-wrap gap-1.5">
-                                        {approvalModalLeave.all_entitlements.map(ent => (
-                                            <span 
-                                                key={ent.pr_leave_type_id}
-                                                className={`text-[11px] px-2 py-1 rounded-md border font-medium ${
-                                                    ent.pr_leave_type_id === approvalModalLeave.pr_leave_type_id
-                                                        ? 'bg-blue-100 text-blue-900 border-blue-300 font-bold'
-                                                        : 'bg-gray-100 text-gray-700 border-gray-200'
-                                                }`}
+                                    {approvalValidation.canAutoSplit && (
+                                        <div className="pt-1 pl-7">
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    const auto = approvalValidation.canAutoSplit!;
+                                                    setSplitRows((prev) => {
+                                                        const next: Array<{ key: string; pr_leave_type_id: string; days: string }> = [];
+                                                        prev.forEach((r, i) => {
+                                                            if (i === auto.rowIdx) {
+                                                                if (auto.cappedDays > 0) {
+                                                                    next.push({ ...r, days: String(auto.cappedDays) });
+                                                                }
+                                                            } else {
+                                                                next.push(r);
+                                                            }
+                                                        });
+                                                        next.push({
+                                                            key: `row-auto-unpaid-${Date.now()}`,
+                                                            pr_leave_type_id: auto.unpaidId,
+                                                            days: String(auto.excessDays),
+                                                        });
+                                                        return next;
+                                                    });
+                                                }}
+                                                className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-[11px] font-bold shadow-xs cursor-pointer"
                                             >
-                                                {ent.pr_leave_name}: <span className="font-bold">{ent.pr_balance}</span>/{ent.pr_total_allocated} left ({ent.pr_is_paid ? 'Paid' : 'Unpaid'})
-                                            </span>
-                                        ))}
-                                    </div>
+                                                Auto-Split: {approvalValidation.canAutoSplit.cappedDays > 0 ? `${approvalValidation.canAutoSplit.cappedDays}d ${approvalValidation.canAutoSplit.typeName} + ` : ''}{approvalValidation.canAutoSplit.excessDays}d {approvalValidation.canAutoSplit.unpaidName}
+                                            </button>
+                                        </div>
+                                    )}
                                 </div>
                             )}
                         </div>
@@ -1501,22 +1859,22 @@ export default function LeaveRequestPage() {
                                 type="button"
                                 onClick={() => setApprovalModalLeave(null)}
                                 disabled={actionLoading}
-                                className="px-4 py-2 text-xs font-semibold text-gray-700 bg-white hover:bg-gray-100 border border-gray-300 rounded-lg transition-colors"
+                                className="px-4 py-2 text-xs font-semibold text-gray-700 bg-white hover:bg-gray-100 border border-gray-300 rounded-lg transition-colors cursor-pointer"
                             >
                                 Cancel
                             </button>
                             <button
                                 type="button"
-                                onClick={() => handleUpdateStatus(approvalModalLeave.pr_leave_request_id, 'APPROVED')}
-                                disabled={actionLoading}
-                                className="px-5 py-2 text-xs font-bold text-white bg-green-600 hover:bg-green-700 rounded-lg transition-colors shadow-sm flex items-center gap-1.5"
+                                onClick={handleConfirmSplitApproval}
+                                disabled={actionLoading || !approvalValidation.isValid}
+                                className="px-5 py-2 text-xs font-bold text-white bg-green-600 hover:bg-green-700 disabled:bg-gray-400 disabled:cursor-not-allowed rounded-lg transition-colors shadow-sm flex items-center gap-1.5 cursor-pointer"
                             >
                                 {actionLoading ? (
                                     <span>Processing Approval...</span>
                                 ) : (
                                     <>
                                         <CheckCircle2 className="w-4 h-4" />
-                                        Confirm & Approve Leave
+                                        Confirm &amp; Approve Leave
                                     </>
                                 )}
                             </button>

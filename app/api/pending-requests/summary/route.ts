@@ -1,8 +1,13 @@
 import { NextResponse } from 'next/server';
 import { verifyAuth } from '../../utils/auth';
 import { executeQuery } from '../../utils/db';
+import { sqlEmployeeJoinOn } from '@/lib/utils/employeeSql';
 
 export const dynamic = 'force-dynamic';
+
+interface CountRow {
+    count?: number | string;
+}
 
 export async function GET(req: Request) {
     try {
@@ -23,7 +28,7 @@ export async function GET(req: Request) {
             LEFT JOIN pr_employee_master emp ON lr.pr_employee_id = emp.pr_employee_id
             WHERE lr.pr_status = 'PENDING'
         `;
-        const leaveParams: any[] = [];
+        const leaveParams: Array<string | number> = [];
         if (!isSuperAdmin) {
             if (companyId) {
                 leaveQuery += ` AND (lr.pr_company_id = ? OR lr.pr_company_id IS NULL)`;
@@ -41,7 +46,7 @@ export async function GET(req: Request) {
             LEFT JOIN pr_employee_master emp ON u.pr_employee_id = emp.pr_employee_id
             WHERE u.pr_password_update_status = 'PENDING'
         `;
-        const passwordParams: any[] = [];
+        const passwordParams: Array<string | number> = [];
         if (!isSuperAdmin) {
             if (companyId) {
                 passwordQuery += ` AND (u.pr_company_id = ? OR u.pr_company_id IS NULL)`;
@@ -53,19 +58,44 @@ export async function GET(req: Request) {
             }
         }
 
+        // 3. Pending Permission Requests (pr_status = 'PENDING')
+        let permissionQuery = `
+            SELECT COUNT(*) as count
+            FROM pr_permission_entry p
+            LEFT JOIN pr_employee_master emp ON ${sqlEmployeeJoinOn('p', 'emp', { preference: 'pk_first' })}
+            WHERE p.pr_status = 'PENDING'
+              AND (emp.pr_employee_type IS NULL OR emp.pr_employee_type != 'DRIVER')
+        `;
+        const permissionParams: Array<string | number> = [];
+        if (!isSuperAdmin) {
+            if (companyId) {
+                permissionQuery += ` AND (emp.pr_company_id = ? OR (emp.pr_company_id IS NULL AND (p.pr_company_id = ? OR p.pr_company_id IS NULL)))`;
+                permissionParams.push(companyId, companyId);
+            }
+            if (managerEmployeeId) {
+                permissionQuery += ` AND emp.pr_reporting_to = ?`;
+                permissionParams.push(managerEmployeeId);
+            }
+        }
+
         // Independent counts: run in parallel
-        const [leaveResult, passwordResult]: any[] = await Promise.all([
-            executeQuery(leaveQuery, leaveParams),
-            executeQuery(passwordQuery, passwordParams).catch((pwErr: any) => {
+        const [leaveResult, passwordResult, permissionResult] = await Promise.all([
+            executeQuery(leaveQuery, leaveParams) as Promise<CountRow[]>,
+            (executeQuery(passwordQuery, passwordParams) as Promise<CountRow[]>).catch((pwErr: unknown) => {
                 console.warn('[pending-requests/summary] Password requests count skipped:', pwErr);
-                return [];
+                return [] as CountRow[];
+            }),
+            (executeQuery(permissionQuery, permissionParams) as Promise<CountRow[]>).catch((permErr: unknown) => {
+                console.warn('[pending-requests/summary] Permission requests count skipped:', permErr);
+                return [] as CountRow[];
             }),
         ]);
         const leaveRequests = Number(leaveResult?.[0]?.count || 0);
         const accountRequests = 0;
         const passwordRequests = Number(passwordResult?.[0]?.count || 0);
+        const permissionRequests = Number(permissionResult?.[0]?.count || 0);
 
-        const totalPending = leaveRequests + passwordRequests;
+        const totalPending = leaveRequests + passwordRequests + permissionRequests;
 
         const res = NextResponse.json({
             success: true,
@@ -73,6 +103,7 @@ export async function GET(req: Request) {
                 leaveRequests,
                 accountRequests,
                 passwordRequests,
+                permissionRequests,
                 totalPending
             }
         });
@@ -81,12 +112,11 @@ export async function GET(req: Request) {
         res.headers.set('Pragma', 'no-cache');
         res.headers.set('Expires', '0');
         return res;
-    } catch (error: any) {
+    } catch (error: unknown) {
         console.error('[pending-requests/summary] Error fetching pending counts:', error);
         return NextResponse.json({
             success: false,
-            message: 'Failed to fetch pending requests summary',
-            error: error?.message || 'Server error'
+            message: 'Failed to fetch pending requests summary'
         }, { status: 500 });
     }
 }

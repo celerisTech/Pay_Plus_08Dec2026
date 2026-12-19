@@ -11,6 +11,13 @@ import { matchesEmployeeFilter, getEmployeeDisplayName } from "@/lib/utils/emplo
 import { EMPLOYEE_TEMPLATE_HEADERS } from "@/lib/utils/excelEmployeeParser";
 import { loadJsPdf, loadStyledXlsx } from "@/lib/lazy-export-libs";
 import { useModal } from "@/components/ModalProvider";
+import {
+    loadEmployeeMasterState,
+    saveEmployeeMasterState,
+    clearLastEditedEmployeeId,
+    syncEmployeePageInUrl,
+    buildEmployeeNavigationUrl,
+} from "@/lib/utils/employeeListState";
 
 function getStoredCompanyId(): string {
     if (typeof window === 'undefined') return '';
@@ -223,6 +230,7 @@ export default function EmployeeMasterView({
     const deletingEmployeeId = deletePopup?.phase === 'deleting' ? deletePopup.employee.id : null;
 
     const initialCompanyId = useMemo(() => companyIdOverride || getStoredCompanyId(), [companyIdOverride]);
+    const [restoredInit] = useState(() => loadEmployeeMasterState(initialCompanyId));
     const [internalCompanyId, setInternalCompanyId] = useState<string>(() => initialCompanyId);
 
     const selectedCompanyId = companyIdOverride !== undefined && companyIdOverride !== ''
@@ -256,25 +264,26 @@ export default function EmployeeMasterView({
         const d = selectedCompanyId ? getCachedData(`/api/department?companyId=${selectedCompanyId}`) : null;
         return d?.data || [];
     });
-    const [selectedDepartmentId, setSelectedDepartmentId] = useState<string>('');
+    const [selectedDepartmentId, setSelectedDepartmentId] = useState<string>(() => restoredInit.departmentId);
 
     const [subdepartments, setSubdepartments] = useState<any[]>(() => {
         const s = selectedCompanyId ? getCachedData(`/api/department-subcategory?company_id=${selectedCompanyId}`) : null;
         return s?.data || (Array.isArray(s) ? s : []);
     });
-    const [selectedSubdepartmentId, setSelectedSubdepartmentId] = useState<string>('');
+    const [selectedSubdepartmentId, setSelectedSubdepartmentId] = useState<string>(() => restoredInit.subdepartmentId);
 
     const [designations, setDesignations] = useState<any[]>(() => {
         const dg = selectedCompanyId ? getCachedData(`/api/designation?company_id=${selectedCompanyId}`) : null;
         return Array.isArray(dg?.data) ? dg.data : (Array.isArray(dg) ? dg : []);
     });
-    const [selectedDesignationId, setSelectedDesignationId] = useState<string>('');
+    const [selectedDesignationId, setSelectedDesignationId] = useState<string>(() => restoredInit.designationId);
 
-    const [selectedStatus, setSelectedStatus] = useState<string>('ACTIVE');
-    const [searchQuery, setSearchQuery] = useState("");
+    const [selectedStatus, setSelectedStatus] = useState<string>(() => restoredInit.status);
+    const [searchQuery, setSearchQuery] = useState(() => restoredInit.search);
     const [loading, setLoading] = useState(!initialCached?.data);
-    const [currentPage, setCurrentPage] = useState<number>(1);
-    const [pageSize, setPageSize] = useState<number>(25);
+    const [currentPage, setCurrentPage] = useState<number>(() => restoredInit.page);
+    const [pageSize, setPageSize] = useState<number>(() => restoredInit.pageSize);
+    const [highlightedEmployeeId, setHighlightedEmployeeId] = useState<number | null>(() => restoredInit.lastEditedEmployeeId ?? null);
     const [showExportMenu, setShowExportMenu] = useState(false);
     const [exportingFormat, setExportingFormat] = useState<'excel' | 'pdf' | null>(null);
     const exportMenuRef = useRef<HTMLDivElement | null>(null);
@@ -287,15 +296,67 @@ export default function EmployeeMasterView({
     const lastRefreshAtRef = useRef(0);
     const hasEmployeesRef = useRef(employees.length > 0);
     hasEmployeesRef.current = employees.length > 0;
+    const hasLoadedOnceRef = useRef<boolean>(Boolean(initialCached?.data && Array.isArray(initialCached.data)));
+    const prevCompanyIdRef = useRef<string>(initialCompanyId);
+    const buildFilterSignature = useCallback(
+        (f: { dept: string; sub: string; desig: string; status: string; search: string; size: number }) =>
+            JSON.stringify(f),
+        []
+    );
+    const lastFilterSignatureRef = useRef<string>(
+        buildFilterSignature({
+            dept: restoredInit.departmentId,
+            sub: restoredInit.subdepartmentId,
+            desig: restoredInit.designationId,
+            status: restoredInit.status,
+            search: restoredInit.search,
+            size: restoredInit.pageSize,
+        })
+    );
 
-    // Reset cascade filters when companyIdOverride changes
+    // Restore saved state when company resolves initially; reset filters & page only when switching between two companies
     useEffect(() => {
-        if (companyIdOverride !== undefined) {
+        if (!selectedCompanyId) return;
+        const prevComp = prevCompanyIdRef.current;
+        if (prevComp === selectedCompanyId) return;
+
+        prevCompanyIdRef.current = selectedCompanyId;
+        if (!prevComp) {
+            const restored = loadEmployeeMasterState(selectedCompanyId);
+            lastFilterSignatureRef.current = buildFilterSignature({
+                dept: restored.departmentId,
+                sub: restored.subdepartmentId,
+                desig: restored.designationId,
+                status: restored.status,
+                search: restored.search,
+                size: restored.pageSize,
+            });
+            setSelectedDepartmentId(restored.departmentId);
+            setSelectedSubdepartmentId(restored.subdepartmentId);
+            setSelectedDesignationId(restored.designationId);
+            setSelectedStatus(restored.status);
+            setSearchQuery(restored.search);
+            setPageSize(restored.pageSize);
+            setCurrentPage(restored.page);
+            setHighlightedEmployeeId(restored.lastEditedEmployeeId ?? null);
+        } else {
+            lastFilterSignatureRef.current = buildFilterSignature({
+                dept: '',
+                sub: '',
+                desig: '',
+                status: 'ACTIVE',
+                search: '',
+                size: pageSize,
+            });
             setSelectedDepartmentId('');
             setSelectedSubdepartmentId('');
             setSelectedDesignationId('');
+            setSelectedStatus('ACTIVE');
+            setSearchQuery('');
+            setCurrentPage(1);
+            setHighlightedEmployeeId(null);
         }
-    }, [companyIdOverride]);
+    }, [selectedCompanyId, pageSize, buildFilterSignature]);
 
     // Fetch companies & listen for company switches when managing company internally
     useEffect(() => {
@@ -398,6 +459,7 @@ export default function EmployeeMasterView({
             const cached = getCachedData(url);
             if (cached?.data && Array.isArray(cached.data)) {
                 applyEmployeesIfChanged(cached.data);
+                hasLoadedOnceRef.current = true;
                 setLoading(false);
                 // Revalidate in background so navigating back always catches server/mobile updates
                 isRefreshingRef.current = true;
@@ -418,6 +480,7 @@ export default function EmployeeMasterView({
         }
 
         if (!silent) {
+            hasLoadedOnceRef.current = false;
             setLoading(true);
         }
         isRefreshingRef.current = true;
@@ -425,10 +488,12 @@ export default function EmployeeMasterView({
             .then(data => {
                 if (selectedCompanyIdRef.current !== companyId) return;
                 applyEmployeesIfChanged(Array.isArray(data?.data) ? data.data : []);
+                hasLoadedOnceRef.current = true;
                 lastRefreshAtRef.current = Date.now();
                 setLoading(false);
             })
             .catch(() => {
+                hasLoadedOnceRef.current = true;
                 setLoading(false);
             })
             .finally(() => {
@@ -554,10 +619,53 @@ export default function EmployeeMasterView({
         return Array.from(set);
     }, [employees]);
 
-    // Reset pagination to page 1 whenever filters or page size change
+    // Reset pagination to page 1 only when filters or page size change from their committed values
     useEffect(() => {
+        const sig = buildFilterSignature({
+            dept: selectedDepartmentId,
+            sub: selectedSubdepartmentId,
+            desig: selectedDesignationId,
+            status: selectedStatus,
+            search: searchQuery,
+            size: pageSize,
+        });
+        if (sig === lastFilterSignatureRef.current) return;
+        lastFilterSignatureRef.current = sig;
         setCurrentPage(1);
-    }, [selectedCompanyId, selectedDepartmentId, selectedSubdepartmentId, selectedDesignationId, selectedStatus, searchQuery, pageSize]);
+    }, [selectedDepartmentId, selectedSubdepartmentId, selectedDesignationId, selectedStatus, searchQuery, pageSize, buildFilterSignature]);
+
+    const persistListState = useCallback(
+        (lastEditedEmpId?: number | null) => {
+            if (!selectedCompanyId) return;
+            saveEmployeeMasterState({
+                companyId: selectedCompanyId,
+                page: currentPage,
+                pageSize,
+                departmentId: selectedDepartmentId,
+                subdepartmentId: selectedSubdepartmentId,
+                designationId: selectedDesignationId,
+                status: selectedStatus,
+                search: searchQuery,
+                lastEditedEmployeeId: lastEditedEmpId !== undefined ? lastEditedEmpId : highlightedEmployeeId,
+            });
+        },
+        [selectedCompanyId, currentPage, pageSize, selectedDepartmentId, selectedSubdepartmentId, selectedDesignationId, selectedStatus, searchQuery, highlightedEmployeeId]
+    );
+
+    useEffect(() => {
+        if (!selectedCompanyId) return;
+        persistListState();
+        syncEmployeePageInUrl(currentPage);
+    }, [selectedCompanyId, currentPage, persistListState]);
+
+    const navigateToEmployee = useCallback(
+        (empId: number, target: 'view' | 'edit') => {
+            persistListState(empId);
+            const basePath = target === 'edit' ? `/employee/edit/${empId}` : `/employee/${empId}`;
+            router.push(buildEmployeeNavigationUrl(basePath, currentPage));
+        },
+        [persistListState, router, currentPage]
+    );
 
     const hasActiveFilters = Boolean(
         selectedDepartmentId ||
@@ -665,15 +773,38 @@ export default function EmployeeMasterView({
     const totalItems = filteredEmployees.length;
     const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
     useEffect(() => {
+        if (loading || !hasLoadedOnceRef.current) return;
         if (currentPage > totalPages) {
             setCurrentPage(totalPages);
         }
-    }, [currentPage, totalPages]);
+    }, [loading, currentPage, totalPages]);
     const startIndex = (currentPage - 1) * pageSize;
     const endIndex = Math.min(startIndex + pageSize, totalItems);
     const paginatedEmployees = useMemo(() => {
         return filteredEmployees.slice(startIndex, endIndex);
     }, [filteredEmployees, startIndex, endIndex]);
+
+    useEffect(() => {
+        if (!highlightedEmployeeId || loading) return;
+        if (!paginatedEmployees.some(emp => emp.id === highlightedEmployeeId)) return;
+
+        clearLastEditedEmployeeId();
+        const frameId = window.requestAnimationFrame(() => {
+            const els = Array.from(
+                document.querySelectorAll(`[data-employee-row-id="${highlightedEmployeeId}"]`)
+            ) as HTMLElement[];
+            const visibleEl = els.find(el => el.offsetParent !== null) || els[0];
+            visibleEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        });
+        const timerId = window.setTimeout(() => {
+            setHighlightedEmployeeId(null);
+        }, 2600);
+
+        return () => {
+            window.cancelAnimationFrame(frameId);
+            window.clearTimeout(timerId);
+        };
+    }, [highlightedEmployeeId, loading, paginatedEmployees]);
 
     const pageEmployeeIds = useMemo(
         () => paginatedEmployees.map(emp => emp.id).filter((id): id is number => Boolean(id)),
@@ -994,7 +1125,8 @@ export default function EmployeeMasterView({
         return paginatedEmployees.map((emp, index) => (
             <tr
                 key={`${emp.id}-${index}`}
-                onClick={() => router.push(`/employee/${emp.id}`)}
+                data-employee-row-id={emp.id}
+                onClick={() => navigateToEmployee(emp.id, 'view')}
                 onMouseEnter={() => {
                     router.prefetch(`/employee/${emp.id}`);
                     router.prefetch(`/employee/edit/${emp.id}`);
@@ -1003,6 +1135,8 @@ export default function EmployeeMasterView({
                 className={
                     deletingEmployeeId === emp.id
                         ? "bg-blue-50/80 opacity-50 pointer-events-none transition-all duration-300"
+                        : highlightedEmployeeId === emp.id
+                        ? "bg-amber-50 hover:bg-amber-100/70 ring-1 ring-inset ring-amber-300 cursor-pointer transition-colors group"
                         : selectedEmployeeIds.has(emp.id)
                         ? "bg-blue-50/70 hover:bg-blue-100/60 cursor-pointer transition-colors group"
                         : "hover:bg-blue-50/50 cursor-pointer transition-colors group"
@@ -1094,7 +1228,7 @@ export default function EmployeeMasterView({
                         <button
                             onClick={(e) => {
                                 e.stopPropagation();
-                                router.push(`/employee/${emp.id}`);
+                                navigateToEmployee(emp.id, 'view');
                             }}
                             className="p-1 rounded text-blue-600 hover:bg-blue-50 hover:text-blue-700 transition duration-200"
                             title="View Employee Profile"
@@ -1108,7 +1242,7 @@ export default function EmployeeMasterView({
                             <button
                                 onClick={(e) => {
                                     e.stopPropagation();
-                                    router.push(`/employee/edit/${emp.id}`);
+                                    navigateToEmployee(emp.id, 'edit');
                                 }}
                                 onMouseEnter={() => {
                                     router.prefetch(`/employee/edit/${emp.id}`);
@@ -1141,7 +1275,7 @@ export default function EmployeeMasterView({
                 </td>
             </tr>
         ));
-    }, [paginatedEmployees, startIndex, router, hasPermission, openDeleteModal, deletingEmployeeId, canDeleteEmployees, selectedEmployeeIds, toggleSelectEmployee]);
+    }, [paginatedEmployees, startIndex, router, navigateToEmployee, hasPermission, openDeleteModal, deletingEmployeeId, highlightedEmployeeId, canDeleteEmployees, selectedEmployeeIds, toggleSelectEmployee]);
 
     if (!hasPermission('EMPLOYEE', 'view')) {
         return (
@@ -1478,7 +1612,15 @@ export default function EmployeeMasterView({
                     {/* Mobile Employee Card List View (< 768px) */}
                     <div className="block md:hidden divide-y divide-gray-200">
                         {paginatedEmployees.map(emp => (
-                            <div key={emp.id} className="p-4 space-y-2.5 bg-white hover:bg-gray-50 transition-colors">
+                            <div
+                                key={emp.id}
+                                data-employee-row-id={emp.id}
+                                className={`p-4 space-y-2.5 transition-colors ${
+                                    highlightedEmployeeId === emp.id
+                                        ? 'bg-amber-50 ring-1 ring-inset ring-amber-300'
+                                        : 'bg-white hover:bg-gray-50'
+                                }`}
+                            >
                                 <div className="flex items-center justify-between">
                                     <div className="flex items-center gap-2.5">
                                         {canDeleteEmployees && (
@@ -1562,7 +1704,7 @@ export default function EmployeeMasterView({
                                     {hasPermission('EMPLOYEE', 'edit') && (
                                         <button
                                             type="button"
-                                            onClick={() => router.push(`/employee/edit/${emp.id}`)}
+                                            onClick={() => navigateToEmployee(emp.id, 'edit')}
                                             onMouseEnter={() => {
                                                 router.prefetch(`/employee/edit/${emp.id}`);
                                                 if (emp.id) prefetchWithCache(`/api/employee/${emp.id}`);

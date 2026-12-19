@@ -21,13 +21,14 @@ export async function GET(req: Request) {
         const seedCompanyId = await resolveActiveCompanyId(user?.companyId);
 
         // Ensure all system modules exist in pr_module_master once per process
-        if (!(globalThis as any)._permissionsModulesEnsuredV15) {
+        if (!(globalThis as any)._permissionsModulesEnsuredV16) {
             const missingModules = [
                 ['SALARY_STRUCTURE', 'Salary Structure'],
                 ['IMPORT', 'Master Setup'],
                 ['BIOMETRIC', 'Bio-metric Sync'],
                 ['MANUAL_ATTENDANCE', 'Attendance Manual Entry'],
                 ['SHIFT_ASSIGNMENT', 'Shift Change / Assignment'],
+                ['SHIFT_TRANSFER', 'Shift Transfer'],
                 ['OVERTIME_HOURS', 'OT Entry'],
                 ['ADVANCE_DEDUCTION', 'Advance & Deduction'],
                 ['LEAVE_APPLY', 'Leave Apply'],
@@ -167,7 +168,7 @@ export async function GET(req: Request) {
             ]);
             clearPermissionCache();
 
-            (globalThis as any)._permissionsModulesEnsuredV15 = true;
+            (globalThis as any)._permissionsModulesEnsuredV16 = true;
         }
 
         const rows: any = await executeQuery(`

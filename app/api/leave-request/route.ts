@@ -250,7 +250,7 @@ export async function GET(req: Request) {
                 lr.pr_leave_type_id,
                 lt.pr_leave_name,
                 lt.pr_leave_code,
-                COALESCE(lt.pr_is_paid, 1) as pr_is_paid,
+                CASE WHEN lr.pr_leave_type_id IS NULL THEN NULL ELSE COALESCE(lt.pr_is_paid, 1) END as pr_is_paid,
                 DATE_FORMAT(lr.pr_from_date, '%Y-%m-%d') as pr_from_date,
                 DATE_FORMAT(lr.pr_to_date, '%Y-%m-%d') as pr_to_date,
                 lr.pr_to_date,
@@ -396,6 +396,7 @@ export async function GET(req: Request) {
                     const groupRunningUsed = new Map<string, number>();
 
                     for (const h of historyRows) {
+                        if (!h.pr_leave_type_id) continue;
                         const cKey = getCanonicalEmpKey(h.master_emp_id, h.master_business_emp_id, h.pr_employee_id);
                         const hKey = `${cKey}_${h.pr_leave_type_id}_${h.pr_year}`;
                         const totalAlloc = entAllocMap.get(hKey) ?? (parseFloat(h.pr_max_per_year) || 0);
@@ -715,36 +716,23 @@ export async function POST(req: Request) {
             return res;
         }
 
-        // Resolve Leave Type ID if missing
-        let resolvedLeaveTypeId = pr_leave_type_id ? Number(pr_leave_type_id) : null;
-        if (!resolvedLeaveTypeId) {
+        // Derive year from from_date
+        const leaveYear = pr_from_date.split('-')[0];
+        const requestedDays = Number.parseFloat(pr_total_days) || 0;
+        const isPermission = requestedDays === 0 || String(pr_leave_duration).includes('Hour') || String(pr_leave_duration).includes('Permission');
+
+        // Keep pr_leave_type_id as NULL for employee-submitted Day-Based Leaves without a selected type.
+        // Admin/HR will assign the Leave Type (or split across types) during approval.
+        let resolvedLeaveTypeId: number | null = pr_leave_type_id ? Number(pr_leave_type_id) : null;
+        if (!resolvedLeaveTypeId && isPermission) {
             const [types]: any = await connection.query(
                 'SELECT pr_leave_type_id FROM pr_leave_type_master WHERE (pr_company_id = ? OR pr_company_id IS NULL) AND pr_is_active = 1 LIMIT 1',
                 [resolvedCompanyId]
             );
             if (types.length > 0) {
                 resolvedLeaveTypeId = types[0].pr_leave_type_id;
-            } else {
-                const [anyActive]: any = await connection.query('SELECT pr_leave_type_id FROM pr_leave_type_master WHERE pr_is_active = 1 LIMIT 1');
-                if (anyActive.length > 0) {
-                    resolvedLeaveTypeId = anyActive[0].pr_leave_type_id;
-                }
             }
         }
-
-        if (!resolvedLeaveTypeId) {
-            const res = NextResponse.json(
-                { success: false, message: 'No active leave types found. Please configure Leave Types in Leave Management master first.' },
-                { status: 400 }
-            );
-            res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-            return res;
-        }
-
-        // Derive year from from_date
-        const leaveYear = pr_from_date.split('-')[0];
-        const requestedDays = Number.parseFloat(pr_total_days) || 0;
-        const isPermission = requestedDays === 0 || String(pr_leave_duration).includes('Hour') || String(pr_leave_duration).includes('Permission');
 
         // 0. Check for overlapping leaves
         const [overlappingLeaves]: any = await connection.query(
@@ -797,26 +785,36 @@ export async function POST(req: Request) {
             return res;
         }
 
-        // 1. Check leave balance before proceeding (Auto-initialize entitlement if missing)
-        const [leaveTypeRows]: any = await connection.query(
-            'SELECT pr_leave_name, pr_is_paid, pr_max_per_year, pr_requires_approval FROM pr_leave_type_master WHERE pr_leave_type_id = ? LIMIT 1',
-            [resolvedLeaveTypeId]
-        );
+        // 1. Check leave balance before proceeding (Only when a Leave Type was selected; unassigned leaves are validated on Admin approval)
+        let isPaidLeave = false;
+        let leaveTypeName = 'Leave (Pending Assignment)';
+        let requiresApproval = 1;
+        let carryForwardAllowed = 0;
+        let maxPerMonth = 0;
+        let leaveTypeRows: any[] = [];
 
-        if (!leaveTypeRows || leaveTypeRows.length === 0) {
-            const res = NextResponse.json(
-                { success: false, message: `Leave Type (ID: ${resolvedLeaveTypeId}) not found in Leave Type Master. Please configure it in Leave Settings.` },
-                { status: 400 }
+        if (resolvedLeaveTypeId) {
+            const [ltRows]: any = await connection.query(
+                'SELECT pr_leave_name, pr_is_paid, pr_max_per_year, pr_max_per_month, pr_carry_forward_allowed, pr_requires_approval FROM pr_leave_type_master WHERE pr_leave_type_id = ? LIMIT 1',
+                [resolvedLeaveTypeId]
             );
-            res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-            return res;
-        }
+            leaveTypeRows = ltRows || [];
 
-        const isPaidLeave = leaveTypeRows[0]?.pr_is_paid === 1;
-        const leaveTypeName = leaveTypeRows[0]?.pr_leave_name || 'Leave';
-        const requiresApproval = leaveTypeRows[0]?.pr_requires_approval === 0 ? 0 : 1;
-        const carryForwardAllowed = Number(leaveTypeRows[0]?.pr_carry_forward_allowed || 0);
-        const maxPerMonth = Number(leaveTypeRows[0]?.pr_max_per_month || 0);
+            if (!leaveTypeRows || leaveTypeRows.length === 0) {
+                const res = NextResponse.json(
+                    { success: false, message: `Leave Type (ID: ${resolvedLeaveTypeId}) not found in Leave Type Master. Please configure it in Leave Settings.` },
+                    { status: 400 }
+                );
+                res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+                return res;
+            }
+
+            isPaidLeave = leaveTypeRows[0]?.pr_is_paid === 1;
+            leaveTypeName = leaveTypeRows[0]?.pr_leave_name || 'Leave';
+            requiresApproval = leaveTypeRows[0]?.pr_requires_approval === 0 ? 0 : 1;
+            carryForwardAllowed = Number(leaveTypeRows[0]?.pr_carry_forward_allowed || 0);
+            maxPerMonth = Number(leaveTypeRows[0]?.pr_max_per_month || 0);
+        }
 
         // Monthly cap & auto-split to LOP when Carry Forward is OFF and Max Days / Month > 0
         let splitLopDays = 0;
@@ -884,46 +882,9 @@ export async function POST(req: Request) {
             }
         }
 
-        let [entitlement]: any = await connection.query(
-            `SELECT pr_balance, pr_total_allocated 
-             FROM pr_employee_leave_entitlement 
-             WHERE (
-                 pr_employee_id = ? 
-                 OR pr_employee_id = (SELECT pr_employee_id FROM pr_employee_master WHERE id = ? LIMIT 1)
-                 OR pr_employee_id = (SELECT id FROM pr_employee_master WHERE pr_employee_id = ? LIMIT 1)
-             )
-             AND pr_leave_type_id = ? AND pr_year = ?`,
-            [pr_employee_id, pr_employee_id, pr_employee_id, resolvedLeaveTypeId, leaveYear]
-        );
-
-        if (entitlement.length === 0) {
-            const defaultAllocated = leaveTypeRows[0]?.pr_max_per_year || 12.00;
-            const [empRows]: any = await connection.query(
-                'SELECT pr_employee_id, pr_company_id FROM pr_employee_master WHERE id = ? OR pr_employee_id = ? LIMIT 1',
-                [pr_employee_id, pr_employee_id]
-            );
-            const targetBusinessEmpId = empRows[0]?.pr_employee_id || pr_employee_id;
-
-            const [entInsRes]: any = await connection.query(
-                `INSERT INTO pr_employee_leave_entitlement (
-                    pr_employee_id, pr_company_id, pr_leave_type_id, pr_year,
-                    pr_total_allocated, pr_used, pr_balance, pr_created_at, pr_updated_at
-                ) VALUES (?, ?, ?, ?, ?, 0.00, ?, NOW(), NOW())`,
-                [targetBusinessEmpId, resolvedCompanyId, resolvedLeaveTypeId, leaveYear, defaultAllocated, defaultAllocated]
-            );
-            await logActivity(
-                resolvedCompanyId ? Number(resolvedCompanyId) : null,
-                'Leave Entitlement',
-                'pr_employee_leave_entitlement',
-                entInsRes.insertId,
-                'INSERT',
-                null,
-                { pr_entitlement_id: entInsRes.insertId, pr_employee_id: targetBusinessEmpId, pr_company_id: resolvedCompanyId, pr_leave_type_id: resolvedLeaveTypeId, pr_year: leaveYear, pr_total_allocated: defaultAllocated, pr_used: 0, pr_balance: defaultAllocated },
-                user?.userId ? String(user.userId) : (user?.username || 'SYSTEM'),
-                Number(targetBusinessEmpId) || null,
-                'pr_employee_leave_entitlement_activity_logs'
-            );
-            const [newEnt]: any = await connection.query(
+        let currentBalance = 0;
+        if (resolvedLeaveTypeId) {
+            let [entitlement]: any = await connection.query(
                 `SELECT pr_balance, pr_total_allocated 
                  FROM pr_employee_leave_entitlement 
                  WHERE (
@@ -934,20 +895,60 @@ export async function POST(req: Request) {
                  AND pr_leave_type_id = ? AND pr_year = ?`,
                 [pr_employee_id, pr_employee_id, pr_employee_id, resolvedLeaveTypeId, leaveYear]
             );
-            entitlement = newEnt;
-        }
 
-        const currentBalance = Number.parseFloat(entitlement[0]?.pr_balance) || 0;
-        if (!isPermission && pr_status !== 'REJECTED' && effectiveRequestedDays > currentBalance) {
-            const payNotice = isPaidLeave ? 'Paid' : 'Unpaid (LOP)';
-            const res = NextResponse.json(
-                { success: false, message: `Insufficient leave balance for ${leaveTypeName} (${payNotice}). Available: ${currentBalance} day(s), Requested: ${effectiveRequestedDays} day(s).` },
-                { status: 400 }
-            );
-            res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-            res.headers.set('Pragma', 'no-cache');
-            res.headers.set('Expires', '0');
-            return res;
+            if (entitlement.length === 0) {
+                const defaultAllocated = leaveTypeRows[0]?.pr_max_per_year || 12.00;
+                const [empRows]: any = await connection.query(
+                    'SELECT pr_employee_id, pr_company_id FROM pr_employee_master WHERE id = ? OR pr_employee_id = ? LIMIT 1',
+                    [pr_employee_id, pr_employee_id]
+                );
+                const targetBusinessEmpId = empRows[0]?.pr_employee_id || pr_employee_id;
+
+                const [entInsRes]: any = await connection.query(
+                    `INSERT INTO pr_employee_leave_entitlement (
+                        pr_employee_id, pr_company_id, pr_leave_type_id, pr_year,
+                        pr_total_allocated, pr_used, pr_balance, pr_created_at, pr_updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 0.00, ?, NOW(), NOW())`,
+                    [targetBusinessEmpId, resolvedCompanyId, resolvedLeaveTypeId, leaveYear, defaultAllocated, defaultAllocated]
+                );
+                await logActivity(
+                    resolvedCompanyId ? Number(resolvedCompanyId) : null,
+                    'Leave Entitlement',
+                    'pr_employee_leave_entitlement',
+                    entInsRes.insertId,
+                    'INSERT',
+                    null,
+                    { pr_entitlement_id: entInsRes.insertId, pr_employee_id: targetBusinessEmpId, pr_company_id: resolvedCompanyId, pr_leave_type_id: resolvedLeaveTypeId, pr_year: leaveYear, pr_total_allocated: defaultAllocated, pr_used: 0, pr_balance: defaultAllocated },
+                    user?.userId ? String(user.userId) : (user?.username || 'SYSTEM'),
+                    Number(targetBusinessEmpId) || null,
+                    'pr_employee_leave_entitlement_activity_logs'
+                );
+                const [newEnt]: any = await connection.query(
+                    `SELECT pr_balance, pr_total_allocated 
+                     FROM pr_employee_leave_entitlement 
+                     WHERE (
+                         pr_employee_id = ? 
+                         OR pr_employee_id = (SELECT pr_employee_id FROM pr_employee_master WHERE id = ? LIMIT 1)
+                         OR pr_employee_id = (SELECT id FROM pr_employee_master WHERE pr_employee_id = ? LIMIT 1)
+                     )
+                     AND pr_leave_type_id = ? AND pr_year = ?`,
+                    [pr_employee_id, pr_employee_id, pr_employee_id, resolvedLeaveTypeId, leaveYear]
+                );
+                entitlement = newEnt;
+            }
+
+            currentBalance = Number.parseFloat(entitlement[0]?.pr_balance) || 0;
+            if (!isPermission && pr_status !== 'REJECTED' && effectiveRequestedDays > currentBalance) {
+                const payNotice = isPaidLeave ? 'Paid' : 'Unpaid (LOP)';
+                const res = NextResponse.json(
+                    { success: false, message: `Insufficient leave balance for ${leaveTypeName} (${payNotice}). Available: ${currentBalance} day(s), Requested: ${effectiveRequestedDays} day(s).` },
+                    { status: 400 }
+                );
+                res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+                res.headers.set('Pragma', 'no-cache');
+                res.headers.set('Expires', '0');
+                return res;
+            }
         }
 
         await connection.beginTransaction();
@@ -964,10 +965,10 @@ export async function POST(req: Request) {
             resolvedEmployeeName = empNameRows[0]?.full_name || null;
         }
 
-        // 1. Determine effective status based on requires_approval
+        // 1. Determine effective status based on requires_approval (Unassigned leaves MUST always stay PENDING until Admin assigns type)
         const userRole = (user?.role || (user as any)?.pr_role || '').toUpperCase();
-        const isAutoApproved = requiresApproval === 0 && pr_status === 'PENDING';
-        const effectiveStatus = isAutoApproved ? 'APPROVED' : pr_status;
+        const isAutoApproved = Boolean(resolvedLeaveTypeId) && requiresApproval === 0 && pr_status === 'PENDING';
+        const effectiveStatus = !resolvedLeaveTypeId ? 'PENDING' : (isAutoApproved ? 'APPROVED' : pr_status);
         const creator = user?.username ? user.username.toUpperCase() : pr_created_by;
         let approvalUser: string | null = null;
         let approverRole: string | null = null;
@@ -988,8 +989,8 @@ export async function POST(req: Request) {
             [pr_employee_id, resolvedEmployeeName, resolvedCompanyId, resolvedLeaveTypeId, pr_from_date, effectiveToDate, effectiveRequestedDays, pr_leave_duration, finalReason, effectiveStatus, approvalUser, approverRole, creator]
         );
 
-        // 2. Update the entitlement ONLY if status is APPROVED
-        if (effectiveStatus === 'APPROVED') {
+        // 2. Update the entitlement ONLY if status is APPROVED and leave type is assigned
+        if (effectiveStatus === 'APPROVED' && resolvedLeaveTypeId) {
             console.log('Updating entitlement for:', { pr_employee_id, pr_leave_type_id: resolvedLeaveTypeId, leaveYear, pr_total_days: effectiveRequestedDays });
             const updateEntitlementQuery = `
                 UPDATE pr_employee_leave_entitlement 
@@ -1017,7 +1018,7 @@ export async function POST(req: Request) {
             console.log('Update result:', updateResult);
         }
 
-        if (effectiveStatus === 'APPROVED') {
+        if (effectiveStatus === 'APPROVED' && resolvedLeaveTypeId) {
             await syncAttendanceForLeave(connection, {
                 employeeId: pr_employee_id,
                 companyId: resolvedCompanyId,
@@ -1362,12 +1363,23 @@ export async function PUT(req: Request) {
             pr_status,
             pr_leave_duration = 'Full Day',
             pr_rejection_reason,
-            pr_approver_role
+            pr_approver_role,
+            split_allocations
         } = body;
+
+        const hasSplitAllocations =
+            pr_status === 'APPROVED' &&
+            Array.isArray(split_allocations) &&
+            split_allocations.length > 0;
 
         const formattedFromDate = pr_from_date.includes('T') ? pr_from_date.split('T')[0] : pr_from_date;
         const formattedToDate = pr_to_date.includes('T') ? pr_to_date.split('T')[0] : pr_to_date;
-        if (!pr_leave_request_id || !pr_leave_type_id || !formattedFromDate || !formattedToDate) {
+        if (
+            !pr_leave_request_id ||
+            !formattedFromDate ||
+            !formattedToDate ||
+            (pr_status === 'APPROVED' && !hasSplitAllocations && !pr_leave_type_id)
+        ) {
             return NextResponse.json(
                 { success: false, message: 'Missing required fields' },
                 { status: 400 }
@@ -1385,10 +1397,10 @@ export async function PUT(req: Request) {
 
         // 0. Check for overlapping leaves
         const [oldRequests]: any = await connection.query(
-            `SELECT pr_employee_id, pr_company_id, pr_leave_type_id, pr_from_date, pr_to_date,
+            `SELECT pr_employee_id, pr_employee_name, pr_company_id, pr_leave_type_id, pr_from_date, pr_to_date,
                     DATE_FORMAT(pr_from_date, '%Y-%m-%d') as pr_from_date_str,
                     DATE_FORMAT(pr_to_date, '%Y-%m-%d') as pr_to_date_str,
-                    pr_total_days, pr_status, pr_leave_duration 
+                    pr_total_days, pr_status, pr_leave_duration, pr_reason, pr_created_by
              FROM pr_leave_request WHERE pr_leave_request_id = ?`,
             [pr_leave_request_id]
         );
@@ -1523,8 +1535,336 @@ export async function PUT(req: Request) {
         const oldYear = new Date(oldLeave.pr_from_date).getFullYear().toString();
         const newYear = new Date(formattedFromDate).getFullYear().toString();
 
-        // 2. Check balance ONLY if new status is APPROVED 
+        // 🚀 ADVANCED SPLIT APPROVAL MODE (e.g., 1d CL + 2d LOP from a single 3-day request)
+        if (hasSplitAllocations && pr_status === 'APPROVED') {
+            const normalizedSplits = split_allocations.map((s: any) => ({
+                pr_leave_type_id: Number(s?.pr_leave_type_id),
+                pr_total_days: Number(s?.pr_total_days),
+                pr_leave_duration: String(s?.pr_leave_duration || pr_leave_duration || 'Full Day'),
+            }));
+
+            for (const s of normalizedSplits) {
+                if (!s.pr_leave_type_id || Number.isNaN(s.pr_leave_type_id) || !s.pr_total_days || s.pr_total_days <= 0) {
+                    await connection.rollback();
+                    return NextResponse.json(
+                        { success: false, message: 'Each split row must have a valid Leave Type and Days greater than 0.' },
+                        { status: 400 }
+                    );
+                }
+            }
+
+            const totalSplitDays = Number(normalizedSplits.reduce((acc: number, s: any) => acc + s.pr_total_days, 0).toFixed(2));
+            const targetDays = Number((Number(pr_total_days || oldLeave.pr_total_days) || 0).toFixed(2));
+            if (Math.abs(totalSplitDays - targetDays) > 0.01) {
+                await connection.rollback();
+                return NextResponse.json(
+                    { success: false, message: `Split days (${totalSplitDays}) must exactly match requested leave days (${targetDays}).` },
+                    { status: 400 }
+                );
+            }
+
+            // Group requested days by leave_type_id so duplicate rows cannot bypass balance limits
+            const groupedDaysByType = new Map<number, number>();
+            for (const s of normalizedSplits) {
+                groupedDaysByType.set(
+                    s.pr_leave_type_id,
+                    Number(((groupedDaysByType.get(s.pr_leave_type_id) || 0) + s.pr_total_days).toFixed(2))
+                );
+            }
+
+            const leaveTypeMetaMap = new Map<number, any>();
+            for (const [ltId, assignedDays] of groupedDaysByType.entries()) {
+                const [ltRows]: any = await connection.query(
+                    'SELECT pr_leave_type_id, pr_leave_name, pr_leave_code, pr_is_paid, pr_max_per_year, pr_max_per_month, pr_carry_forward_allowed FROM pr_leave_type_master WHERE pr_leave_type_id = ? LIMIT 1',
+                    [ltId]
+                );
+                if (!ltRows || ltRows.length === 0) {
+                    await connection.rollback();
+                    return NextResponse.json(
+                        { success: false, message: `Leave Type (ID: ${ltId}) not found in Leave Type Master.` },
+                        { status: 400 }
+                    );
+                }
+                const lt = ltRows[0];
+                leaveTypeMetaMap.set(ltId, lt);
+                const isPaid = Number(lt.pr_is_paid) === 1;
+
+                // Ensure entitlement exists for yearly tracking
+                let [entRows]: any = await connection.query(
+                    `SELECT pr_entitlement_id, pr_balance, pr_total_allocated
+                     FROM pr_employee_leave_entitlement
+                     WHERE (
+                         pr_employee_id = ?
+                         OR pr_employee_id = (SELECT pr_employee_id FROM pr_employee_master WHERE id = ? LIMIT 1)
+                         OR pr_employee_id = (SELECT id FROM pr_employee_master WHERE pr_employee_id = ? LIMIT 1)
+                     ) AND pr_leave_type_id = ? AND pr_year = ?`,
+                    [oldLeave.pr_employee_id, oldLeave.pr_employee_id, oldLeave.pr_employee_id, ltId, newYear]
+                );
+
+                if (isPaid) {
+                    if (entRows.length === 0) {
+                        const defAlloc = Number(lt.pr_max_per_year || 0);
+                        await connection.query(
+                            `INSERT INTO pr_employee_leave_entitlement (
+                                pr_employee_id, pr_company_id, pr_leave_type_id, pr_year,
+                                pr_total_allocated, pr_used, pr_balance, pr_created_at, pr_updated_at
+                            ) VALUES (?, ?, ?, ?, ?, 0.00, ?, NOW(), NOW())`,
+                            [oldLeave.pr_employee_id, oldLeave.pr_company_id, ltId, newYear, defAlloc, defAlloc]
+                        );
+                        const [reloaded]: any = await connection.query(
+                            `SELECT pr_entitlement_id, pr_balance, pr_total_allocated
+                             FROM pr_employee_leave_entitlement
+                             WHERE (
+                                 pr_employee_id = ?
+                                 OR pr_employee_id = (SELECT pr_employee_id FROM pr_employee_master WHERE id = ? LIMIT 1)
+                                 OR pr_employee_id = (SELECT id FROM pr_employee_master WHERE pr_employee_id = ? LIMIT 1)
+                             ) AND pr_leave_type_id = ? AND pr_year = ?`,
+                            [oldLeave.pr_employee_id, oldLeave.pr_employee_id, oldLeave.pr_employee_id, ltId, newYear]
+                        );
+                        entRows = reloaded;
+                    }
+
+                    let availBalance = Number.parseFloat(entRows[0]?.pr_balance) || 0;
+                    if (oldLeave.pr_status === 'APPROVED' && Number(oldLeave.pr_leave_type_id) === ltId && oldYear === newYear) {
+                        availBalance += Number(oldLeave.pr_total_days || 0);
+                    }
+
+                    if (assignedDays > availBalance + 0.001) {
+                        await connection.rollback();
+                        return NextResponse.json(
+                            { success: false, message: `Insufficient balance for ${lt.pr_leave_name}. Available: ${availBalance.toFixed(2)} day(s), Assigned: ${assignedDays.toFixed(2)} day(s).` },
+                            { status: 400 }
+                        );
+                    }
+
+                    // Monthly cap enforcement when Carry Forward is OFF
+                    const carryFwd = Number(lt.pr_carry_forward_allowed || 0);
+                    const maxMonth = Number(lt.pr_max_per_month || 0);
+                    if (carryFwd === 0 && maxMonth > 0) {
+                        const [mRows]: any = await connection.query(
+                            `SELECT COALESCE(SUM(pr_total_days), 0) as used_in_month
+                             FROM pr_leave_request
+                             WHERE (
+                                 pr_employee_id = ?
+                                 OR pr_employee_id = (SELECT pr_employee_id FROM pr_employee_master WHERE id = ? LIMIT 1)
+                                 OR pr_employee_id = (SELECT id FROM pr_employee_master WHERE pr_employee_id = ? LIMIT 1)
+                             )
+                               AND pr_leave_type_id = ?
+                               AND pr_leave_request_id != ?
+                               AND YEAR(pr_from_date) = YEAR(?)
+                               AND MONTH(pr_from_date) = MONTH(?)
+                               AND pr_status != 'REJECTED'`,
+                            [oldLeave.pr_employee_id, oldLeave.pr_employee_id, oldLeave.pr_employee_id, ltId, pr_leave_request_id, formattedFromDate, formattedFromDate]
+                        );
+                        const usedInMonth = Number(mRows[0]?.used_in_month || 0);
+                        const remMonth = Math.max(0, Number((maxMonth - usedInMonth).toFixed(2)));
+                        if (assignedDays > remMonth + 0.001) {
+                            await connection.rollback();
+                            return NextResponse.json(
+                                { success: false, message: `Monthly limit exceeded for ${lt.pr_leave_name}. Monthly limit: ${maxMonth} day(s), Used: ${usedInMonth} day(s), Available this month: ${remMonth} day(s), Assigned: ${assignedDays} day(s).` },
+                                { status: 400 }
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Build list of working dates within [formattedFromDate, formattedToDate]
+            let autoSundayCfg: AutoSundayCompanyLike | null = null;
+            try {
+                await ensureCompanyAutoSundayCol(connection);
+                const [compRows]: any = await connection.query(
+                    `SELECT pr_auto_sunday_week_off,
+                            DATE_FORMAT(pr_auto_sunday_week_off_until, '%Y-%m-%d') AS pr_auto_sunday_week_off_until,
+                            pr_auto_sunday_week_off_history
+                     FROM pr_company_master WHERE pr_company_id = ? LIMIT 1`,
+                    [oldLeave.pr_company_id]
+                );
+                autoSundayCfg = compRows?.[0] || null;
+            } catch {}
+
+            let holidaySet = new Set<string>();
+            try {
+                const [hRows]: any = await connection.query(
+                    `SELECT DATE_FORMAT(pr_holiday_date, '%Y-%m-%d') as h_date
+                     FROM pr_holiday_master
+                     WHERE pr_is_active = 1
+                       AND (pr_company_id = ? OR pr_company_id IS NULL)
+                       AND pr_holiday_date BETWEEN ? AND ?`,
+                    [oldLeave.pr_company_id, formattedFromDate, formattedToDate]
+                );
+                holidaySet = new Set((hRows || []).map((h: any) => String(h.h_date)));
+            } catch {}
+
+            const workingDates: string[] = [];
+            const startD = new Date(`${formattedFromDate}T00:00:00Z`);
+            const endD = new Date(`${formattedToDate}T00:00:00Z`);
+            for (let d = new Date(startD); d <= endD; d.setUTCDate(d.getUTCDate() + 1)) {
+                const dStr = d.toISOString().slice(0, 10);
+                const isSun = d.getUTCDay() === 0;
+                if ((isSun && isAutoSundayWeekOffForDate(autoSundayCfg, dStr)) || holidaySet.has(dStr)) {
+                    continue;
+                }
+                workingDates.push(dStr);
+            }
+            if (workingDates.length === 0) workingDates.push(formattedFromDate);
+
+            // Revert old approved request balance & attendance if previously approved
+            if (oldLeave.pr_status === 'APPROVED' && oldLeave.pr_leave_type_id) {
+                await connection.query(`
+                    UPDATE pr_employee_leave_entitlement
+                    SET pr_used = GREATEST(0, pr_used - ?), pr_balance = pr_balance + ?, pr_updated_at = NOW()
+                    WHERE (
+                        pr_employee_id = ?
+                        OR pr_employee_id = (SELECT pr_employee_id FROM pr_employee_master WHERE id = ? LIMIT 1)
+                        OR pr_employee_id = (SELECT id FROM pr_employee_master WHERE pr_employee_id = ? LIMIT 1)
+                    ) AND pr_leave_type_id = ? AND pr_year = ?
+                `, [oldLeave.pr_total_days, oldLeave.pr_total_days, oldLeave.pr_employee_id, oldLeave.pr_employee_id, oldLeave.pr_employee_id, oldLeave.pr_leave_type_id, oldYear]);
+
+                await syncAttendanceForLeave(connection, {
+                    employeeId: oldLeave.pr_employee_id,
+                    companyId: oldLeave.pr_company_id,
+                    leaveTypeId: oldLeave.pr_leave_type_id,
+                    fromDate: oldLeave.pr_from_date,
+                    toDate: oldLeave.pr_to_date,
+                    action: 'REMOVE'
+                });
+            }
+
+            const approvalUser = user.username ? user.username.toUpperCase() : 'SYSTEM';
+            const approverRole = pr_approver_role || (userRole === 'MANAGER' ? 'MANAGER' : 'ADMIN');
+            let dateCursor = 0;
+
+            const splitRanges: Array<{ ltId: number; days: number; duration: string; from: string; to: string; name: string }> = [];
+            for (const s of normalizedSplits) {
+                const wholeDays = Math.ceil(s.pr_total_days);
+                const startIdx = Math.min(dateCursor, workingDates.length - 1);
+                const endIdx = Math.min(startIdx + Math.max(0, wholeDays - 1), workingDates.length - 1);
+                const segFrom = workingDates[startIdx];
+                const segTo = workingDates[endIdx];
+                if (s.pr_total_days >= 1) {
+                    dateCursor = Math.min(workingDates.length - 1, endIdx + 1);
+                } else {
+                    // Half-day: keep same date cursor if another half-day follows
+                    dateCursor = startIdx;
+                }
+                const ltMeta = leaveTypeMetaMap.get(s.pr_leave_type_id);
+                splitRanges.push({
+                    ltId: s.pr_leave_type_id,
+                    days: s.pr_total_days,
+                    duration: s.pr_total_days === 0.5 && s.pr_leave_duration === 'Full Day' ? 'Morning Half' : s.pr_leave_duration,
+                    from: segFrom,
+                    to: segTo,
+                    name: ltMeta?.pr_leave_name || 'Leave'
+                });
+            }
+
+            // Update original row with the first split segment
+            const firstSeg = splitRanges[0];
+            await connection.query(
+                `UPDATE pr_leave_request
+                 SET pr_leave_type_id = ?, pr_from_date = ?, pr_to_date = ?, pr_total_days = ?, pr_status = 'APPROVED',
+                     pr_leave_duration = ?, pr_approved_by = ?, pr_approver_role = ?, pr_rejection_reason = NULL, pr_approved_at = NOW()
+                 WHERE pr_leave_request_id = ?`,
+                [firstSeg.ltId, firstSeg.from, firstSeg.to, firstSeg.days, firstSeg.duration, approvalUser, approverRole, pr_leave_request_id]
+            );
+
+            // Insert additional rows for remaining split segments
+            for (let i = 1; i < splitRanges.length; i++) {
+                const seg = splitRanges[i];
+                const splitReason = oldLeave.pr_reason
+                    ? `${oldLeave.pr_reason} (Split from #${pr_leave_request_id})`
+                    : `Split from leave request #${pr_leave_request_id}`;
+                await connection.query(
+                    `INSERT INTO pr_leave_request (
+                        pr_employee_id, pr_employee_name, pr_company_id, pr_leave_type_id, pr_from_date, pr_to_date,
+                        pr_total_days, pr_leave_duration, pr_reason, pr_status, pr_approved_by, pr_approver_role,
+                        pr_approved_at, pr_created_by, pr_created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?, NOW(), ?, NOW())`,
+                    [
+                        oldLeave.pr_employee_id,
+                        oldLeave.pr_employee_name || null,
+                        oldLeave.pr_company_id,
+                        seg.ltId,
+                        seg.from,
+                        seg.to,
+                        seg.days,
+                        seg.duration,
+                        splitReason,
+                        approvalUser,
+                        approverRole,
+                        oldLeave.pr_created_by || approvalUser
+                    ]
+                );
+            }
+
+            // Deduct entitlements (only for paid types OR unpaid types that have an entitlement row) & sync attendance
+            for (const seg of splitRanges) {
+                const ltMeta = leaveTypeMetaMap.get(seg.ltId);
+                if (Number(ltMeta?.pr_is_paid) === 1) {
+                    await connection.query(`
+                        UPDATE pr_employee_leave_entitlement
+                        SET pr_used = pr_used + ?, pr_balance = GREATEST(0, pr_balance - ?), pr_updated_at = NOW()
+                        WHERE (
+                            pr_employee_id = ?
+                            OR pr_employee_id = (SELECT pr_employee_id FROM pr_employee_master WHERE id = ? LIMIT 1)
+                            OR pr_employee_id = (SELECT id FROM pr_employee_master WHERE pr_employee_id = ? LIMIT 1)
+                        ) AND pr_leave_type_id = ? AND pr_year = ?
+                    `, [seg.days, seg.days, oldLeave.pr_employee_id, oldLeave.pr_employee_id, oldLeave.pr_employee_id, seg.ltId, newYear]);
+                }
+                await syncAttendanceForLeave(connection, {
+                    employeeId: oldLeave.pr_employee_id,
+                    companyId: oldLeave.pr_company_id,
+                    leaveTypeId: seg.ltId,
+                    fromDate: seg.from,
+                    toDate: seg.to,
+                    action: 'APPLY',
+                    leaveDuration: seg.duration
+                });
+            }
+
+            await connection.commit();
+
+            const splitSummary = splitRanges.map(sr => `${sr.days}d ${sr.name}`).join(' + ');
+            try {
+                await (createNotification as any)({
+                    employeeId: oldLeave.pr_employee_id,
+                    companyId: oldLeave.pr_company_id || user?.companyId || 1,
+                    category: 'LEAVE',
+                    title: 'Leave Approved & Categorized',
+                    message: `Your leave (${formattedFromDate} to ${formattedToDate}, ${targetDays} day(s)) was approved as: ${splitSummary}.`,
+                    relatedId: String(pr_leave_request_id),
+                    actionRoute: 'Leave'
+                });
+            } catch {}
+
+            const res = NextResponse.json({
+                success: true,
+                message: `Leave approved successfully (${splitSummary}).`,
+                splits: splitRanges
+            });
+            res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+            return res;
+        }
+
+        // 2. Check balance ONLY if new status is APPROVED (Single Leave Type Mode)
         if (pr_status === 'APPROVED') {
+            const [ltInfo]: any = await connection.query(
+                'SELECT pr_leave_name, pr_is_paid, pr_max_per_year, pr_max_per_month, pr_carry_forward_allowed FROM pr_leave_type_master WHERE pr_leave_type_id = ?',
+                [pr_leave_type_id]
+            );
+            if (!ltInfo || ltInfo.length === 0) {
+                await connection.rollback();
+                const res = NextResponse.json(
+                    { success: false, message: `Leave Type (ID: ${pr_leave_type_id}) not found in Leave Type Master.` },
+                    { status: 400 }
+                );
+                res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+                return res;
+            }
+            const ltRow = ltInfo[0];
+            const isPaidSingle = Number(ltRow.pr_is_paid) === 1;
+
             let [entitlement]: any = await connection.query(
                 `SELECT pr_balance, pr_total_allocated 
                  FROM pr_employee_leave_entitlement 
@@ -1536,18 +1876,8 @@ export async function PUT(req: Request) {
                 [oldLeave.pr_employee_id, oldLeave.pr_employee_id, oldLeave.pr_employee_id, pr_leave_type_id, newYear]
             );
 
-            if (entitlement.length === 0) {
-                // Auto-create entitlement from leave type if missing
-                const [ltInfo]: any = await connection.query('SELECT pr_leave_name, pr_is_paid, pr_max_per_year FROM pr_leave_type_master WHERE pr_leave_type_id = ?', [pr_leave_type_id]);
-                if (!ltInfo || ltInfo.length === 0) {
-                    const res = NextResponse.json(
-                        { success: false, message: `Leave Type (ID: ${pr_leave_type_id}) not found in Leave Type Master.` },
-                        { status: 400 }
-                    );
-                    res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-                    return res;
-                }
-                const defAllocated = ltInfo[0]?.pr_max_per_year || 12.00;
+            if (entitlement.length === 0 && isPaidSingle) {
+                const defAllocated = ltRow?.pr_max_per_year || 0;
                 const [entPutInsRes]: any = await connection.query(
                     `INSERT INTO pr_employee_leave_entitlement (
                         pr_employee_id, pr_company_id, pr_leave_type_id, pr_year,
@@ -1580,21 +1910,51 @@ export async function PUT(req: Request) {
                 entitlement = newCreatedEnt;
             }
 
-            // Calculate the required balance diff
-            let requiredNewDays = pr_total_days;
-            // If the old one was also APPROVED and in the same type/year, we only need the exact difference
-            if (oldLeave.pr_status === 'APPROVED' && oldLeave.pr_leave_type_id === pr_leave_type_id && oldYear === newYear) {
-                const diff = pr_total_days - oldLeave.pr_total_days;
-                requiredNewDays = Math.max(0, diff);
-            }
+            if (isPaidSingle) {
+                let requiredNewDays = Number(pr_total_days);
+                if (oldLeave.pr_status === 'APPROVED' && oldLeave.pr_leave_type_id === pr_leave_type_id && oldYear === newYear) {
+                    const diff = Number(pr_total_days) - Number(oldLeave.pr_total_days);
+                    requiredNewDays = Math.max(0, diff);
+                }
 
-            const currentBalance = Number.parseFloat(entitlement[0]?.pr_balance) || 0;
-            if (requiredNewDays > currentBalance) {
-                await connection.rollback();
-                return NextResponse.json(
-                    { success: false, message: `Insufficient leave balance to approve this request. Available: ${currentBalance} day(s), Requested: ${requiredNewDays} day(s).` },
-                    { status: 400 }
-                );
+                const currentBalance = Number.parseFloat(entitlement[0]?.pr_balance) || 0;
+                if (requiredNewDays > currentBalance + 0.001) {
+                    await connection.rollback();
+                    return NextResponse.json(
+                        { success: false, message: `Insufficient leave balance for ${ltRow.pr_leave_name}. Available: ${currentBalance} day(s), Requested: ${requiredNewDays} day(s). Use Split Approval to assign excess days to an unpaid leave type.` },
+                        { status: 400 }
+                    );
+                }
+
+                // Monthly cap enforcement when Carry Forward is OFF
+                const carryFwd = Number(ltRow.pr_carry_forward_allowed || 0);
+                const maxMonth = Number(ltRow.pr_max_per_month || 0);
+                if (carryFwd === 0 && maxMonth > 0) {
+                    const [mRows]: any = await connection.query(
+                        `SELECT COALESCE(SUM(pr_total_days), 0) as used_in_month
+                         FROM pr_leave_request
+                         WHERE (
+                             pr_employee_id = ?
+                             OR pr_employee_id = (SELECT pr_employee_id FROM pr_employee_master WHERE id = ? LIMIT 1)
+                             OR pr_employee_id = (SELECT id FROM pr_employee_master WHERE pr_employee_id = ? LIMIT 1)
+                         )
+                           AND pr_leave_type_id = ?
+                           AND pr_leave_request_id != ?
+                           AND YEAR(pr_from_date) = YEAR(?)
+                           AND MONTH(pr_from_date) = MONTH(?)
+                           AND pr_status != 'REJECTED'`,
+                        [oldLeave.pr_employee_id, oldLeave.pr_employee_id, oldLeave.pr_employee_id, pr_leave_type_id, pr_leave_request_id, formattedFromDate, formattedFromDate]
+                    );
+                    const usedInMonth = Number(mRows[0]?.used_in_month || 0);
+                    const remMonth = Math.max(0, Number((maxMonth - usedInMonth).toFixed(2)));
+                    if (Number(pr_total_days) > remMonth + 0.001) {
+                        await connection.rollback();
+                        return NextResponse.json(
+                            { success: false, message: `Monthly limit exceeded for ${ltRow.pr_leave_name}. Limit: ${maxMonth} day(s)/month, Available this month: ${remMonth} day(s), Assigned: ${pr_total_days} day(s). Use Split Approval to assign excess days to an unpaid leave type.` },
+                            { status: 400 }
+                        );
+                    }
+                }
             }
         }
 
@@ -1664,7 +2024,7 @@ export async function PUT(req: Request) {
             SET pr_leave_type_id = ?, pr_from_date = ?, pr_to_date = ?, pr_total_days = ?, pr_status = ?, pr_leave_duration = ?,
                 pr_approved_by = ?, pr_approver_role = ?, pr_rejection_reason = ?, pr_approved_at = ${ (pr_status === 'APPROVED' || pr_status === 'REJECTED') ? 'NOW()' : 'NULL' }
             WHERE pr_leave_request_id = ?
-        `,[pr_leave_type_id, formattedFromDate, formattedToDate, pr_total_days, pr_status, pr_leave_duration, approvalUser, approverRole, rejectionReason, pr_leave_request_id]);
+        `,[pr_leave_type_id || null, formattedFromDate, formattedToDate, pr_total_days, pr_status, pr_leave_duration, approvalUser, approverRole, rejectionReason, pr_leave_request_id]);
 
         const [newRequests]: any = await connection.query(
             `SELECT pr_employee_id, pr_company_id, pr_leave_type_id, pr_from_date, pr_to_date, pr_total_days, pr_status, pr_leave_duration 
@@ -1734,7 +2094,7 @@ export async function PUT(req: Request) {
             }
         }
 
-        if (oldLeave.pr_status === 'APPROVED') {
+        if (oldLeave.pr_status === 'APPROVED' && oldLeave.pr_leave_type_id) {
             await syncAttendanceForLeave(connection, {
                 employeeId: oldLeave.pr_employee_id,
                 companyId: oldLeave.pr_company_id,
@@ -1745,7 +2105,7 @@ export async function PUT(req: Request) {
             });
         }
 
-        if (pr_status === 'APPROVED') {
+        if (pr_status === 'APPROVED' && pr_leave_type_id) {
             await syncAttendanceForLeave(connection, {
                 employeeId: oldLeave.pr_employee_id,
                 companyId: oldLeave.pr_company_id,

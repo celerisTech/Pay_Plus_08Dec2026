@@ -101,8 +101,16 @@ export default function QuickActionsHeader() {
                 badgeBg: '#f3e8ff',
                 badgeText: '#7e22ce',
             },
+            {
+                label: 'Permission Requests',
+                count: counts.permissionRequests,
+                href: '/permissions?status=PENDING',
+                dotColor: '#2563eb',
+                badgeBg: '#dbeafe',
+                badgeText: '#1d4ed8',
+            },
         ],
-        [counts.leaveRequests, counts.passwordRequests]
+        [counts.leaveRequests, counts.passwordRequests, counts.permissionRequests]
     );
 
     const isModuleActive = (href: string) => {

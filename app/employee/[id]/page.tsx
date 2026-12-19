@@ -8,6 +8,7 @@ import { authenticatedFetch } from "@/app/utils/authHelper";
 import { fetchWithCache, getCachedData, clearApiCache, subscribeApiCache } from "@/lib/apiCache";
 import { EmployeeBottomActionBar } from "@/components/EmployeeBottomActionBar";
 import { getEmployeeDisplayName } from "@/lib/utils/employeeFilter";
+import { getEmployeeMasterReturnUrl, buildEmployeeNavigationUrl } from "@/lib/utils/employeeListState";
 import {
   User,
   Building2,
@@ -27,7 +28,6 @@ import {
   ExternalLink,
   History,
   X,
-  Trash2,
   Camera,
   ScanFace
 } from "lucide-react";
@@ -59,9 +59,6 @@ export default function EmployeeDetailPage() {
   const isClickScrolling = useRef(false);
 
   const [faceTemplates, setFaceTemplates] = useState<any[]>([]);
-  const [isDeletingFace, setIsDeletingFace] = useState(false);
-  const [showDeleteFaceModal, setShowDeleteFaceModal] = useState(false);
-  const [targetDeleteTemplateId, setTargetDeleteTemplateId] = useState<string | null>(null);
 
   const steps = [
     'Personal Info',
@@ -214,37 +211,6 @@ export default function EmployeeDetailPage() {
     };
   }, [id]);
 
-  const handleDeleteFaceTemplates = async (singleTemplateId?: string) => {
-    setIsDeletingFace(true);
-    try {
-      const empIdOrPrId = data?.employee?.pr_employee_id || id;
-      const url = singleTemplateId
-        ? `/api/face-templates?template_id=${encodeURIComponent(singleTemplateId)}`
-        : `/api/face-templates?employee_id=${encodeURIComponent(empIdOrPrId)}`;
-
-      const res = await authenticatedFetch(url, { method: 'DELETE' });
-      const result = await res.json();
-
-      if (res.ok && result.success) {
-        clearApiCache('/api/employee');
-        if (singleTemplateId) {
-          setFaceTemplates(prev => prev.filter(t => t.template_id !== singleTemplateId));
-        } else {
-          setFaceTemplates([]);
-        }
-      } else {
-        alert(result.message || "Failed to delete face templates");
-      }
-    } catch (err: any) {
-      console.error("Error deleting face templates:", err);
-      alert("Error deleting face templates");
-    } finally {
-      setIsDeletingFace(false);
-      setShowDeleteFaceModal(false);
-      setTargetDeleteTemplateId(null);
-    }
-  };
-
   if (loading) {
     return (
       <div className="flex flex-col items-center justify-center min-h-screen w-full bg-white">
@@ -262,7 +228,7 @@ export default function EmployeeDetailPage() {
           <h2 className="text-lg font-bold text-gray-900 mb-1">Employee Not Found</h2>
           <p className="text-xs text-gray-600 mb-4">No employee data found for the specified ID.</p>
           <button
-            onClick={() => router.push('/import?module=employee')}
+            onClick={() => router.push(getEmployeeMasterReturnUrl())}
             className="px-3.5 py-1.5 bg-gray-800 text-white rounded text-xs font-semibold hover:bg-gray-900 transition-colors inline-flex items-center gap-1"
           >
             <ChevronLeft size={15} /> Back to Employee List
@@ -337,7 +303,7 @@ export default function EmployeeDetailPage() {
       <div className="sticky top-0 z-40 bg-white/95 backdrop-blur-md py-2 px-1 mb-4 flex flex-row justify-between items-center border-b border-gray-200 gap-2">
         <h1 className="text-xl sm:text-2xl font-extrabold text-gray-900 tracking-tight flex items-center gap-2">
           <button
-            onClick={() => router.push('/import?module=employee')}
+            onClick={() => router.push(getEmployeeMasterReturnUrl())}
             className="p-1 rounded text-gray-600 hover:text-gray-900 hover:bg-gray-100 transition-colors"
             title="Back to List"
           >
@@ -384,7 +350,7 @@ export default function EmployeeDetailPage() {
           {hasPermission('EMPLOYEE', 'edit') && (
             <button
               type="button"
-              onClick={() => router.push(`/employee/edit/${id}`)}
+              onClick={() => router.push(buildEmployeeNavigationUrl(`/employee/edit/${id}`))}
               onMouseEnter={() => {
                 router.prefetch(`/employee/edit/${id}`);
               }}
@@ -1056,25 +1022,13 @@ export default function EmployeeDetailPage() {
           </div>
         </div>
 
-        {/* SECTION 12: Face Templates & Biometrics */}
+        {/* SECTION 12: Face Templates & Biometrics (View-Only) */}
         <div id="view-step-11" className={`bg-white border border-gray-300 shadow-sm overflow-hidden rounded-lg ${viewMode === 'steps' && currentStep !== 11 ? 'hidden' : ''}`}>
           <div className="bg-gray-100 px-3.5 py-2 border-b border-gray-300 flex items-center justify-between">
             <div className="flex items-center gap-1.5">
               <ScanFace className="w-4 h-4 text-purple-700" />
               <h3 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-gray-800">12. Face Templates & Biometric Enrolment</h3>
             </div>
-            {faceTemplates.length > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  setTargetDeleteTemplateId(null);
-                  setShowDeleteFaceModal(true);
-                }}
-                className="px-3 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-xs font-bold transition-colors flex items-center gap-1 shadow-xs cursor-pointer"
-              >
-                <Trash2 size={13} /> Clear / Delete All Face Templates
-              </button>
-            )}
           </div>
 
           <div className="p-4 space-y-4">
@@ -1149,8 +1103,7 @@ export default function EmployeeDetailPage() {
                         <th className="px-3.5 py-2 border-r border-gray-300">Template ID</th>
                         <th className="px-3.5 py-2 border-r border-gray-300 text-center">Quality Score</th>
                         <th className="px-3.5 py-2 border-r border-gray-300">Model Version</th>
-                        <th className="px-3.5 py-2 border-r border-gray-300">Captured At</th>
-                        <th className="px-3.5 py-2 text-center">Action</th>
+                        <th className="px-3.5 py-2">Captured At</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-200 font-medium">
@@ -1170,21 +1123,8 @@ export default function EmployeeDetailPage() {
                           <td className="px-3.5 py-2 border-r border-gray-300 text-gray-700">
                             {ft.model_version || 'ArcFace'}
                           </td>
-                          <td className="px-3.5 py-2 border-r border-gray-300 text-gray-700">
+                          <td className="px-3.5 py-2 text-gray-700">
                             {formatDate(ft.created_at)}
-                          </td>
-                          <td className="px-3.5 py-2 text-center">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setTargetDeleteTemplateId(ft.template_id);
-                                setShowDeleteFaceModal(true);
-                              }}
-                              className="px-2 py-1 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded text-xs font-bold transition-colors inline-flex items-center gap-1"
-                              title="Delete this single pose template"
-                            >
-                              <Trash2 size={12} /> Delete
-                            </button>
                           </td>
                         </tr>
                       ))}
@@ -1197,64 +1137,6 @@ export default function EmployeeDetailPage() {
         </div>
 
       </div>
-
-      {/* Delete Face Confirmation Modal */}
-      {showDeleteFaceModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-lg border border-gray-300 shadow-2xl max-w-md w-full p-5 space-y-4 animate-in zoom-in-95 duration-150">
-            <div className="flex items-center gap-3 text-red-600">
-              <div className="p-3 bg-red-100 rounded-full">
-                <Trash2 className="w-6 h-6" />
-              </div>
-              <div>
-                <h3 className="text-base font-extrabold text-gray-900">
-                  {targetDeleteTemplateId ? 'Delete Face Pose Template?' : 'Delete All Face Templates?'}
-                </h3>
-                <p className="text-xs text-gray-500">This action cannot be undone.</p>
-              </div>
-            </div>
-
-            <div className="bg-amber-50 border border-amber-200 rounded p-3 text-xs text-amber-800 font-medium">
-              {targetDeleteTemplateId ? (
-                <span>Are you sure you want to delete this face pose template for <strong>{getEmployeeDisplayName(employee)}</strong>?</span>
-              ) : (
-                <span>Are you sure you want to delete <strong>ALL ({faceTemplates.length}) face templates</strong> for <strong>{getEmployeeDisplayName(employee)}</strong> (ID: {employee.pr_employee_id})? Biometric face recognition for this employee will be cleared.</span>
-              )}
-            </div>
-
-            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-gray-200">
-              <button
-                type="button"
-                disabled={isDeletingFace}
-                onClick={() => {
-                  setShowDeleteFaceModal(false);
-                  setTargetDeleteTemplateId(null);
-                }}
-                className="px-4 py-2 bg-gray-100 hover:bg-gray-200 text-gray-800 rounded text-xs font-bold transition-colors cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={isDeletingFace}
-                onClick={() => handleDeleteFaceTemplates(targetDeleteTemplateId || undefined)}
-                className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded text-xs font-bold transition-colors flex items-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-50"
-              >
-                {isDeletingFace ? (
-                  <>
-                    <span className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
-                    Deleting...
-                  </>
-                ) : (
-                  <>
-                    <Trash2 size={14} /> Confirm & Delete
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {viewMode === 'steps' && (
         <EmployeeBottomActionBar>

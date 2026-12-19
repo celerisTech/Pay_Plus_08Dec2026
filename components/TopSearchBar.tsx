@@ -213,6 +213,15 @@ const STATIC_SEARCH_ITEMS: StaticItem[] = [
         keywords: ['shift change', 'assign shift', 'shift assignment', 'roster', 'shift roster'],
         icon: Clock,
     },
+    // {
+    //     id: 'shift-transfer',
+    //     title: 'Shift Transfer',
+    //     category: 'Process - Entry',
+    //     description: 'Temporarily transfer an employee to another shift for a date range',
+    //     href: '/shift-transfer',
+    //     keywords: ['shift transfer', 'temporary shift', 'leave replacement', 'cover shift', 'shift swap'],
+    //     icon: Clock,
+    // },
     {
         id: 'manual-ot-entry',
         title: 'OT Entry',

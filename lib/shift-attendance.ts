@@ -102,6 +102,57 @@ export async function getEmployeeShiftForDate(
     attendanceDate: string
 ): Promise<EmployeeShiftAssignment | null> {
     try {
+        let rows: RowDataPacket[] = [];
+
+        // 1. Check for an active temporary shift transfer covering attendanceDate
+        try {
+            const transferQuery = `
+                SELECT 
+                    s.pr_shift_id,
+                    s.pr_start_time,
+                    s.pr_end_time,
+                    s.pr_grace_in_minutes,
+                    s.pr_grace_out_minutes,
+                    s.pr_break_minutes,
+                    s.pr_is_night_shift,
+                    s.pr_is_saturday_short_day,
+                    s.pr_short_days,
+                    s.pr_saturday_start_time,
+                    s.pr_saturday_end_time,
+                    s.pr_saturday_break_minutes,
+                    s.pr_saturday_grace_in_minutes,
+                    s.pr_saturday_grace_out_minutes,
+                    s.pr_saturday_full_day_hours,
+                    e.id as emp_db_id,
+                    e.pr_employee_id as emp_business_id,
+                    e.pr_company_id as emp_company_id,
+                    COALESCE(e.pr_ot_applicable, 'NO') as emp_ot_applicable,
+                    DATE_FORMAT(e.pr_ot_date, '%Y-%m-%d') as emp_ot_date,
+                    c.pr_full_day_hours
+                FROM pr_shift_transfer st
+                INNER JOIN pr_shift_master s ON st.pr_to_shift_id = s.pr_shift_id
+                JOIN pr_employee_master e ON (st.pr_employee_id = e.id OR st.pr_employee_id = e.pr_employee_id)
+                LEFT JOIN pr_company_master c ON e.pr_company_id = c.pr_company_id
+                WHERE (e.id = ? OR e.pr_employee_id = ? OR e.pr_employee_code = ?)
+                AND st.pr_status = 'active'
+                AND s.pr_is_active = 1
+                AND ? BETWEEN st.pr_from_date AND st.pr_to_date
+                ORDER BY st.pr_transfer_id DESC
+                LIMIT 1
+            `;
+            const [transferRows] = await pool.query<RowDataPacket[]>(transferQuery, [
+                employeeId,
+                employeeId,
+                String(employeeId),
+                attendanceDate,
+            ]);
+            if (transferRows.length > 0) {
+                rows = transferRows;
+            }
+        } catch {
+            // Ignore if pr_shift_transfer table does not exist yet
+        }
+
         const query = `
             SELECT 
                 s.pr_shift_id,
@@ -137,11 +188,11 @@ export async function getEmployeeShiftForDate(
             LIMIT 1
         `;
 
-        let rows: RowDataPacket[] = [];
-        try {
-            const [result] = await pool.query<RowDataPacket[]>(query, [employeeId, employeeId, String(employeeId), attendanceDate]);
-            rows = result;
-        } catch (err: any) {
+        if (rows.length === 0) {
+            try {
+                const [result] = await pool.query<RowDataPacket[]>(query, [employeeId, employeeId, String(employeeId), attendanceDate]);
+                rows = result;
+            } catch (err: any) {
             if (err?.code === 'ER_BAD_FIELD_ERROR' || err?.errno === 1054) {
                 // Fallback query without optional Saturday columns if table schema doesn't have them
                 const fallbackQuery = `
@@ -175,6 +226,7 @@ export async function getEmployeeShiftForDate(
             } else {
                 throw err;
             }
+        }
         }
 
         if (rows.length === 0) return null;

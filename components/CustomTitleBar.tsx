@@ -293,6 +293,8 @@ const CustomTitleBar = () => {
             "/shift-management": "Shift Master",
             "/shift-assignment": "Shift Change / Assignment",
             "/shift-assignment/history": "Shift Assignment History",
+            "/shift-transfer": "Shift Transfer",
+            "/shift-transfer/history": "Shift Transfer History",
             "/driver_trips": "Driver Trips",
             "/mess-settings": "Mess Whatsapp Alert",
             "/transfer": "Employee Transfers",
@@ -316,6 +318,7 @@ const CustomTitleBar = () => {
         };
         if (routeMap[path]) return routeMap[path];
         if (path.startsWith("/shift-assignment/history")) return "Shift Assignment History";
+        if (path.startsWith("/shift-transfer/history")) return "Shift Transfer History";
         const segment = path.split("/").filter(Boolean).pop() || "";
         return segment
             .replace(/[-_]/g, " ")

@@ -120,6 +120,20 @@ export async function GET(req: Request) {
               AND pr_is_deleted = 0
         `, queryParams);
 
+        const rawRows: any[] = rows || [];
+        const seenKeys = new Set<string>();
+        const dedupedRows = rawRows.filter((row: any) => {
+            const key = [
+                String(row.category || '').toUpperCase(),
+                String(row.title || '').trim().toLowerCase(),
+                String(row.message || '').trim().toLowerCase(),
+                String(row.related_id || '').trim(),
+            ].join('|');
+            if (seenKeys.has(key)) return false;
+            seenKeys.add(key);
+            return true;
+        });
+
         const counts = countBreakdownRows[0] || {};
         const unreadCount = scope === 'company' 
             ? Number(counts.company_unread || 0)
@@ -130,7 +144,7 @@ export async function GET(req: Request) {
         const res = NextResponse.json({
             success: true,
             scope,
-            data: rows || [],
+            data: dedupedRows,
             unread_count: unreadCount,
             all_unread_count: Number(counts.all_unread || 0),
             personal_unread_count: Number(counts.personal_unread || 0),

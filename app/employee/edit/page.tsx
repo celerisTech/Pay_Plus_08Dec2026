@@ -10,6 +10,7 @@ import { authenticatedFetch } from "@/app/utils/authHelper";
 import { clearApiCache, fetchWithCache, getCachedData } from "@/lib/apiCache";
 import { parseJsonSafely } from "@/lib/safeJson";
 import { formatEmployeeName } from "@/lib/utils/employeeFilter";
+import { getEmployeeMasterReturnUrl } from "@/lib/utils/employeeListState";
 import { SalaryStructureForm, SalaryStructureFormHandle } from '@/components/SalaryStructureForm';
 import { LeaveCheckboxDropdown } from '@/components/LeaveCheckboxDropdown';
 import { EmployeeBottomActionBar } from '@/components/EmployeeBottomActionBar';
@@ -929,7 +930,7 @@ export default function EditEmployeePage() {
                 fetchTransferHistory(employeeId);
             } else {
                 await showAlert("Failed to load employee data", "error");
-                router.push('/import?module=employee');
+                router.push(getEmployeeMasterReturnUrl());
             }
         } catch (error) {
             console.error(error);
@@ -3349,7 +3350,7 @@ export default function EditEmployeePage() {
                 }
                 if (redirect) {
                     await showAlert('Employee updated successfully!', 'success');
-                    router.push('/import?module=employee');
+                    router.push(getEmployeeMasterReturnUrl());
                 } else if (showSuccessAlert) {
                     if (isOtUpdate) {
                         if (result.warning) {
@@ -3440,7 +3441,7 @@ export default function EditEmployeePage() {
                     </div>
                     <h2 className="text-2xl font-bold text-gray-800 mb-2">Access Denied</h2>
                     <p className="text-gray-600 mb-6">You do not have permission to edit employees.</p>
-                    <button onClick={() => router.push('/import?module=employee')} className="bg-purple-600 text-white px-6 py-2 rounded-lg font-medium hover:bg-purple-700 transition-colors">
+                    <button onClick={() => router.push(getEmployeeMasterReturnUrl())} className="bg-purple-600 text-white px-6 py-2 rounded-lg font-medium hover:bg-purple-700 transition-colors">
                         Go Back
                     </button>
                 </div>
@@ -3457,7 +3458,7 @@ export default function EditEmployeePage() {
                     <h1 className="text-xl sm:text-2xl font-extrabold text-gray-900 tracking-tight flex items-center gap-2">
                         <button
                             type="button"
-                            onClick={() => router.push('/import?module=employee')}
+                            onClick={() => router.push(getEmployeeMasterReturnUrl())}
                             className="p-1 rounded text-gray-600 hover:text-gray-900 hover:bg-gray-100 transition-colors"
                             title="Back to List"
                         >
@@ -5343,7 +5344,7 @@ export default function EditEmployeePage() {
                 <button
                     type="button"
                     data-enter-skip="true"
-                    onClick={() => router.push('/import?module=employee')}
+                    onClick={() => router.push(getEmployeeMasterReturnUrl())}
                     className="px-4 sm:px-5 py-2 bg-gray-100 text-gray-700 rounded-lg font-semibold hover:bg-gray-200 transition-all text-xs sm:text-sm cursor-pointer shrink-0"
                 >
                     Cancel

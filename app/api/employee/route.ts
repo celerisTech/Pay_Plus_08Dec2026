@@ -950,16 +950,20 @@ export async function GET(request: NextRequest) {
     }
 
     try {
-        await ensureCustomHoursCols(pool).catch(() => { });
-        await ensureBankCodeCol(pool).catch(() => { });
-        await ensureBankTypeCol(pool).catch(() => { });
-
         const { searchParams } = new URL(request.url);
+        const isLite = searchParams.get('lite') === 'true';
+
+        if (!isLite) {
+            await ensureCustomHoursCols(pool).catch(() => { });
+            await ensureBankCodeCol(pool).catch(() => { });
+            await ensureBankTypeCol(pool).catch(() => { });
+        }
+
         const companyId = searchParams.get('company_id') || searchParams.get('companyId');
         const departmentId = searchParams.get('department_id') || searchParams.get('departmentId');
         const includeInactive = searchParams.get('include_inactive') === 'true' || searchParams.get('includeInactive') === 'true';
         const includeDrivers = searchParams.get('include_drivers') === 'true' || searchParams.get('includeDrivers') === 'true';
-        const excludePhoto = searchParams.get('exclude_photo') === 'true' || searchParams.get('excludePhoto') === 'true';
+        const excludePhoto = isLite || searchParams.get('exclude_photo') === 'true' || searchParams.get('excludePhoto') === 'true';
 
         const empCols = excludePhoto
             ? `e.id, e.pr_employee_id, e.pr_company_id, e.pr_employee_code, e.pr_first_name, e.pr_middle_name, e.pr_last_name,
@@ -976,7 +980,18 @@ export async function GET(request: NextRequest) {
                NULL AS pr_photo, (CASE WHEN e.pr_photo IS NOT NULL AND e.pr_photo != '' THEN 1 ELSE 0 END) AS has_photo`
             : `e.*, COALESCE(NULLIF(s_biz.pr_salary_type, ''), NULLIF(s_id.pr_salary_type, ''), NULLIF(e.pr_salary_type, '')) AS pr_salary_type, COALESCE(e.pr_ot_applicable, 'NO') AS pr_ot_applicable`;
 
-        let query = `SELECT ${empCols}, dept.pr_department_name, sub.pr_subcategory_name, desig.pr_designation_name,
+        let query = isLite
+            ? `SELECT e.id, e.pr_employee_id, e.pr_company_id, e.pr_employee_code,
+                      e.pr_first_name, e.pr_middle_name, e.pr_last_name,
+                      e.pr_department_id, e.pr_subcategory_id, e.pr_designation_id,
+                      e.pr_employee_type, e.pr_employment_status, e.pr_is_active,
+                      dept.pr_department_name, sub.pr_subcategory_name, desig.pr_designation_name
+               FROM pr_employee_master e
+               LEFT JOIN pr_department_master dept ON e.pr_department_id = dept.pr_department_id
+               LEFT JOIN pr_department_subcategory_master sub ON e.pr_subcategory_id = sub.pr_subcategory_id
+               LEFT JOIN pr_designation_master desig ON e.pr_designation_id = desig.pr_designation_id
+               WHERE 1=1`
+            : `SELECT ${empCols}, dept.pr_department_name, sub.pr_subcategory_name, desig.pr_designation_name,
                             u.pr_role, u.pr_role AS role, u.pr_username,
                             COALESCE(
                                 NULLIF(s_biz.pr_ctc_monthly, 0),
@@ -1160,20 +1175,22 @@ export async function GET(request: NextRequest) {
             }
         }
 
-        const formattedRows = rows.map((emp: any) => {
-            const formatted: any = {
-                ...emp,
-                pr_date_of_joining: emp.pr_date_of_joining ? (formatToISODateString(emp.pr_date_of_joining) || emp.pr_date_of_joining) : null,
-                pr_dob: emp.pr_dob ? (formatToISODateString(emp.pr_dob) || emp.pr_dob) : null,
-                pr_license_expiry: emp.pr_license_expiry ? (formatToISODateString(emp.pr_license_expiry) || emp.pr_license_expiry) : null,
-                pr_date_of_releaving: emp.pr_date_of_releaving ? (formatToISODateString(emp.pr_date_of_releaving) || emp.pr_date_of_releaving) : null,
-            };
-            if (excludePhoto) {
-                formatted.has_photo = Boolean(emp.has_photo || (emp.pr_photo && emp.pr_photo.trim()));
-                formatted.pr_photo = null;
-            }
-            return formatted;
-        });
+        const formattedRows = isLite
+            ? rows
+            : rows.map((emp: any) => {
+                const formatted: any = {
+                    ...emp,
+                    pr_date_of_joining: emp.pr_date_of_joining ? (formatToISODateString(emp.pr_date_of_joining) || emp.pr_date_of_joining) : null,
+                    pr_dob: emp.pr_dob ? (formatToISODateString(emp.pr_dob) || emp.pr_dob) : null,
+                    pr_license_expiry: emp.pr_license_expiry ? (formatToISODateString(emp.pr_license_expiry) || emp.pr_license_expiry) : null,
+                    pr_date_of_releaving: emp.pr_date_of_releaving ? (formatToISODateString(emp.pr_date_of_releaving) || emp.pr_date_of_releaving) : null,
+                };
+                if (excludePhoto) {
+                    formatted.has_photo = Boolean(emp.has_photo || (emp.pr_photo && emp.pr_photo.trim()));
+                    formatted.pr_photo = null;
+                }
+                return formatted;
+            });
 
         // Ensure distinct employees by employee ID
         const seenEmpIds = new Set<string>();

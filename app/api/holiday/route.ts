@@ -244,9 +244,13 @@ export async function GET(request: Request) {
         return NextResponse.json({ success: false, message: 'Unauthorized access' }, { status: 401 });
     }
 
+    const isSelfServiceEmployee = Boolean((user as any)?.employeeId || (user as any)?.employee_id);
     const hasPermissionFlag = 
         (await checkPermission(user, 'HOLIDAY', 'view')) || 
-        (await checkPermission(user, 'LEAVE_ALLOCATION', 'view'));
+        (await checkPermission(user, 'LEAVE_ALLOCATION', 'view')) ||
+        (await checkPermission(user, 'MY_LEAVE', 'view')) ||
+        (await checkPermission(user, 'LEAVE_REQUEST', 'view')) ||
+        isSelfServiceEmployee;
     if (!hasPermissionFlag) {
         return NextResponse.json({ success: false, message: 'Permission denied' }, { status: 403 });
     }

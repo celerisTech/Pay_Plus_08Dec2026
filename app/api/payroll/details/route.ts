@@ -47,7 +47,7 @@ export async function GET(request: Request) {
         const enforceLockedOnly = (!canView && isSelf) || lockedOnlyParam === '1' || lockedOnlyParam === 'true';
         if (enforceLockedOnly) {
             const [lockedRows]: any = await pool.query(
-                `SELECT 1 FROM pr_salary_preparation WHERE pr_employee_id = ? AND pr_payroll_month = ? AND pr_is_locked = 1 LIMIT 1`,
+                `SELECT 1 FROM pr_salary_preparation WHERE employee_id = ? AND payroll_month = ? AND is_locked = 1 LIMIT 1`,
                 [parseInt(employeeId), month]
             );
             if (!lockedRows || lockedRows.length === 0) {
